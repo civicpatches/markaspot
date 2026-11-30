@@ -1,0 +1,502 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\markaspot_agent;
+
+use Drupal\Component\Datetime\TimeInterface;
+use Drupal\Core\Database\Connection;
+use Drupal\markaspot_agent\Enum\ActorKind;
+use Drupal\markaspot_agent\Enum\AttemptError;
+use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\CheckState;
+use Drupal\markaspot_agent\Enum\CheckTrigger;
+use Drupal\markaspot_agent\Enum\EventKind;
+use Drupal\markaspot_agent\Enum\ProposalEnd;
+use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\Enum\ToolName;
+use Drupal\markaspot_agent\Enum\ToolRefusal;
+use Drupal\markaspot_agent\Record\CheckInput;
+use Drupal\markaspot_agent\Record\EventActor;
+use Drupal\markaspot_agent\Record\ModelIdentity;
+use Drupal\markaspot_agent\Record\ValueSnapshot;
+
+/**
+ * Writes checks, work logs and proposal decisions with their invariants.
+ */
+final class AgentRecords {
+
+  /**
+   * Constructs the record store.
+   */
+  public function __construct(
+    private readonly Connection $database,
+    private readonly TimeInterface $time,
+    private readonly EventStore $events,
+  ) {}
+
+  /**
+   * Creates a waiting check. A second unfinished row violates the unique key.
+   */
+  public function createCheck(CheckInput $input): int {
+    return (int) $this->database->insert('markaspot_agent_check')->fields([
+      'nid' => $input->report,
+      'root_jurisdiction' => $input->city,
+      'capability' => $input->capability,
+      'trigger_code' => $input->trigger->value,
+      'seen_category' => $input->category,
+      'seen_status' => $input->status,
+      'seen_revision' => $input->revision,
+      'text_fingerprint' => $input->textFingerprint,
+      'prompt_version' => $input->promptVersion,
+      'instruction_version' => $input->instructionVersion,
+      'catalog_version' => $input->catalogVersion,
+      'offices' => EventStore::encodeOffices($input->offices),
+      'state' => CheckState::Waiting->value,
+      'created_at' => $this->time->getCurrentTime(),
+    ] + $input->model->fields())->execute();
+  }
+
+  /**
+   * Reuses the same unfinished input or atomically supersedes and replaces it.
+   */
+  public function createOrReplaceCheck(CheckInput $input, SystemPath $path): int {
+    return $this->atomic(function () use ($input, $path): int {
+      $current = $this->database->select('markaspot_agent_check', 'agent_check')->fields('agent_check')
+        ->condition('nid', $input->report)->condition('capability', $input->capability)
+        ->condition('pending_slot', 1)->forUpdate()->execute()->fetchAssoc();
+      if ($current !== FALSE) {
+        $category = isset($current['seen_category']) ? (int) $current['seen_category'] : NULL;
+        $textChanged = $current['text_fingerprint'] !== $input->textFingerprint;
+        if (!$textChanged && $category === $input->category) {
+          return (int) $current['id'];
+        }
+        $cause = $textChanged ? Cause::TextChanged : Cause::CategoryChanged;
+        if (!$this->writeSupersession($current, $cause, $path, $input->revision, $input->offices)) {
+          throw new \LogicException('The unfinished check changed during replacement.');
+        }
+      }
+      return $this->createCheck($input);
+    });
+  }
+
+  /**
+   * Changes the scheduling state of an unfinished check.
+   */
+  public function setCheckProgress(int $check, CheckState $state, ?int $dueAt = NULL, ?Cause $reason = NULL): bool {
+    $valid = match ($state) {
+      CheckState::Waiting, CheckState::Working => $dueAt === NULL && $reason === NULL,
+      CheckState::Deferred => $dueAt > 0 && in_array($reason, [Cause::Retry, Cause::DailyLimit], TRUE),
+      default => FALSE,
+    };
+    if (!$valid) {
+      throw new \InvalidArgumentException('Invalid check progress.');
+    }
+    return $this->database->update('markaspot_agent_check')->fields([
+      'state' => $state->value,
+      'due_at' => $dueAt,
+      'defer_code' => $reason?->value,
+    ])->condition('id', $check)->condition('pending_slot', 1)->execute() === 1;
+  }
+
+  /**
+   * Stores one terminal result and its event. True means this write won.
+   */
+  public function recordCheckResult(int $check, CheckState $result, ?Cause $reason = NULL, ?string $sentence = NULL): bool {
+    if ($result === CheckState::ProposalOpen || !$result->allowsReason($reason)
+      || ($sentence !== NULL && !in_array($result, [CheckState::Matches, CheckState::NoTarget], TRUE))) {
+      throw new \InvalidArgumentException('Invalid check result.');
+    }
+    return $this->atomic(function () use ($check, $result, $reason, $sentence): bool {
+      $time = $this->time->getCurrentTime();
+      if (!$this->writeResult($check, $result, $time, $reason, $sentence)) {
+        return FALSE;
+      }
+      $this->writeCheckEvent($this->loadRow('markaspot_agent_check', $check), EventKind::from($result->value), $time, $reason);
+      return TRUE;
+    });
+  }
+
+  /**
+   * Adds supersession once without overwriting an existing result.
+   *
+   * @param int $check
+   *   The check to supersede.
+   * @param \Drupal\markaspot_agent\Enum\Cause $cause
+   *   The reason its input is stale.
+   * @param \Drupal\markaspot_agent\Enum\SystemPath $path
+   *   The execution path that detected the change.
+   * @param int|null $revision
+   *   The revision of the save that caused supersession, when known.
+   * @param list<int>|null $officesAfter
+   *   Offices after a save, if one triggered supersession.
+   */
+  public function supersedeCheck(int $check, Cause $cause, SystemPath $path, ?int $revision = NULL, ?array $officesAfter = NULL): bool {
+    if (!$cause->supersedesCheck()) {
+      throw new \InvalidArgumentException('Invalid supersession cause.');
+    }
+    return $this->atomic(function () use ($check, $cause, $path, $revision, $officesAfter): bool {
+      $row = $this->loadRow('markaspot_agent_check', $check, lock: TRUE);
+      return $this->writeSupersession($row, $cause, $path, $revision, $officesAfter);
+    });
+  }
+
+  /**
+   * Commits a counted attempt before the caller can send the first request.
+   */
+  public function beginAttempt(int $check): ?int {
+    if ($this->database->inTransaction()) {
+      throw new \LogicException('An attempt must commit before sending requests.');
+    }
+    return $this->atomic(function () use ($check): ?int {
+      $reserved = $this->database->update('markaspot_agent_check')
+        ->fields(['state' => CheckState::Working->value, 'defer_code' => NULL, 'due_at' => NULL])
+        ->expression('attempts', 'attempts + 1')
+        ->condition('id', $check)->condition('pending_slot', 1)->condition('attempts', 2, '<')->execute();
+      if ($reserved !== 1) {
+        return NULL;
+      }
+      return (int) $this->database->insert('markaspot_agent_attempt')->fields([
+        'check_id' => $check,
+        'started_at' => $this->time->getCurrentTime(),
+        'counted' => 1,
+      ])->execute();
+    });
+  }
+
+  /**
+   * Stores an attempt's counts or records a crash as aborted and counted.
+   */
+  public function finishAttempt(int $attempt, int $requests, ?int $usage, ?int $durationMs, ?AttemptError $error = NULL): bool {
+    if ($requests < 0 || ($usage !== NULL && $usage < 0) || ($durationMs !== NULL && $durationMs < 0)) {
+      throw new \InvalidArgumentException('Invalid attempt metrics.');
+    }
+    return $this->atomic(function () use ($attempt, $requests, $usage, $durationMs, $error): bool {
+      $row = $this->loadRow('markaspot_agent_attempt', $attempt, lock: TRUE);
+      if ($row['ended_at'] !== NULL) {
+        return FALSE;
+      }
+      $released = $error?->releasesSlot() ?? FALSE;
+      $ended = $this->database->update('markaspot_agent_attempt')->fields([
+        'ended_at' => $this->time->getCurrentTime(),
+        'counted' => (int) !$released,
+        'request_count' => $requests,
+        'usage' => $usage,
+        'duration_ms' => $durationMs,
+        'error_code' => $error?->value,
+      ])->condition('id', $attempt)->isNull('ended_at')->execute();
+      if ($ended !== 1) {
+        return FALSE;
+      }
+      if ($released) {
+        $updated = $this->database->update('markaspot_agent_check')->expression('attempts', 'attempts - 1')
+          ->condition('id', $row['check_id'])->condition('attempts', 0, '>')->execute();
+        if ($updated !== 1) {
+          throw new \LogicException('Attempt counter is unavailable.');
+        }
+      }
+      return TRUE;
+    });
+  }
+
+  /**
+   * Logs the validated tool identity and outcome for an unfinished attempt.
+   */
+  public function recordToolCall(int $attempt, ToolName $tool, ?ToolRefusal $refusal = NULL): int {
+    if (($tool === ToolName::Unknown) !== ($refusal === ToolRefusal::UnknownTool)) {
+      throw new \InvalidArgumentException('Invalid tool call outcome.');
+    }
+    return $this->atomic(function () use ($attempt, $tool, $refusal): int {
+      if ($this->loadRow('markaspot_agent_attempt', $attempt, lock: TRUE)['ended_at'] !== NULL) {
+        throw new \LogicException('The attempt has already ended.');
+      }
+      return (int) $this->database->insert('markaspot_agent_tool_call')->fields([
+        'attempt_id' => $attempt,
+        'tool' => $tool->value,
+        'valid' => (int) ($refusal === NULL),
+        'refusal_code' => $refusal?->value,
+      ])->execute();
+    });
+  }
+
+  /**
+   * Atomically opens one proposal and records the check result and event.
+   *
+   * Source and target are product snapshots and reasoning is already masked.
+   * A finished check returns NULL. An occupied proposal slot rejects the write.
+   */
+  public function openProposal(int $check, ?ValueSnapshot $source, ValueSnapshot $target, ?string $reasoning = NULL): ?int {
+    if ($target->id <= 0 || $source?->id === $target->id || ($reasoning !== NULL && mb_strlen($reasoning) > 200)) {
+      throw new \InvalidArgumentException('Invalid proposal snapshot.');
+    }
+    return $this->atomic(function () use ($check, $source, $target, $reasoning): ?int {
+      $time = $this->time->getCurrentTime();
+      if (!$this->writeResult($check, CheckState::ProposalOpen, $time)) {
+        return NULL;
+      }
+      $row = $this->loadRow('markaspot_agent_check', $check);
+      if ($source?->id !== (isset($row['seen_category']) ? (int) $row['seen_category'] : NULL)) {
+        throw new \InvalidArgumentException('The source category differs from the check input.');
+      }
+      $proposal = (int) $this->database->insert('markaspot_agent_proposal')->fields([
+        'nid' => $row['nid'],
+        'root_jurisdiction' => $row['root_jurisdiction'],
+        'capability' => $row['capability'],
+        'check_id' => $check,
+        'source_category' => $source?->id,
+        'source_category_name' => $source?->name,
+        'source_revision' => $row['seen_revision'],
+        'text_fingerprint' => $row['text_fingerprint'],
+        'offices' => $row['offices'],
+        'proposed_category' => $target->id,
+        'proposed_category_name' => $target->name,
+        'reasoning' => $reasoning,
+        'created_at' => $time,
+      ] + $this->model($row)->fields())->execute();
+      $this->writeCheckEvent($row, EventKind::Proposed, $time, proposal: $proposal, before: $source, after: $target);
+      return $proposal;
+    });
+  }
+
+  /**
+   * Commits one decision together with its event and permanent blocks.
+   *
+   * @param int $proposal
+   *   The proposal to end.
+   * @param \Drupal\markaspot_agent\Enum\ProposalEnd $end
+   *   The decision outcome.
+   * @param \Drupal\markaspot_agent\Record\EventActor $actor
+   *   The actor and affiliation at decision time.
+   * @param list<int> $officesBefore
+   *   The offices at decision time before any save.
+   * @param \Drupal\markaspot_agent\Enum\Cause|null $cause
+   *   The fixed cause for an obsolete or withdrawn proposal.
+   * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $after
+   *   The final category on a category change, or another changed value.
+   * @param int|null $revision
+   *   The revision of the save that caused the decision, when known.
+   * @param list<int>|null $officesAfter
+   *   The stored offices after a save, if applicable.
+   * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $before
+   *   An old value for a non-category change, otherwise the stored source.
+   */
+  public function decideProposal(
+    int $proposal,
+    ProposalEnd $end,
+    EventActor $actor,
+    array $officesBefore,
+    ?Cause $cause = NULL,
+    ?ValueSnapshot $after = NULL,
+    ?int $revision = NULL,
+    ?array $officesAfter = NULL,
+    ?ValueSnapshot $before = NULL,
+  ): bool {
+    return $this->atomic(function () use ($proposal, $end, $actor, $officesBefore, $cause, $after, $revision, $officesAfter, $before): bool {
+      $row = $this->loadRow('markaspot_agent_proposal', $proposal, lock: TRUE);
+      if ($row['open_slot'] === NULL) {
+        return FALSE;
+      }
+      if ($row['check_id'] === NULL) {
+        throw new \LogicException('A check snapshot is required to decide a proposal.');
+      }
+      $target = (int) $row['proposed_category'];
+      $source = $row['source_category'] === NULL ? NULL : new ValueSnapshot((int) $row['source_category'], $row['source_category_name']);
+      $humanSave = $end === ProposalEnd::Accepted || $end === ProposalEnd::SetManually;
+      $categoryChanged = $humanSave || in_array($cause, [Cause::AutomaticCategoryChange, Cause::LateCategoryChange], TRUE);
+      if (($categoryChanged && ($before !== NULL || $after?->id === 0 || $source?->id === $after?->id))
+        || ($end === ProposalEnd::Accepted && $after?->id !== $target)
+        || ($end === ProposalEnd::SetManually && $after?->id === $target)) {
+        throw new \InvalidArgumentException('Invalid decided category.');
+      }
+      $time = $this->time->getCurrentTime();
+      $ended = $this->database->update('markaspot_agent_proposal')->fields([
+        'open_slot' => NULL,
+        'end_kind' => $end->value,
+        'end_cause' => $cause?->value,
+        'ended_at' => $time,
+        'chosen_category' => $humanSave ? $after?->id : NULL,
+        'chosen_category_name' => $humanSave ? $after?->name : NULL,
+        'end_actor' => $actor->kind->value,
+        'end_actor_id' => $actor->account,
+        'end_system_path' => $actor->path?->value,
+        'end_revision' => $revision,
+      ] + $actor->affiliationFields())->condition('id', $proposal)->condition('open_slot', 1)->execute();
+      if ($ended !== 1) {
+        return FALSE;
+      }
+
+      $this->events->append(
+        EventKind::from($end->value), $actor, (int) $row['root_jurisdiction'], $row['capability'],
+        report: (int) $row['nid'], check: (int) $row['check_id'], proposal: $proposal,
+        savingRevision: $revision, before: $before ?? $source,
+        after: $categoryChanged ? $after : ($after ?? $before ?? $source), cause: $cause,
+        officesBefore: $officesBefore, officesAfter: $officesAfter, model: $this->model($row), recordedAt: $time,
+      );
+
+      $blocked = match (TRUE) {
+        $humanSave, $cause === Cause::LateCategoryChange => array_unique([$target, $source?->id]),
+        $end === ProposalEnd::Rejected => [$target],
+        default => [],
+      };
+      foreach ($blocked as $category) {
+        if ($category !== NULL) {
+          $this->database->insert('markaspot_agent_decision_block')->fields([
+            'proposal_id' => $proposal,
+            'nid' => $row['nid'],
+            'category_id' => $category,
+          ])->execute();
+        }
+      }
+      return TRUE;
+    });
+  }
+
+  /**
+   * Conditionally sets the check's first terminal result.
+   */
+  private function writeResult(int $check, CheckState $result, int $time, ?Cause $reason = NULL, ?string $sentence = NULL): bool {
+    return $this->database->update('markaspot_agent_check')->fields([
+      'pending_slot' => NULL,
+      'state' => $result->value,
+      'result' => $result->value,
+      'reason' => $reason?->value,
+      'result_sentence' => $sentence,
+      'finished_at' => $time,
+      'due_at' => NULL,
+      'defer_code' => NULL,
+    ])->condition('id', $check)->condition('pending_slot', 1)->isNull('result')->execute() === 1;
+  }
+
+  /**
+   * Adds a supersession fact to the locked row and appends its event.
+   *
+   * @param array<string, mixed> $row
+   *   The locked check row.
+   * @param \Drupal\markaspot_agent\Enum\Cause $cause
+   *   The reason its input is stale.
+   * @param \Drupal\markaspot_agent\Enum\SystemPath $path
+   *   The execution path that detected the change.
+   * @param int|null $revision
+   *   The revision of the save that caused supersession.
+   * @param list<int>|null $officesAfter
+   *   The offices after the save, if applicable.
+   */
+  private function writeSupersession(array $row, Cause $cause, SystemPath $path, ?int $revision, ?array $officesAfter): bool {
+    $time = $this->time->getCurrentTime();
+    $updated = $this->database->update('markaspot_agent_check')->fields([
+      'superseded_at' => $time,
+      'superseded_cause' => $cause->value,
+      'pending_slot' => NULL,
+      'finished_at' => $row['finished_at'] ?? $time,
+      'due_at' => NULL,
+      'defer_code' => NULL,
+    ])->condition('id', $row['id'])->isNull('superseded_at')->execute();
+    if ($updated !== 1) {
+      return FALSE;
+    }
+    $this->writeCheckEvent($row, EventKind::Superseded, $time, $cause, $path, revision: $revision, officesAfter: $officesAfter);
+    return TRUE;
+  }
+
+  /**
+   * Projects immutable check facts onto a check event.
+   *
+   * @param array<string, mixed> $row
+   *   The check row.
+   * @param \Drupal\markaspot_agent\Enum\EventKind $kind
+   *   The recorded check result or the supersession kind.
+   * @param int $time
+   *   The timestamp shared with the check update.
+   * @param \Drupal\markaspot_agent\Enum\Cause|null $cause
+   *   The result or supersession cause, if applicable.
+   * @param \Drupal\markaspot_agent\Enum\SystemPath|null $path
+   *   The path for a system supersession.
+   * @param int|null $proposal
+   *   The proposal opened by this check, when applicable.
+   * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $before
+   *   The source category snapshot for a proposal opening.
+   * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $after
+   *   The target category snapshot for a proposal opening.
+   * @param int|null $revision
+   *   The saving revision for a supersession triggered by a save.
+   * @param list<int>|null $officesAfter
+   *   The offices after the save, if applicable.
+   */
+  private function writeCheckEvent(
+    array $row,
+    EventKind $kind,
+    int $time,
+    ?Cause $cause = NULL,
+    ?SystemPath $path = NULL,
+    ?int $proposal = NULL,
+    ?ValueSnapshot $before = NULL,
+    ?ValueSnapshot $after = NULL,
+    ?int $revision = NULL,
+    ?array $officesAfter = NULL,
+  ): void {
+    $this->events->append(
+      $kind, new EventActor($path === NULL ? ActorKind::Agent : ActorKind::System, path: $path),
+      (int) $row['root_jurisdiction'], $row['capability'], report: (int) $row['nid'], check: (int) $row['id'],
+      proposal: $proposal, savingRevision: $revision, before: $before, after: $after, cause: $cause,
+      trigger: CheckTrigger::from($row['trigger_code']), seenCategory: isset($row['seen_category']) ? (int) $row['seen_category'] : NULL,
+      seenStatus: isset($row['seen_status']) ? (int) $row['seen_status'] : NULL, seenRevision: (int) $row['seen_revision'],
+      officesBefore: json_decode($row['offices'], TRUE, flags: JSON_THROW_ON_ERROR), officesAfter: $officesAfter,
+      model: $this->model($row), recordedAt: $time,
+    );
+  }
+
+  /**
+   * Restores the typed combination from a check or proposal snapshot.
+   *
+   * @param array<string, mixed> $row
+   *   The stored combination columns.
+   */
+  private function model(array $row): ModelIdentity {
+    return new ModelIdentity($row['provider'], $row['model'], $row['host'], $row['api_version']);
+  }
+
+  /**
+   * Reads a record by ID, optionally locking it for a conditional write.
+   *
+   * @return array<string, mixed>
+   *   The persisted record.
+   */
+  private function loadRow(string $table, int $id, bool $lock = FALSE): array {
+    $query = $this->database->select($table, 'record')->fields('record')->condition('id', $id);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    $row = $query->execute()->fetchAssoc();
+    if ($row === FALSE) {
+      throw new \OutOfBoundsException('The agent record does not exist.');
+    }
+    return $row;
+  }
+
+  /**
+   * Keeps a related set of writes together, including in an outer save.
+   *
+   * @param callable $write
+   *   The writes which must share a transaction.
+   *
+   * @return mixed
+   *   The outcome of the writes.
+   *
+   * @template T
+   * @phpstan-param callable(): T $write
+   * @phpstan-return T
+   */
+  private function atomic(callable $write): mixed {
+    $transaction = $this->database->startTransaction();
+    try {
+      $result = $write();
+    }
+    catch (\Throwable $exception) {
+      $transaction->rollBack();
+      throw $exception;
+    }
+    $transaction->commitOrRelease();
+    return $result;
+  }
+
+}

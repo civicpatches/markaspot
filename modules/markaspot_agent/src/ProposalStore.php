@@ -12,6 +12,7 @@ use Drupal\Core\Database\Connection;
  */
 final class ProposalStore {
 
+  private const CATEGORY_CAPABILITY = 'category';
   private const LATE_CATEGORY_CHANGE = 'category_change_detected_late';
 
   /**
@@ -32,6 +33,7 @@ final class ProposalStore {
     $proposal = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', ['id', 'proposed_category', 'source_category', 'source_revision'])
       ->condition('nid', $nid)
+      ->condition('capability', self::CATEGORY_CAPABILITY)
       ->condition('open_slot', 1)
       ->execute()
       ->fetchAssoc();
@@ -52,6 +54,7 @@ final class ProposalStore {
   public function recoveryCandidates(): iterable {
     $query = $this->database->select('markaspot_agent_proposal', 'proposal');
     $result = $query->fields('proposal', ['nid'])
+      ->condition('capability', self::CATEGORY_CAPABILITY)
       ->condition('open_slot', 1)
       ->condition($query->orConditionGroup()->isNotNull('source_category')->isNotNull('source_revision'))
       ->execute();
@@ -61,15 +64,27 @@ final class ProposalStore {
   }
 
   /**
-   * Checks whether a late decision blocks this target for the report.
+   * Checks whether a retained decision blocks this target for the report.
    */
   public function isTargetBlocked(int $nid, int $category): bool {
+    $block = $this->database->select('markaspot_agent_decision_block', 'decision')
+      ->fields('decision', ['category_id'])->condition('nid', $nid)->condition('category_id', $category)
+      ->range(0, 1)->execute()->fetchField();
+    if ($block !== FALSE) {
+      return TRUE;
+    }
+
+    // The proof writers still retain their decisions directly on proposals.
     $query = $this->database->select('markaspot_agent_proposal', 'proposal');
+    $saved = $query->orConditionGroup()->condition('end_kind', ['accepted', 'set_manually'], 'IN')
+      ->condition($query->andConditionGroup()->condition('end_kind', 'obsolete')->condition('end_cause', self::LATE_CATEGORY_CHANGE));
+    $savedCategory = $query->orConditionGroup()->condition('source_category', $category)->condition('proposed_category', $category);
+    $rejected = $query->andConditionGroup()->condition('end_kind', 'rejected')->condition('proposed_category', $category);
     return (bool) $query->fields('proposal', ['id'])
       ->condition('nid', $nid)
-      ->condition('end_kind', 'obsolete')
-      ->condition('end_cause', self::LATE_CATEGORY_CHANGE)
-      ->condition($query->orConditionGroup()->condition('source_category', $category)->condition('proposed_category', $category))
+      ->isNull('end_actor')
+      ->isNull('open_slot')
+      ->condition($query->orConditionGroup()->condition($query->andConditionGroup()->condition($saved)->condition($savedCategory))->condition($rejected))
       ->range(0, 1)
       ->execute()
       ->fetchField();
@@ -93,6 +108,7 @@ final class ProposalStore {
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', ['nid', 'proposed_category'])
       ->condition('root_jurisdiction', $root)
+      ->condition('capability', self::CATEGORY_CAPABILITY)
       ->condition('open_slot', 1);
     if ($reportIds !== NULL) {
       $query->condition('nid', $reportIds, 'IN');
@@ -119,6 +135,7 @@ final class ProposalStore {
     $node = $query->innerJoin('node', 'report', 'report.nid = proposal.nid');
     return array_map('intval', $query->fields('proposal', ['nid'])
       ->condition('proposal.root_jurisdiction', $root)
+      ->condition('proposal.capability', self::CATEGORY_CAPABILITY)
       ->condition('proposal.open_slot', 1)
       ->condition("$node.type", 'service_request')
       ->condition("$node.uuid", $uuids, 'IN')

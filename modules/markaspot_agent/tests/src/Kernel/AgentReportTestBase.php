@@ -88,7 +88,9 @@ abstract class AgentReportTestBase extends KernelTestBase {
       $this->installEntitySchema($type);
     }
     $this->installSchema('node', ['node_access']);
-    $this->installSchema('markaspot_agent', ['markaspot_agent_proposal', 'markaspot_agent_event']);
+    $this->installSchema('markaspot_agent', [
+      'markaspot_agent_proposal', 'markaspot_agent_event', 'markaspot_agent_decision_block',
+    ]);
     $this->installConfig(['system', 'user', 'field', 'filter', 'node', 'group', 'services_api_key_auth']);
     $this->config('markaspot_open311.settings')->set('status_note_auto_create', FALSE)->save();
     $this->config('markaspot_group.settings')->set('single_organisation_assignment', TRUE)->save();

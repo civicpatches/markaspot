@@ -2,7 +2,7 @@
 
 /**
  * @file
- * Storage for category proposals and their decision events.
+ * Storage for agent checks, work logs, proposals and events.
  */
 
 declare(strict_types=1);
@@ -13,47 +13,176 @@ declare(strict_types=1);
 function markaspot_agent_schema(): array {
   $id = ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE];
   $optional_id = ['type' => 'int', 'unsigned' => TRUE];
+  $serial = ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE];
+  $sequence = ['type' => 'serial', 'size' => 'big', 'unsigned' => TRUE, 'not null' => TRUE];
+  $code = ['type' => 'varchar_ascii', 'length' => 48];
+  $required_code = $code + ['not null' => TRUE];
+  $label = ['type' => 'varchar', 'length' => 255];
+  $slot = ['type' => 'int', 'size' => 'tiny', 'default' => 1];
+  $fingerprint = ['type' => 'varchar_ascii', 'length' => 64];
+  $provider = [
+    'provider' => $code,
+    'model' => ['type' => 'varchar_ascii', 'length' => 255],
+    'host' => ['type' => 'varchar_ascii', 'length' => 255],
+    'api_version' => $code,
+  ];
+  $affiliation = [
+    'affiliation' => $code,
+    'affiliation_office_id' => $optional_id,
+    'affiliation_office_name' => $label,
+  ];
   return [
+    'markaspot_agent_check' => [
+      'description' => 'One capability run and its retained input facts, result and supersession.',
+      'fields' => [
+        'id' => $serial,
+        'nid' => $id,
+        'root_jurisdiction' => $id,
+        'capability' => $required_code,
+        'pending_slot' => $slot,
+        'trigger_code' => $required_code,
+        'seen_category' => $optional_id,
+        'seen_status' => $optional_id,
+        'seen_revision' => $id,
+        'text_fingerprint' => $fingerprint + ['not null' => TRUE],
+        'prompt_version' => $required_code,
+        'instruction_version' => $id,
+        'catalog_version' => $fingerprint + ['not null' => TRUE],
+        'offices' => ['type' => 'text', 'not null' => TRUE],
+        'state' => $required_code,
+        'due_at' => $optional_id,
+        'defer_code' => $code,
+        'attempts' => $id + ['default' => 0],
+        'result' => $code,
+        'reason' => $code,
+        'result_sentence' => ['type' => 'text'],
+        'superseded_cause' => $code,
+        'superseded_at' => $optional_id,
+        'created_at' => $id,
+        'finished_at' => $optional_id,
+      ] + $provider,
+      'primary key' => ['id'],
+      'unique keys' => ['unfinished_check' => ['nid', 'capability', 'pending_slot']],
+      'indexes' => [
+        'city_pending' => ['root_jurisdiction', 'pending_slot', 'due_at'],
+        'finished' => ['finished_at'],
+      ],
+    ],
+    'markaspot_agent_attempt' => [
+      'description' => 'Counted reservations and per-attempt work metrics.',
+      'fields' => [
+        'id' => $serial,
+        'check_id' => $id,
+        'started_at' => $id,
+        'ended_at' => $optional_id,
+        'counted' => ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE],
+        'request_count' => $id + ['default' => 0],
+        'usage' => $optional_id,
+        'duration_ms' => $optional_id,
+        'error_code' => $code,
+      ],
+      'primary key' => ['id'],
+      'indexes' => ['check' => ['check_id']],
+    ],
+    'markaspot_agent_tool_call' => [
+      'description' => 'Validated tool call outcomes with fixed codes.',
+      'fields' => [
+        'id' => $sequence,
+        'attempt_id' => $id,
+        'tool' => $required_code,
+        'valid' => ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE],
+        'refusal_code' => $code,
+      ],
+      'primary key' => ['id'],
+      'indexes' => ['attempt' => ['attempt_id', 'id']],
+    ],
     'markaspot_agent_proposal' => [
       'description' => 'Category proposals for service requests.',
       'fields' => [
-        'id' => ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE],
+        'id' => $serial,
         'nid' => $id,
         'root_jurisdiction' => $optional_id,
+        'capability' => $required_code + ['default' => 'category'],
+        'check_id' => $optional_id,
         // The report's default category and revision when the proposal opened.
         'source_category' => $optional_id,
+        'source_category_name' => $label,
         'source_revision' => $optional_id,
+        'text_fingerprint' => $fingerprint,
+        'offices' => ['type' => 'text'],
         'proposed_category' => $id,
+        'proposed_category_name' => $label,
+        'reasoning' => ['type' => 'text'],
+        'created_at' => $optional_id,
         // Open rows have 1 in this slot. NULL frees it for the next proposal.
-        'open_slot' => ['type' => 'int', 'size' => 'tiny', 'default' => 1],
-        'end_kind' => ['type' => 'varchar_ascii', 'length' => 32],
-        'end_cause' => ['type' => 'varchar_ascii', 'length' => 32],
+        'open_slot' => $slot,
+        'end_kind' => $code,
+        'end_cause' => $code,
         'ended_at' => $optional_id,
         'chosen_category' => $optional_id,
-      ],
+        'chosen_category_name' => $label,
+        'end_actor' => $code,
+        'end_actor_id' => $optional_id,
+        'end_system_path' => $code,
+        'end_revision' => $optional_id,
+      ] + $affiliation + $provider,
       'primary key' => ['id'],
-      'unique keys' => ['open_proposal' => ['nid', 'open_slot']],
-      'indexes' => ['root_open' => ['root_jurisdiction', 'open_slot']],
+      'unique keys' => ['open_proposal' => ['nid', 'capability', 'open_slot']],
+      'indexes' => [
+        'root_open' => ['root_jurisdiction', 'open_slot'],
+        'end_account' => ['end_actor_id'],
+        'check' => ['check_id'],
+      ],
     ],
     'markaspot_agent_event' => [
-      'description' => 'Append-only record of proposal decisions.',
+      'description' => 'Append-only events, with erasable account references.',
       'fields' => [
-        'id' => ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE],
-        'proposal_id' => $id,
+        // The serial primary key is the event sequence.
+        'id' => $sequence,
+        'nid' => $optional_id,
+        'root_jurisdiction' => $optional_id,
+        'capability' => $required_code + ['default' => 'category'],
+        'check_id' => $optional_id,
+        'proposal_id' => $optional_id,
         // NULL means the saving revision could not be established.
         'revision_id' => $optional_id,
+        'actor_kind' => $code,
         'actor_id' => $optional_id,
-        'system_path' => ['type' => 'varchar_ascii', 'length' => 32],
-        'kind' => ['type' => 'varchar_ascii', 'length' => 32, 'not null' => TRUE],
-        'cause' => ['type' => 'varchar_ascii', 'length' => 32],
+        'system_path' => $code,
+        'kind' => $required_code,
+        'result' => $code,
+        'cause' => $code,
         'recorded_at' => $id,
+        // The category slots also carry city value IDs and version numbers.
         'category_before' => $optional_id,
+        'value_before_name' => $label,
         'category_after' => $optional_id,
-        'offices_before' => ['type' => 'text', 'not null' => TRUE],
-        'offices_after' => ['type' => 'text', 'not null' => TRUE],
-      ],
+        'value_after_name' => $label,
+        'trigger_code' => $code,
+        'seen_category' => $optional_id,
+        'seen_status' => $optional_id,
+        'seen_revision' => $optional_id,
+        'offices_before' => ['type' => 'text'],
+        'offices_after' => ['type' => 'text'],
+      ] + $affiliation + $provider,
       'primary key' => ['id'],
-      'indexes' => ['proposal' => ['proposal_id']],
+      'indexes' => [
+        'proposal' => ['proposal_id'],
+        'city_sequence' => ['root_jurisdiction', 'id'],
+        'report_sequence' => ['nid', 'id'],
+        'event_account' => ['actor_id'],
+        'retention' => ['recorded_at'],
+      ],
+    ],
+    'markaspot_agent_decision_block' => [
+      'description' => 'Categories blocked by each retained proposal decision.',
+      'fields' => [
+        'proposal_id' => $id,
+        'nid' => $id,
+        'category_id' => $id,
+      ],
+      'primary key' => ['proposal_id', 'category_id'],
+      'indexes' => ['report_category' => ['nid', 'category_id']],
     ],
   ];
 }
