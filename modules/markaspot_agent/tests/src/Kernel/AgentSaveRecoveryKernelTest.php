@@ -174,9 +174,9 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * A return to the source before cron leaves no stored category mismatch.
+   * A retained departure is recovered even after a return to the source.
    */
-  public function testReturnToSourceLeavesProposalOpenAndUnblocked(): void {
+  public function testReturnToSourceEndsAndBlocksOnce(): void {
     $this->proposal = $this->propose($this->report);
     $this->saveWithFailedEventInsert();
     $this->withCookieAccount(function (): void {
@@ -185,6 +185,24 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     });
     $this->assertStoredCategory($this->source);
     $this->assertOpen();
+
+    $this->runCron();
+    $this->assertLateEnd(NULL, (int) $this->target->id());
+    $store = $this->container->get(ProposalStore::class);
+    $nid = (int) $this->report->id();
+    $this->assertTrue($store->isTargetBlocked($nid, (int) $this->source->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertTrue($store->isTargetBlocked($nid, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->runCron();
+    $this->assertLateEnd(NULL, (int) $this->target->id());
+  }
+
+  /**
+   * Later default revisions with the source category leave the proposal open.
+   */
+  public function testNoInterveningChangeLeavesProposalOpenAndUnblocked(): void {
+    $this->proposal = $this->propose($this->report);
+    $this->report->setNewRevision(TRUE);
+    $this->report->set('body', ['value' => 'Edited text', 'format' => 'plain_text'])->save();
 
     $this->runCron();
     $this->assertOpen();
@@ -202,6 +220,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
 
     $this->runCron();
     $this->assertLateEnd(NULL, (int) $this->target->id());
+    $this->assertNull($this->decisionEvents()[0]['offices_before']);
   }
 
   /**

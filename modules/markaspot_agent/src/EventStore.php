@@ -66,7 +66,8 @@ final class EventStore {
    * @param int|null $seenRevision
    *   The report revision the check saw.
    * @param list<int>|null $officesBefore
-   *   Office IDs before the event, or NULL for a city event.
+   *   Office IDs before the event, or NULL for a city event or unknown
+   *   offices during late recovery.
    * @param list<int>|null $officesAfter
    *   Office IDs after the save, or NULL when there was no save.
    * @param \Drupal\markaspot_agent\Record\ModelIdentity|null $model
@@ -112,7 +113,8 @@ final class EventStore {
       }
       $this->validateCityEvent($kind, $before, $after, $model, $cause);
     }
-    elseif ($report === NULL || $check === NULL || $officesBefore === NULL || $model === NULL
+    elseif ($report === NULL || $check === NULL || $model === NULL
+      || ($officesBefore === NULL && $cause !== Cause::LateCategoryChange)
       || (($end !== NULL || $kind === EventKind::Proposed || $kind === EventKind::RejectionUndone) !== ($proposal !== NULL))) {
       throw new \InvalidArgumentException('Missing or unexpected report event facts.');
     }
@@ -138,7 +140,8 @@ final class EventStore {
       throw new \InvalidArgumentException('This event has no value transition.');
     }
     if (($categorySave && ($before?->id === $after?->id || $before?->id === 0 || $after?->id === 0
-      || $officesAfter === NULL || ($savingRevision === NULL && $cause !== Cause::LateCategoryChange)))
+      || $officesAfter === NULL || ($savingRevision === NULL && $cause !== Cause::LateCategoryChange)
+      || ($savingRevision !== NULL && $officesBefore === NULL)))
       || ($cityMove && ($before?->id !== $city || $after === NULL || $after->id === 0 || $after->id === $city))
       || ($end === ProposalEnd::Accepted && ($after === NULL || $after->id <= 0))
       || ($savingRevision !== NULL && $officesAfter === NULL)

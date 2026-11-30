@@ -124,9 +124,14 @@ final class AgentDecisionEventKernelTest extends AgentReportTestBase {
    */
   public function testLateChangeAfterOfficeReroutingLeavesSavingRevisionUnavailable(): void {
     $this->installOfficeFields();
+    $openingOffice = $this->createOffice('Opening office');
     $paving = $this->createOffice('Paving office', $this->source);
     $waste = $this->createOffice('Waste office', $this->third);
-    $this->createReport(['field_organisation' => $paving->id()]);
+    $this->createReport(['field_organisation' => $openingOffice->id()]);
+    $this->report->setNewRevision(TRUE);
+    $this->report->set('field_organisation', $paving->id())->save();
+    $before = $this->assertStoredCategory($this->source);
+    $this->assertSame((int) $paving->id(), (int) $before->get('field_organisation')->target_id);
     $this->saveWithoutRecordingDecision($this->third);
     $stored = $this->assertStoredCategory($this->third);
     $this->assertSame((int) $waste->id(), (int) $stored->get('field_organisation')->target_id);
@@ -135,6 +140,7 @@ final class AgentDecisionEventKernelTest extends AgentReportTestBase {
       $this->value($this->source), $this->value($this->third), NULL, Cause::LateCategoryChange,
       [(int) $paving->id()], [(int) $waste->id()],
     );
+    $this->assertSame('[' . $openingOffice->id() . ']', $this->events()[0]['offices_before']);
   }
 
   /**

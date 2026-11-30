@@ -258,15 +258,21 @@ final class AgentHooks {
       return;
     }
     $stored = $storage->loadUnchanged($nid);
-    if (!$stored instanceof NodeInterface || $stored->bundle() !== 'service_request' || $this->category($stored) === $proposal['source_category']) {
+    if (!$stored instanceof NodeInterface || $stored->bundle() !== 'service_request') {
       return;
     }
-    [$before, $after] = $this->categoryChangeRevisions($storage, $stored, $proposal);
+    [$before, $after] = $this->retainedCategoryChange($storage, $stored, $proposal);
+    if ($after === NULL) {
+      return;
+    }
+    $attributed = $before === NULL || $after !== $stored
+      ? NULL
+      : $this->categoryChangeRevision($stored, $proposal['source_revision']);
     $this->records->decideProposal(
       $proposal['id'], ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: SystemPath::Cron),
-      $before === NULL ? $proposal['offices'] : $this->offices($before),
-      cause: Cause::LateCategoryChange, after: $this->categorySnapshot($this->category($after ?? $stored)),
-      revision: $after === NULL ? NULL : (int) $after->getRevisionId(), officesAfter: $this->offices($after ?? $stored),
+      $before === NULL ? NULL : $this->offices($before),
+      cause: Cause::LateCategoryChange, after: $this->categorySnapshot($this->category($after)),
+      revision: $attributed, officesAfter: $this->offices($after),
       before: $this->categorySnapshot($proposal['source_category'], $proposal['source_category_name']),
     );
   }
@@ -293,23 +299,75 @@ final class AgentHooks {
   }
 
   /**
-   * Attributes recovery only to a single newer, unambiguous default revision.
+   * Locates a retained departure and its preceding default revision.
    *
    * @param \Drupal\node\NodeStorageInterface $storage
    *   The report storage.
    * @param \Drupal\node\NodeInterface $stored
-   *   The report's current default revision.
+   *   The current default report.
    * @param array{source_category: ?int, source_revision: ?int} $proposal
-   *   The proposal's original category and revision.
+   *   The category and revision recorded at opening.
    *
    * @return array{?\Drupal\node\NodeInterface, ?\Drupal\node\NodeInterface}
-   *   The source and saving revisions when they can be attributed.
+   *   The established predecessor and the observed changed report.
    */
-  private function categoryChangeRevisions(NodeStorageInterface $storage, NodeInterface $stored, array $proposal): array {
-    $source = $proposal['source_revision'];
+  private function retainedCategoryChange(NodeStorageInterface $storage, NodeInterface $stored, array $proposal): array {
+    $sourceCategory = $proposal['source_category'];
+    $sourceRevision = $proposal['source_revision'];
+    $current = (int) $stored->getRevisionId();
+    $onSource = $this->category($stored) === $sourceCategory;
+    $after = $onSource ? NULL : $stored;
+    $firstChanged = $onSource ? NULL : $current;
+    if ($sourceRevision === NULL || (!$onSource && $current <= $sourceRevision)) {
+      return [NULL, $after];
+    }
+
+    $query = $this->database->select('node_revision', 'revision')->fields('revision', ['vid'])
+      ->condition('nid', $stored->id())->condition('revision_default', 1)
+      ->condition('vid', $sourceRevision, '>=')->orderBy('vid', 'DESC');
+    foreach ($query->execute()->fetchCol() as $id) {
+      $id = (int) $id;
+      if (!$onSource && $id > $current) {
+        return [NULL, $after];
+      }
+      if ($id === $current) {
+        continue;
+      }
+      $revision = $storage->loadRevisionUnchanged($id);
+      if (!$revision instanceof NodeInterface) {
+        return [NULL, $after];
+      }
+      $category = $this->category($revision);
+      if ($category === $sourceCategory) {
+        if ($firstChanged !== NULL) {
+          $before = $this->hasRevisionGap($id, $firstChanged) ? NULL : $revision;
+          return [$before, $after];
+        }
+      }
+      elseif ($id > $sourceRevision) {
+        // Keep the last changed snapshot, including subsequent Group routing.
+        $after ??= $revision;
+        $firstChanged = $id;
+      }
+    }
+    return [NULL, $after];
+  }
+
+  /**
+   * Attributes recovery only to a single newer, unambiguous default revision.
+   *
+   * @param \Drupal\node\NodeInterface $stored
+   *   The report's current default revision.
+   * @param int|null $source
+   *   The proposal's original revision.
+   *
+   * @return int|null
+   *   The saving revision when it can be attributed.
+   */
+  private function categoryChangeRevision(NodeInterface $stored, ?int $source): ?int {
     $current = (int) $stored->getRevisionId();
     if ($source === NULL || $source >= $current) {
-      return [NULL, NULL];
+      return NULL;
     }
 
     $history = $this->database->select('node_revision', 'revision');
@@ -318,25 +376,23 @@ final class AgentHooks {
       ->condition($history->orConditionGroup()->condition('vid', $source, '>')->condition('revision_default', 0))
       ->range(0, 2)->execute()->fetchCol();
     if (array_map('intval', $otherRevisions) !== [$current]) {
-      return [NULL, NULL];
+      return NULL;
     }
 
-    // A missing ID between the two revisions could be a deleted report
-    // revision. IDs of other reports do not count as newer revisions here.
-    if ($current > $source + 1) {
-      $intervening = $this->database->select('node_revision', 'revision')
-        ->condition('vid', [$source + 1, $current - 1], 'BETWEEN')
-        ->countQuery()->execute()->fetchField();
-      if ((int) $intervening !== $current - $source - 1) {
-        return [NULL, NULL];
-      }
-    }
+    return $current;
+  }
 
-    $before = $storage->loadRevisionUnchanged($source);
-    if (!$before instanceof NodeInterface || $this->category($before) !== $proposal['source_category']) {
-      return [NULL, NULL];
+  /**
+   * Checks whether a deleted revision could separate two retained revisions.
+   */
+  private function hasRevisionGap(int $before, int $after): bool {
+    if ($after <= $before + 1) {
+      return FALSE;
     }
-    return [$before, $stored];
+    $intervening = $this->database->select('node_revision', 'revision')
+      ->condition('vid', [$before + 1, $after - 1], 'BETWEEN')
+      ->countQuery()->execute()->fetchField();
+    return (int) $intervening !== $after - $before - 1;
   }
 
   /**

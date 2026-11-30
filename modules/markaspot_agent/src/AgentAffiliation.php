@@ -68,8 +68,8 @@ final class AgentAffiliation {
     }
     if ($this->hierarchy->getAllRootJurisdictionIds() === [$city]) {
       $roles = $account->getRoles();
-      // Group also syncs a child administrator to the Drupal role. That
-      // derived role does not turn child management into root management.
+      // A10, decided with slice 13. Group mirrors child administration into
+      // the global role, and the two ways to grant it are indistinguishable.
       if (in_array('tenant_admin', $roles, TRUE) && TenantAdminHelper::getUserJurisdictionIds($account) === []) {
         return Affiliation::CityAdministration;
       }

@@ -73,7 +73,7 @@ final class AgentRecords {
           return (int) $current['id'];
         }
         $cause = $textChanged ? Cause::TextChanged : Cause::CategoryChanged;
-        if (!$this->writeSupersession($current, $cause, $path, $input->revision, $input->offices)) {
+        if (!$this->writeSupersession($current, $cause, $path, $input->offices, $input->revision, $input->offices)) {
           throw new \LogicException('The unfinished check changed during replacement.');
         }
       }
@@ -138,18 +138,20 @@ final class AgentRecords {
    *   The reason its input is stale.
    * @param \Drupal\markaspot_agent\Enum\SystemPath $path
    *   The execution path that detected the change.
+   * @param list<int> $officesBefore
+   *   The report offices immediately before the event.
    * @param int|null $revision
    *   The revision of the save that caused supersession, when known.
    * @param list<int>|null $officesAfter
    *   Offices after a save, if one triggered supersession.
    */
-  public function supersedeCheck(int $check, Cause $cause, SystemPath $path, ?int $revision = NULL, ?array $officesAfter = NULL): bool {
+  public function supersedeCheck(int $check, Cause $cause, SystemPath $path, array $officesBefore, ?int $revision = NULL, ?array $officesAfter = NULL): bool {
     if (!$cause->supersedesCheck()) {
       throw new \InvalidArgumentException('Invalid supersession cause.');
     }
-    return $this->atomic(function () use ($check, $cause, $path, $revision, $officesAfter): bool {
+    return $this->atomic(function () use ($check, $cause, $path, $officesBefore, $revision, $officesAfter): bool {
       $row = $this->loadRow('markaspot_agent_check', $check, lock: TRUE);
-      return $this->writeSupersession($row, $cause, $path, $revision, $officesAfter);
+      return $this->writeSupersession($row, $cause, $path, $officesBefore, $revision, $officesAfter);
     });
   }
 
@@ -295,8 +297,8 @@ final class AgentRecords {
    *   The decision outcome.
    * @param \Drupal\markaspot_agent\Record\EventActor $actor
    *   The actor and affiliation at decision time.
-   * @param list<int> $officesBefore
-   *   The offices at decision time before any save.
+   * @param list<int>|null $officesBefore
+   *   The offices before the decision, or NULL if unavailable in recovery.
    * @param \Drupal\markaspot_agent\Enum\Cause|null $cause
    *   The fixed cause for an obsolete or withdrawn proposal.
    * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $after
@@ -312,7 +314,7 @@ final class AgentRecords {
     int $proposal,
     ProposalEnd $end,
     EventActor $actor,
-    array $officesBefore,
+    ?array $officesBefore,
     ?Cause $cause = NULL,
     ?ValueSnapshot $after = NULL,
     ?int $revision = NULL,
@@ -405,12 +407,14 @@ final class AgentRecords {
    *   The reason its input is stale.
    * @param \Drupal\markaspot_agent\Enum\SystemPath $path
    *   The execution path that detected the change.
+   * @param list<int> $officesBefore
+   *   The report offices immediately before the event.
    * @param int|null $revision
    *   The revision of the save that caused supersession.
    * @param list<int>|null $officesAfter
    *   The offices after the save, if applicable.
    */
-  private function writeSupersession(array $row, Cause $cause, SystemPath $path, ?int $revision, ?array $officesAfter): bool {
+  private function writeSupersession(array $row, Cause $cause, SystemPath $path, array $officesBefore, ?int $revision, ?array $officesAfter): bool {
     $time = $this->time->getCurrentTime();
     $updated = $this->database->update('markaspot_agent_check')->fields([
       'superseded_at' => $time,
@@ -423,7 +427,7 @@ final class AgentRecords {
     if ($updated !== 1) {
       return FALSE;
     }
-    $this->writeCheckEvent($row, EventKind::Superseded, $time, $cause, $path, revision: $revision, officesAfter: $officesAfter);
+    $this->writeCheckEvent($row, EventKind::Superseded, $time, $cause, $path, revision: $revision, officesAfter: $officesAfter, officesBefore: $officesBefore);
     return TRUE;
   }
 
@@ -451,7 +455,7 @@ final class AgentRecords {
    * @param list<int>|null $officesAfter
    *   The offices after the save, if applicable.
    * @param list<int>|null $officesBefore
-   *   The offices at the time of the check result.
+   *   The offices at the time of the event.
    */
   private function writeCheckEvent(
     array $row,
@@ -472,7 +476,7 @@ final class AgentRecords {
       proposal: $proposal, savingRevision: $revision, before: $before, after: $after, cause: $cause,
       trigger: CheckTrigger::from($row['trigger_code']), seenCategory: isset($row['seen_category']) ? (int) $row['seen_category'] : NULL,
       seenStatus: isset($row['seen_status']) ? (int) $row['seen_status'] : NULL, seenRevision: (int) $row['seen_revision'],
-      officesBefore: $officesBefore ?? json_decode($row['offices'], TRUE, flags: JSON_THROW_ON_ERROR), officesAfter: $officesAfter,
+      officesBefore: $officesBefore, officesAfter: $officesAfter,
       model: $this->model($row), recordedAt: $time,
     );
   }

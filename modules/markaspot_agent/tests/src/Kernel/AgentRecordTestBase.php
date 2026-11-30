@@ -19,12 +19,32 @@ abstract class AgentRecordTestBase extends AgentReportTestBase {
 
   /**
    * Builds a check input with fixed fictional metadata.
+   *
+   * @param int $report
+   *   The report ID.
+   * @param string $capability
+   *   The capability code.
+   * @param string $text
+   *   The report text to fingerprint.
+   * @param int $revision
+   *   The report revision ID.
+   * @param int|null $category
+   *   The category ID, or NULL to use the fixture source.
+   * @param list<int> $offices
+   *   The report offices in field order.
    */
-  protected function input(int $report = 101, string $capability = 'category', string $text = 'Baseline text', int $revision = 123, ?int $category = NULL): CheckInput {
+  protected function input(
+    int $report = 101,
+    string $capability = 'category',
+    string $text = 'Baseline text',
+    int $revision = 123,
+    ?int $category = NULL,
+    array $offices = [8, 9],
+  ): CheckInput {
     return new CheckInput(
       $report, (int) $this->city->id(), $capability, CheckTrigger::Published,
       $category ?? (int) $this->source->id(), 75, $revision, hash('sha256', $text),
-      'prompt.3', 17, hash('sha256', 'Catalog snapshot'), $this->model(), [8, 9],
+      'prompt.3', 17, hash('sha256', 'Catalog snapshot'), $this->model(), $offices,
     );
   }
 

@@ -79,8 +79,8 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $this->assertTrue($this->records->setCheckProgress($check, CheckState::Deferred, 2000000000, Cause::Retry));
     $this->assertTrue($this->other->recordCheckResult($check, CheckState::NoTarget, [8], sentence: 'Fictional result sentence.'));
     $this->assertFalse($this->records->recordCheckResult($check, CheckState::Matches, [8]));
-    $this->assertTrue($this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron));
-    $this->assertFalse($this->other->supersedeCheck($check, Cause::ReportClosed, SystemPath::Cron));
+    $this->assertTrue($this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron, [10], 125, [11]));
+    $this->assertFalse($this->other->supersedeCheck($check, Cause::ReportClosed, SystemPath::Cron, []));
     $this->assertFalse($this->other->setCheckProgress($check, CheckState::Working));
     $row = $this->stored('markaspot_agent_check', $check);
     $this->assertSame('no_target', $row['result']);
@@ -95,6 +95,9 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $this->assertSame('prompt.3', $row['prompt_version']);
     $this->assertSame(17, (int) $row['instruction_version']);
     $this->assertSame(['no_target', 'superseded'], array_column($this->events(), 'kind'));
+    $this->assertSame('[8,9]', $row['offices']);
+    $this->assertSame('[10]', $this->events()[1]['offices_before']);
+    $this->assertSame('[11]', $this->events()[1]['offices_after']);
   }
 
   /**
@@ -104,7 +107,7 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $first = $this->records->createOrReplaceCheck($this->input(), SystemPath::Cron);
     $this->assertSame($first, $this->other->createOrReplaceCheck($this->input(revision: 124), SystemPath::Cron));
     $this->assertSame([], $this->events());
-    $next = $this->other->createOrReplaceCheck($this->input(text: 'Changed text', revision: 125), SystemPath::Cron);
+    $next = $this->other->createOrReplaceCheck($this->input(text: 'Changed text', revision: 125, offices: [10]), SystemPath::Cron);
     $this->assertGreaterThan($first, $next);
     $old = $this->stored('markaspot_agent_check', $first);
     $this->assertNull($old['pending_slot']);
@@ -114,6 +117,8 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $this->assertSame('waiting', $this->stored('markaspot_agent_check', $next)['state']);
     $this->assertCount(1, $this->events());
     $this->assertSame(125, (int) $this->events()[0]['revision_id']);
+    $this->assertSame('[8,9]', $old['offices']);
+    $this->assertSame('[10]', $this->events()[0]['offices_before']);
   }
 
   /**

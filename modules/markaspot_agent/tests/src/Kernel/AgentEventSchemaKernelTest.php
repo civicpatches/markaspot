@@ -182,7 +182,7 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
     $this->assertTrue($schema->dropField('markaspot_agent_event', 'kind'));
     $writes = [
       fn () => $this->records->recordCheckResult($check, CheckState::Matches, [9]),
-      fn () => $this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron),
+      fn () => $this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron, [10]),
       fn () => $this->records->openProposal(
         $check, new ValueSnapshot((int) $this->source->id(), 'Paving'), new ValueSnapshot((int) $this->target->id(), 'Trees'), [9],
       ),
@@ -205,7 +205,7 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
       'not null' => TRUE,
     ]);
     $this->assertTrue($this->records->recordCheckResult($check, CheckState::Matches, [9]));
-    $this->assertTrue($this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron));
+    $this->assertTrue($this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron, [10]));
     $this->assertSame(['matches', 'superseded'], array_column($this->events(), 'kind'));
     $this->assertSame('matches', $this->stored('markaspot_agent_check', $check)['result']);
   }
