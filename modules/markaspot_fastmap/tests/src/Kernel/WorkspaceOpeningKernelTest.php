@@ -6,6 +6,7 @@ namespace Drupal\Tests\markaspot_fastmap\Kernel;
 
 use Drupal\Core\Access\CsrfRequestHeaderAccessCheck;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
+use Drupal\Core\Entity\EntityStorageException;
 use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Flood\DatabaseBackend;
 use Drupal\Core\Logger\RfcLoggerTrait;
@@ -40,6 +41,7 @@ use Drupal\Tests\user\Traits\UserCreationTrait;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
 use Drupal\user\RoleInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Psr\Log\LoggerInterface;
@@ -50,6 +52,7 @@ use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\Session\Session;
 use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
  * Tests "Open map" with real storage, routes, hooks and the mail collector.
@@ -524,6 +527,90 @@ final class WorkspaceOpeningKernelTest extends KernelTestBase {
     // Before opening, emptying the street is allowed (the map is not open).
     $response = $this->patchGeneral('incomplete', $owner, ['field_jurisdiction_address' => ['address_line1' => ''] + self::PERSON]);
     $this->assertSame(200, $response->getStatusCode(), (string) $response->getContent());
+  }
+
+  /**
+   * Tests creation, legacy saves and transitions into and out of both modes.
+   */
+  #[DataProvider('restrictedVisibilityModes')]
+  public function testSelfServiceVisibilityTransitions(string $mode, string $other): void {
+    $group = Group::create([
+      'type' => 'jur',
+      'label' => 'Visibility test',
+      'field_visibility' => $mode,
+    ]);
+    $this->assertVisibilitySaveRejected($group, $mode);
+    $this->assertNull($group->id());
+
+    // Explicit self-hosted mode takes precedence even with FastMap enabled.
+    $this->setSetting('markaspot_operating_mode', 'self_hosted');
+    $this->workspace('mine')->set('field_visibility', $mode)->save();
+    $this->assertSame($mode, $this->workspace('mine')->get('field_visibility')->value);
+
+    $this->setSetting('markaspot_operating_mode', 'saas');
+    $this->workspace('mine')->set('field_platform_name', 'Updated map name')->save();
+    $group = $this->workspace('mine');
+    $this->assertSame('Updated map name', $group->get('field_platform_name')->value);
+    $this->assertSame($mode, $group->get('field_visibility')->value);
+
+    $group->set('field_visibility', $other);
+    $this->assertVisibilitySaveRejected($group, $other);
+    $this->assertSame($mode, $this->workspace('mine')->get('field_visibility')->value);
+
+    $this->workspace('mine')->set('field_visibility', 'form_only')->save();
+    $this->assertSame('form_only', $this->workspace('mine')->get('field_visibility')->value);
+  }
+
+  /**
+   * The general settings route returns the presave error atomically.
+   */
+  #[DataProvider('restrictedVisibilityModes')]
+  public function testSettingsRejectRestrictedVisibility(string $mode, string $other): void {
+    $owner = $this->accounts['owner'];
+    $group = $this->workspace('mine');
+    $stored = $group->get('field_visibility')->value;
+    $name = $group->get('field_platform_name')->value;
+    $response = $this->patchGeneral('mine', $owner, [
+      'field_visibility' => $mode,
+      'field_platform_name' => 'Rejected map name',
+    ]);
+    $this->assertSame(422, $response->getStatusCode());
+    $this->assertSame(
+      ['error' => sprintf('field_visibility cannot be set to "%s" in self-service mode.', $mode)],
+      json_decode((string) $response->getContent(), TRUE),
+    );
+    $group = $this->workspace('mine');
+    $this->assertSame($stored, $group->get('field_visibility')->value);
+    $this->assertSame($name, $group->get('field_platform_name')->value);
+
+    $this->assertSame(403, $this->patchGeneral('mine', $owner, ['field_visibility' => 'blocked'])->getStatusCode());
+    $group->set('field_visibility', 'blocked')->save();
+    $this->assertSame(403, $this->patchGeneral('mine', $owner, ['field_visibility' => $other])->getStatusCode());
+  }
+
+  /**
+   * Provides each restricted mode and the other restricted mode.
+   */
+  public static function restrictedVisibilityModes(): array {
+    return [
+      'private' => ['authenticated', 'submission_only'],
+      'submission only' => ['submission_only', 'authenticated'],
+    ];
+  }
+
+  /**
+   * Asserts a direct entity save fails with the presave exception.
+   */
+  private function assertVisibilitySaveRejected(GroupInterface $group, string $mode): void {
+    try {
+      $group->save();
+      $this->fail('The restricted visibility was saved.');
+    }
+    catch (EntityStorageException $e) {
+      $refusal = $e->getPrevious();
+      $this->assertInstanceOf(UnprocessableEntityHttpException::class, $refusal);
+      $this->assertSame(sprintf('field_visibility cannot be set to "%s" in self-service mode.', $mode), $refusal->getMessage());
+    }
   }
 
   /**

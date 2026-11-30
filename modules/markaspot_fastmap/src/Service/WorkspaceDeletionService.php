@@ -60,6 +60,13 @@ class WorkspaceDeletionService {
    */
   private const SCHEDULE_COLLECTION = 'markaspot_fastmap_workspace_deletions';
 
+  /**
+   * The group and recorded visibility during the restore save.
+   *
+   * @var array{\Drupal\group\Entity\GroupInterface, string}|null
+   */
+  private static ?array $restoringVisibility = NULL;
+
   public function __construct(
     protected readonly EntityTypeManagerInterface $entityTypeManager,
     protected readonly KeyValueExpirableFactoryInterface $keyValueExpirable,
@@ -383,14 +390,30 @@ class WorkspaceDeletionService {
       // mail still reaches the admin before the demo cron removes it.
       $group->set('field_expiry_date', max($priorExpiry, $this->time->getRequestTime() + 2 * 86400));
     }
+    $prior = (string) ($schedule['prior_visibility'] ?? '');
     if ($group->hasField('field_visibility')) {
-      $prior = (string) ($schedule['prior_visibility'] ?? '');
       $group->set('field_visibility', $prior !== '' && $prior !== 'blocked' ? $prior : NULL);
     }
-    $group->save();
+    $previousRestore = self::$restoringVisibility;
+    self::$restoringVisibility = [$group, $prior];
+    try {
+      $group->save();
+    }
+    finally {
+      self::$restoringVisibility = $previousRestore;
+    }
     $store->delete((string) $group->id());
     $this->logger->notice('Scheduled deletion of workspace @id cancelled; workspace restored.', ['@id' => $group->id()]);
     return TRUE;
+  }
+
+  /**
+   * Checks whether this save is restoring the recorded visibility.
+   */
+  public static function isRestoringVisibility(GroupInterface $group, string $visibility): bool {
+    return self::$restoringVisibility !== NULL
+      && self::$restoringVisibility[0] === $group
+      && self::$restoringVisibility[1] === $visibility;
   }
 
   /**

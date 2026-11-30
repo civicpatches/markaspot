@@ -41,6 +41,7 @@ use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupMembership as GroupMembershipEntity;
 use Drupal\group\Entity\GroupRelationshipInterface;
 use Drupal\group\PermissionScopeInterface;
+use Drupal\markaspot_fastmap\Service\WorkspaceDeletionService;
 use Drupal\markaspot_group\Entity\ProtectedGroup;
 use Drupal\markaspot_group\Exception\OrganisationDeleteBlockedException;
 use Drupal\markaspot_group\Field\AssigneeLabelItemList;
@@ -56,6 +57,7 @@ use Drupal\user\Entity\User;
 use Drupal\user\UserInterface;
 use Drupal\views\ViewExecutable;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
  * Implements hook_mail().
@@ -140,6 +142,36 @@ function markaspot_group_entity_presave(EntityInterface $entity): void {
   if ($entity instanceof GroupInterface && _markaspot_group_is_jurisdiction_group($entity)) {
     _markaspot_group_presave_jur_service_categories($entity);
   }
+}
+
+/**
+ * Implements hook_group_presave().
+ */
+function markaspot_group_group_presave(GroupInterface $group): void {
+  if (!_markaspot_group_is_jurisdiction_group($group) || !$group->hasField('field_visibility')) {
+    return;
+  }
+
+  $visibility = (string) $group->get('field_visibility')->value;
+  $modules = \Drupal::moduleHandler();
+  if (!in_array($visibility, ['authenticated', 'submission_only'], TRUE) || !WorkspaceTier::isSelfService($modules)) {
+    return;
+  }
+
+  if (!$group->isNew()) {
+    // Compare against storage even if the caller supplied an original entity.
+    $stored = \Drupal::entityTypeManager()->getStorage('group')->loadUnchanged($group->id());
+    $previous = $stored instanceof GroupInterface && $stored->hasField('field_visibility')
+      ? (string) $stored->get('field_visibility')->value
+      : '';
+    if ($previous === $visibility || ($previous === 'blocked'
+      && $modules->moduleExists('markaspot_fastmap')
+      && WorkspaceDeletionService::isRestoringVisibility($group, $visibility))) {
+      return;
+    }
+  }
+
+  throw new UnprocessableEntityHttpException(sprintf('field_visibility cannot be set to "%s" in self-service mode.', $visibility));
 }
 
 /**

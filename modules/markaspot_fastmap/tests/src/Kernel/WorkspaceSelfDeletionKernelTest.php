@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_fastmap\Kernel;
 
+use Drupal\Core\Entity\EntityStorageException;
 use Drupal\Core\Test\AssertMailTrait;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
@@ -20,8 +21,10 @@ use Drupal\taxonomy\Entity\Vocabulary;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
 use Drupal\user\UserInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
  * Tests the self-service deletion of a FastMap workspace.
@@ -279,6 +282,58 @@ final class WorkspaceSelfDeletionKernelTest extends KernelTestBase {
 
     $this->assertSame(0, $service->processDue($scheduled + 1));
     $this->assertNotNull($this->reloadWorkspace());
+  }
+
+  /**
+   * Only the deletion service can restore legacy visibility after blocking.
+   */
+  #[DataProvider('legacyVisibilityModes')]
+  public function testDeletionAndRestoreOfLegacyVisibility(string $mode): void {
+    $this->setSetting('markaspot_operating_mode', 'self_hosted');
+    $this->workspace->set('field_visibility', $mode)->save();
+    $this->setSetting('markaspot_operating_mode', 'saas');
+
+    $service = $this->service();
+    $this->assertSame('sent', $service->request($this->workspace, $this->admin, 'pothole-patrol', 'https://fastmap.test')['status']);
+    $confirmed = $service->confirm($this->tokenFromMail(), TRUE);
+    $this->assertSame('scheduled', $confirmed['status']);
+    $this->assertSame($mode, $service->getSchedule((int) $this->workspace->id())['prior_visibility']);
+    $group = $this->reloadWorkspace();
+    $this->assertFalse($group->isPublished());
+    $this->assertSame('blocked', $group->get('field_visibility')->value);
+
+    try {
+      $group->set('field_visibility', $mode)->save();
+      $this->fail('A direct save restored the scheduled visibility.');
+    }
+    catch (EntityStorageException $e) {
+      $this->assertInstanceOf(UnprocessableEntityHttpException::class, $e->getPrevious());
+    }
+
+    $group = $this->reloadWorkspace();
+    $this->assertSame('blocked', $group->get('field_visibility')->value);
+    $this->assertTrue($service->restore($group));
+    $group = $this->reloadWorkspace();
+    $this->assertTrue($group->isPublished());
+    $this->assertSame($mode, $group->get('field_visibility')->value);
+    $this->assertNull($service->getSchedule((int) $group->id()));
+    $this->assertSame(0, $service->processDue($confirmed['scheduled_for']));
+
+    $this->assertSame('sent', $service->request($group, $this->admin, 'pothole-patrol', 'https://fastmap.test')['status']);
+    $confirmed = $service->confirm($this->tokenFromMail(), TRUE);
+    $this->assertSame('scheduled', $confirmed['status']);
+    $this->assertSame(1, $service->processDue($confirmed['scheduled_for']));
+    $this->assertNull($this->reloadWorkspace());
+  }
+
+  /**
+   * Provides the visibility modes that can only be restored in self-service.
+   */
+  public static function legacyVisibilityModes(): array {
+    return [
+      'private' => ['authenticated'],
+      'submission only' => ['submission_only'],
+    ];
   }
 
   /**
