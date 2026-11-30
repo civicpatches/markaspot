@@ -88,8 +88,10 @@ final class LegacyNotesMigration {
       $query->condition('nid', $ids, 'IN');
     }
     else {
+      // Equality on padded collations treats spaces like an empty string.
+      // Match the exact empty-string check used when processing a note by ID.
       $query->condition('field_jurisdiction.target_id', $jurisdiction)
-        ->condition('field_notes.value', '', '<>');
+        ->condition('field_notes.value', '', 'NOT LIKE');
     }
     return array_map('intval', array_values($query->execute()));
   }

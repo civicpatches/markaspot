@@ -187,6 +187,22 @@ final class LegacyNotesMigrationKernelTest extends KernelTestBase {
   }
 
   /**
+   * A note consisting of spaces is nonempty in both paging and explicit plans.
+   */
+  public function testCandidatesPreserveWhitespaceOnlyNotes(): void {
+    $blank = $this->fixture('plain_text', '   ');
+    $empty = $this->fixture('plain_text', '');
+    $nid = (int) $blank->id();
+    $this->assertSame([$nid], $this->migration->candidates(69, 0, 100));
+    $this->assertSame('would_migrate', $this->migration->process($nid, 69)['status']);
+    $this->assertSame('empty', $this->migration->process((int) $empty->id(), 69)['status']);
+    $this->assertSame('migrated', $this->migration->process($nid, 69, TRUE)['status']);
+    $this->assertSame('already_migrated', $this->migration->process($nid, 69)['status']);
+    $stored = Node::load($nid);
+    $this->assertSame('   ', $stored->get('field_notes')->value);
+  }
+
+  /**
    * HTML becomes safe readable text; raw source and its format remain intact.
    */
   public function testHtmlAndNullFormats(): void {
