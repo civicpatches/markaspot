@@ -23,6 +23,9 @@ function markaspot_agent_schema(): array {
         // The report's default category and revision when the proposal opened.
         'source_category' => $optional_id,
         'source_revision' => $optional_id,
+        // Observed default revisions before and after a failed decision step.
+        'recovery_from_revision' => $optional_id,
+        'recovery_revision' => $optional_id,
         'proposed_category' => $id,
         // Open rows have 1 in this slot. NULL frees it for the next proposal.
         'open_slot' => ['type' => 'int', 'size' => 'tiny', 'default' => 1],
@@ -56,19 +59,4 @@ function markaspot_agent_schema(): array {
       'indexes' => ['proposal' => ['proposal_id']],
     ],
   ];
-}
-
-/**
- * Stores proposal origins and allows an unavailable saving revision.
- */
-function markaspot_agent_update_11001(): void {
-  $schema = \Drupal::database()->schema();
-  $optional_id = ['type' => 'int', 'unsigned' => TRUE];
-  // Existing proof rows have no recorded origin to recover from.
-  foreach (['source_category', 'source_revision'] as $field) {
-    if (!$schema->fieldExists('markaspot_agent_proposal', $field)) {
-      $schema->addField('markaspot_agent_proposal', $field, $optional_id);
-    }
-  }
-  $schema->changeField('markaspot_agent_event', 'revision_id', 'revision_id', $optional_id);
 }

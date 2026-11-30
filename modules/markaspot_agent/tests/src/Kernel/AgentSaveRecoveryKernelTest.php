@@ -32,6 +32,18 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   private bool $overwriteRevision = FALSE;
 
   /**
+   * Recovery candidates eligible for the one-shot fixture error.
+   *
+   * @var list<int>
+   */
+  private array $cronCandidates = [];
+
+  /**
+   * The candidate that threw during cron.
+   */
+  private ?int $failedCandidate = NULL;
+
+  /**
    * {@inheritdoc}
    */
   protected function setUp(): void {
@@ -119,6 +131,85 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
+   * A text save after promotion cannot stand in for the older pending revision.
+   */
+  public function testPromotedOlderPendingRevisionIsUnavailable(): void {
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $pending = clone $this->report;
+    $pending->setNewRevision(TRUE);
+    $pending->isDefaultRevision(FALSE);
+    $pending->set('field_category', $this->target->id())->save();
+    $pendingRevision = (int) $pending->getRevisionId();
+    $this->assertFalse($pending->isDefaultRevision());
+
+    $this->report->setNewRevision(TRUE);
+    $this->report->set('body', ['value' => 'Text before the proposal', 'format' => 'plain_text'])->save();
+    $sourceRevision = (int) $this->report->getRevisionId();
+    $this->assertGreaterThan($pendingRevision, $sourceRevision);
+    $this->database->update('markaspot_agent_proposal')
+      ->fields(['source_revision' => $sourceRevision])
+      ->condition('id', $this->proposal)->execute();
+
+    $this->report = $storage->loadRevision($pendingRevision);
+    $this->assertFalse($this->report->isDefaultRevision());
+    $this->overwriteRevision = TRUE;
+    $this->report->isDefaultRevision(TRUE);
+    $this->assertSame($pendingRevision, $this->saveWithFailedEventInsert());
+    $this->assertSame($pendingRevision, (int) $this->assertStoredCategory($this->target)->getRevisionId());
+    $this->overwriteRevision = FALSE;
+    $this->report->setNewRevision(TRUE);
+    $this->report->set('body', ['value' => 'Text after promotion', 'format' => 'plain_text'])->save();
+    $this->assertGreaterThan($sourceRevision, (int) $this->report->getRevisionId());
+
+    $this->runCron();
+    $this->assertLateEnd(NULL, (int) $this->target->id());
+  }
+
+  /**
+   * A PHP error in one candidate leaves the other decisions recoverable.
+   */
+  public function testCronContinuesAfterCandidateError(): void {
+    $proposals = [];
+    for ($index = 0; $index < 3; $index++) {
+      if ($index > 0) {
+        $this->createReport(['request_id' => '2026-00' . ($index + 1)]);
+      }
+      $this->saveWithFailedEventInsert();
+      $proposals[(int) $this->report->id()] = $this->proposal;
+    }
+    $this->cronCandidates = array_keys($proposals);
+
+    $this->runCron();
+
+    $this->assertNotNull($this->failedCandidate);
+    $failedProposal = $proposals[$this->failedCandidate];
+    $open = $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->fields('proposal', ['id'])->condition('open_slot', 1)->execute()->fetchCol();
+    $this->assertSame([$failedProposal], array_map('intval', $open));
+    $ended = array_map('intval', array_column($this->events(), 'proposal_id'));
+    $this->assertEqualsCanonicalizing(array_values(array_diff($proposals, [$failedProposal])), $ended);
+  }
+
+  /**
+   * Throws on the first candidate loaded during the test's cron pass.
+   *
+   * @param \Drupal\node\NodeInterface[] $nodes
+   *   The loaded nodes.
+   */
+  #[Hook('node_load')]
+  public function failOneCronCandidate(array $nodes): void {
+    if ($this->failedCandidate !== NULL) {
+      return;
+    }
+    foreach ($this->cronCandidates as $nid) {
+      if (isset($nodes[$nid])) {
+        $this->failedCandidate = $nid;
+        throw new \Error('Fictional recovery failure.');
+      }
+    }
+  }
+
+  /**
    * Deleting the deciding revision leaves later snapshots without provenance.
    */
   public function testDeletedDecidingRevisionIsUnavailable(): void {
@@ -199,7 +290,10 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     });
     $schema->addField('markaspot_agent_event', 'kind', ['type' => 'varchar_ascii', 'length' => 32, 'not null' => TRUE]);
     $this->assertStoredCategory($this->target);
-    $this->assertSame($before, $this->proposalRow());
+    $this->assertSame(
+      array_diff_key($before, array_flip(['recovery_from_revision', 'recovery_revision'])),
+      array_diff_key($this->proposalRow(), array_flip(['recovery_from_revision', 'recovery_revision'])),
+    );
     $this->assertOpen();
     $this->assertNotNull($this->outerRevision);
     return $this->outerRevision;

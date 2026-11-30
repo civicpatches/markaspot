@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
+use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\group\Entity\Group;
 use Drupal\services_api_key_auth\Entity\ApiKey;
 use Drupal\user\Entity\User;
@@ -17,6 +18,11 @@ use Symfony\Component\HttpFoundation\Response;
 #[TestGroup('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentListSignKernelTest extends AgentReportListTestBase {
+
+  /**
+   * Counts service request loads during the observed signs request.
+   */
+  private ?int $reportLoads = NULL;
 
   /**
    * Restricts signs to requested UUIDs the acting account can decide.
@@ -65,6 +71,50 @@ final class AgentListSignKernelTest extends AgentReportListTestBase {
     $this->assertSame(404, $foreign->getStatusCode());
     [$invalid] = $this->signs($requested, $this->moderatorA, $this->officeA);
     $this->assertSame(404, $invalid->getStatusCode());
+  }
+
+  /**
+   * Loads only requested reports with an open proposal in the addressed city.
+   */
+  public function testIneligibleUuidsDoNotLoadReports(): void {
+    $local = $this->report('Office A', $this->officeA);
+    $this->propose($local);
+    $foreign = $this->report('Other city', root: $this->otherCity);
+    $this->propose($foreign, $this->otherCity);
+    $withoutProposal = $this->report('No proposal', $this->officeA);
+    $closed = $this->report('Closed proposal', $this->officeA);
+    $proposal = $this->propose($closed);
+    $this->database->update('markaspot_agent_proposal')
+      ->fields(['open_slot' => NULL, 'end_kind' => 'obsolete'])
+      ->condition('id', $proposal)
+      ->execute();
+    $this->container->get('entity_type.manager')->getStorage('node')->resetCache();
+    $uuids = [$foreign->uuid(), $withoutProposal->uuid(), $closed->uuid(), $this->container->get('uuid')->generate()];
+
+    $this->reportLoads = 0;
+    $this->assertSigns([], $this->signs($uuids, $this->moderatorA));
+    $this->assertSame(0, $this->reportLoads);
+    $uuids[] = $local->uuid();
+    $this->assertSigns([$local->uuid() => $this->target->getName()], $this->signs($uuids, $this->moderatorA));
+    $this->assertSame(1, $this->reportLoads);
+  }
+
+  /**
+   * Counts service request entities loaded from storage.
+   *
+   * @param \Drupal\node\NodeInterface[] $nodes
+   *   The loaded nodes.
+   */
+  #[Hook('node_load')]
+  public function observeReportLoads(array $nodes): void {
+    if ($this->reportLoads === NULL) {
+      return;
+    }
+    foreach ($nodes as $node) {
+      if ($node->bundle() === 'service_request') {
+        $this->reportLoads++;
+      }
+    }
   }
 
   /**

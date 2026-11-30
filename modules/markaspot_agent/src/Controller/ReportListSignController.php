@@ -7,6 +7,7 @@ namespace Drupal\markaspot_agent\Controller;
 use Drupal\Component\Uuid\Uuid;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\markaspot_agent\SaveActor;
 use Drupal\taxonomy\TermInterface;
@@ -31,6 +32,7 @@ final class ReportListSignController {
     private readonly AccountProxyInterface $account,
     private readonly EntityTypeManagerInterface $entityTypeManager,
     private readonly ReportProposalEligibility $eligibility,
+    private readonly ProposalStore $proposals,
   ) {}
 
   /**
@@ -45,11 +47,8 @@ final class ReportListSignController {
       throw new NotFoundHttpException();
     }
 
-    $uuids = $this->requestedUuids($request);
-    $reports = $uuids === [] ? [] : $this->entityTypeManager->getStorage('node')->loadByProperties([
-      'type' => 'service_request',
-      'uuid' => $uuids,
-    ]);
+    $ids = $this->proposals->openReportIdsForUuids($root, $this->requestedUuids($request));
+    $reports = $this->entityTypeManager->getStorage('node')->loadMultiple($ids);
     $targets = $this->eligibility->targets($root, $this->account, $reports);
     $terms = $this->entityTypeManager->getStorage('taxonomy_term')->loadMultiple(array_values($targets));
     $signs = [];

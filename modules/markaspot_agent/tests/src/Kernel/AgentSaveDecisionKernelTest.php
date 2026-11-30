@@ -363,12 +363,19 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
    */
   public function testFailedEventInsertRollsBackAgentWrites(): void {
     $proposal = $this->proposalRow();
+    $beforeRevision = (int) $this->assertStoredCategory($this->source)->getRevisionId();
     $this->assertTrue($this->database->schema()->dropField('markaspot_agent_event', 'kind'));
     $this->withCookieAccount(function (): void {
       $this->report->set('field_category', $this->target->id())->save();
     });
     $this->assertStoredCategory($this->target);
-    $this->assertSame($proposal, $this->proposalRow());
+    $after = $this->proposalRow();
+    $this->assertSame($beforeRevision, (int) $after['recovery_from_revision']);
+    $this->assertSame((int) $this->report->getRevisionId(), (int) $after['recovery_revision']);
+    $this->assertSame(
+      array_diff_key($proposal, array_flip(['recovery_from_revision', 'recovery_revision'])),
+      array_diff_key($after, array_flip(['recovery_from_revision', 'recovery_revision'])),
+    );
     $this->assertOpen();
   }
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\markaspot_agent\Hook;
 
 use Drupal\Core\Database\Connection;
+use Drupal\Core\Database\Transaction;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Hook\Attribute\Hook;
@@ -12,6 +13,7 @@ use Drupal\Core\Hook\Order\Order;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\SaveActor;
 use Drupal\node\NodeInterface;
+use Drupal\node\NodeStorageInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -22,7 +24,7 @@ final class AgentHooks {
   /**
    * Original values and revision for the outer update of each report object.
    *
-   * @var \WeakMap<\Drupal\node\NodeInterface, array{category: ?int, offices: list<int>, revision: ?int, actor: int|string, proposal: array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int}}>
+   * @var \WeakMap<\Drupal\node\NodeInterface, array{category: ?int, offices: list<int>, revision: ?int, from_revision: int, new_revision: bool, actor: int|string|null, proposal: array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int}}>
    */
   private \WeakMap $updates;
 
@@ -83,9 +85,12 @@ final class AgentHooks {
         'category' => $this->category($original),
         'offices' => $this->offices($original),
         'revision' => NULL,
-        'actor' => $this->actor->identify(),
+        'from_revision' => (int) $original->getRevisionId(),
+        'new_revision' => $node->isNewRevision(),
+        'actor' => NULL,
         'proposal' => $proposal,
       ];
+      $this->updates[$node]['actor'] = $this->actor->identify();
     }
     catch (\Throwable) {
       // A failed capture leaves the proposal open without affecting the save.
@@ -118,6 +123,7 @@ final class AgentHooks {
     $savepoint = NULL;
     $update = NULL;
     $failed = FALSE;
+    $changed = FALSE;
     try {
       // Group can re-save the same node object while changing a relationship.
       if (!isset($this->updates[$node]) || _markaspot_group_is_syncing()) {
@@ -126,7 +132,7 @@ final class AgentHooks {
       $update = $this->updates[$node];
       unset($this->updates[$node]);
       if ($update['revision'] === NULL) {
-        $failed = TRUE;
+        $failed = $update['actor'] !== NULL;
         return;
       }
 
@@ -143,21 +149,24 @@ final class AgentHooks {
       }
       $category = $stored instanceof NodeInterface ? $this->category($stored) : NULL;
       if ($stored instanceof NodeInterface && $update['category'] !== $category) {
-        $this->proposals->end(
-          $update['proposal'],
-          $update['revision'],
-          $update['actor'],
-          $update['category'],
-          $category,
-          $update['offices'],
-          $this->offices($stored),
-        );
+        $changed = TRUE;
+        if ($update['actor'] !== NULL) {
+          $this->proposals->end(
+            $update['proposal'],
+            $update['revision'],
+            $update['actor'],
+            $update['category'],
+            $category,
+            $update['offices'],
+            $this->offices($stored),
+          );
+        }
       }
       $savepoint->commitOrRelease();
     }
     catch (\Throwable) {
       // Keep the product save independent of a failed proposal step.
-      $failed = TRUE;
+      $failed = $update === NULL || $update['actor'] !== NULL;
       try {
         $savepoint?->rollBack();
       }
@@ -177,6 +186,33 @@ final class AgentHooks {
       if ($failed) {
         $this->signalSaveFailure($node, $update['proposal']['id'] ?? NULL, $update['revision'] ?? NULL);
       }
+      if ($update !== NULL && $changed && ($failed || $update['actor'] === NULL)) {
+        // Revision IDs alone cannot establish the order of promotions.
+        $exact = $update['new_revision'] && $update['proposal']['source_revision'] !== NULL
+          && $update['revision'] > $update['from_revision']
+          && $update['revision'] > $update['proposal']['source_revision'];
+        $this->rememberRecoveryRevisions(
+          $update['proposal']['id'],
+          $exact ? $update['from_revision'] : NULL,
+          $exact ? $update['revision'] : NULL,
+        );
+      }
+    }
+  }
+
+  /**
+   * Records revision evidence separately from the failed decision write.
+   */
+  private function rememberRecoveryRevisions(int $proposal, ?int $before, ?int $after): void {
+    $savepoint = NULL;
+    try {
+      $savepoint = $this->database->startTransaction();
+      $this->proposals->rememberRecoveryRevisions($proposal, $before, $after);
+      $savepoint->commitOrRelease();
+      $savepoint = NULL;
+    }
+    catch (\Throwable) {
+      $this->rollBackRecovery($savepoint);
     }
   }
 
@@ -201,90 +237,104 @@ final class AgentHooks {
    */
   #[Hook('cron')]
   public function recoverCategoryChanges(): void {
-    $storage = $this->entityTypeManager->getStorage('node');
-    foreach ($this->proposals->recoveryCandidates() as $nid) {
-      $transaction = $this->database->startTransaction();
-      try {
-        // Serialize with default-revision saves before rereading the proposal.
-        $locked = $this->database->select('node', 'node')->fields('node', ['nid'])
-          ->condition('nid', $nid)->forUpdate()->execute()->fetchField();
-        $proposal = $locked ? $this->proposals->findOpen($nid) : NULL;
-        if ($proposal !== NULL && ($proposal['source_revision'] !== NULL || $proposal['source_category'] !== NULL)) {
-          $stored = $storage->loadUnchanged($nid);
-          if ($stored instanceof NodeInterface && $stored->bundle() === 'service_request' && $this->category($stored) !== $proposal['source_category']) {
-            [$before, $after] = $this->categoryChangeRevisions($stored, $proposal['source_revision'], $proposal['source_category']);
-            $this->proposals->endLateCategoryChange(
-              $proposal['id'],
-              $after === NULL ? NULL : (int) $after->getRevisionId(),
-              $proposal['source_category'],
-              $this->category($after ?? $stored),
-              $before === NULL ? [] : $this->offices($before),
-              $this->offices($after ?? $stored),
-            );
+    try {
+      /** @var \Drupal\node\NodeStorageInterface $storage */
+      $storage = $this->entityTypeManager->getStorage('node');
+      foreach ($this->proposals->recoveryCandidates() as $nid) {
+        $transaction = NULL;
+        try {
+          $transaction = $this->database->startTransaction();
+          $this->recoverReport($nid, $storage);
+          $transaction->commitOrRelease();
+          $transaction = NULL;
+        }
+        catch (\Throwable) {
+          if (!$this->rollBackRecovery($transaction)) {
+            // A failed rollback leaves the connection's state uncertain.
+            return;
           }
         }
-        $transaction->commitOrRelease();
       }
-      catch (\Throwable $failure) {
-        $transaction->rollBack();
-        throw $failure;
-      }
+    }
+    catch (\Throwable) {
+      // Setup and candidate enumeration must not interrupt other cron hooks.
     }
   }
 
   /**
-   * Finds a category change in the retained history of default revisions.
+   * Checks and ends one proposal under the report's row lock.
+   */
+  private function recoverReport(int $nid, NodeStorageInterface $storage): void {
+    // Serialize with default revision saves before rereading the proposal.
+    $locked = $this->database->select('node', 'node')->fields('node', ['nid'])
+      ->condition('nid', $nid)->forUpdate()->execute()->fetchField();
+    $proposal = $locked ? $this->proposals->findOpen($nid) : NULL;
+    if ($proposal === NULL || ($proposal['source_revision'] === NULL && $proposal['source_category'] === NULL)) {
+      return;
+    }
+    $stored = $storage->loadUnchanged($nid);
+    if (!$stored instanceof NodeInterface || $stored->bundle() !== 'service_request' || $this->category($stored) === $proposal['source_category']) {
+      return;
+    }
+    [$before, $after] = $this->categoryChangeRevisions($storage, $stored, $proposal);
+    $this->proposals->endLateCategoryChange(
+      $proposal['id'],
+      $after === NULL ? NULL : (int) $after->getRevisionId(),
+      $proposal['source_category'],
+      $this->category($after ?? $stored),
+      $before === NULL ? [] : $this->offices($before),
+      $this->offices($after ?? $stored),
+    );
+  }
+
+  /**
+   * Guards rollback and transaction destruction.
+   */
+  private function rollBackRecovery(?Transaction &$transaction): bool {
+    $rolledBack = TRUE;
+    try {
+      $transaction?->rollBack();
+    }
+    catch (\Throwable) {
+      $rolledBack = FALSE;
+    }
+    try {
+      $transaction = NULL;
+    }
+    catch (\Throwable) {
+      // Destruction can also throw while Drupal unwinds a transaction.
+      $rolledBack = FALSE;
+    }
+    return $rolledBack;
+  }
+
+  /**
+   * Loads the retained revisions observed during the missed category save.
+   *
+   * @param \Drupal\node\NodeStorageInterface $storage
+   *   The report storage.
+   * @param \Drupal\node\NodeInterface $stored
+   *   The report's current default revision.
+   * @param array{source_category: ?int, recovery_from_revision: ?int, recovery_revision: ?int} $proposal
+   *   The proposal's category and observed revision IDs.
    *
    * @return array{?\Drupal\node\NodeInterface, ?\Drupal\node\NodeInterface}
    *   The revisions immediately before and after the change, when known.
    */
-  private function categoryChangeRevisions(NodeInterface $stored, ?int $sourceRevision, ?int $sourceCategory): array {
-    $unknown = [NULL, NULL];
-    if ($sourceRevision === NULL || $sourceRevision >= (int) $stored->getRevisionId()) {
-      return $unknown;
+  private function categoryChangeRevisions(NodeStorageInterface $storage, NodeInterface $stored, array $proposal): array {
+    if ($proposal['recovery_from_revision'] === NULL || $proposal['recovery_revision'] === NULL
+      || $proposal['recovery_revision'] > (int) $stored->getRevisionId()) {
+      return [NULL, NULL];
     }
 
-    /** @var \Drupal\node\NodeStorageInterface $storage */
-    $storage = $this->entityTypeManager->getStorage('node');
-    $revisions = $this->database->select('node_revision', 'revision')->fields('revision', ['vid'])
-      ->condition('nid', $stored->id())->condition('vid', $sourceRevision, '>=')
-      ->condition('revision_default', 1)->orderBy('vid')->execute()->fetchCol();
-    if ($revisions === [] || (int) reset($revisions) !== $sourceRevision || (int) end($revisions) !== (int) $stored->getRevisionId()) {
-      return $unknown;
+    $before = $storage->loadRevision($proposal['recovery_from_revision']);
+    $after = $storage->loadRevision($proposal['recovery_revision']);
+    if (!$before instanceof NodeInterface || !$after instanceof NodeInterface
+      || $before->id() !== $stored->id() || $after->id() !== $stored->id()
+      || $this->category($before) !== $proposal['source_category'] || $this->category($after) === $proposal['source_category']) {
+      return [NULL, NULL];
     }
-
-    $before = $after = NULL;
-    foreach ($revisions as $vid) {
-      $revision = $storage->loadRevision($vid);
-      if (!$revision instanceof NodeInterface) {
-        return $unknown;
-      }
-      if ($this->category($revision) === $sourceCategory) {
-        if ($after !== NULL) {
-          // A return followed by another change leaves multiple boundaries.
-          return $unknown;
-        }
-        $before = $revision;
-      }
-      elseif ($before === NULL) {
-        // The source revision itself no longer has the source category.
-        return $unknown;
-      }
-      elseif ($after === NULL) {
-        $after = $revision;
-      }
-    }
-    if ($after === NULL) {
-      return $unknown;
-    }
-
-    // A missing ID could have held an earlier category change. IDs belonging
-    // to other reports or pending revisions still account for their slots.
-    $firstChanged = (int) $after->getRevisionId();
-    $retained = (int) $this->database->select('node_revision', 'revision')
-      ->condition('vid', [$sourceRevision, $firstChanged], 'BETWEEN')
-      ->countQuery()->execute()->fetchField();
-    return $retained === $firstChanged - $sourceRevision + 1 ? [$before, $after] : $unknown;
+    return [$before, $after];
   }
 
   /**
