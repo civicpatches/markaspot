@@ -1,0 +1,97 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\markaspot_agent;
+
+use Drupal\Component\Datetime\TimeInterface;
+use Drupal\Core\Database\Connection;
+
+/**
+ * Writes a proposal end and its event in the report save transaction.
+ */
+final class ProposalStore {
+
+  /**
+   * Constructs the proposal store.
+   */
+  public function __construct(
+    private readonly Connection $database,
+    private readonly TimeInterface $time,
+  ) {}
+
+  /**
+   * Ends the open proposal if it is still open at the time of the write.
+   *
+   * @param int $nid
+   *   The report ID.
+   * @param int $revision
+   *   The outer save's revision ID.
+   * @param int|string $actor
+   *   The acting account ID or the system path code.
+   * @param int|null $oldCategory
+   *   The category before the save.
+   * @param int|null $newCategory
+   *   The final stored category.
+   * @param list<int> $oldOffices
+   *   The offices before the save.
+   * @param list<int> $newOffices
+   *   The final stored offices.
+   */
+  public function end(
+    int $nid,
+    int $revision,
+    int|string $actor,
+    ?int $oldCategory,
+    ?int $newCategory,
+    array $oldOffices,
+    array $newOffices,
+  ): void {
+    $proposal = $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->fields('proposal', ['id', 'proposed_category'])
+      ->condition('nid', $nid)
+      ->condition('open_slot', 1)
+      ->execute()
+      ->fetchAssoc();
+    if ($proposal === FALSE) {
+      return;
+    }
+
+    $person = is_int($actor);
+    $kind = match (TRUE) {
+      !$person => 'obsolete',
+      $newCategory === (int) $proposal['proposed_category'] => 'accepted',
+      default => 'set_manually',
+    };
+    $cause = $person ? NULL : 'category_changed_automatically';
+    $now = $this->time->getCurrentTime();
+
+    $ended = $this->database->update('markaspot_agent_proposal')
+      ->fields([
+        'open_slot' => NULL,
+        'end_kind' => $kind,
+        'end_cause' => $cause,
+        'ended_at' => $now,
+        'chosen_category' => $person ? $newCategory : NULL,
+      ])
+      ->condition('id', $proposal['id'])
+      ->condition('open_slot', 1)
+      ->execute();
+    if ($ended === 1) {
+      $this->database->insert('markaspot_agent_event')->fields([
+        'proposal_id' => $proposal['id'],
+        'revision_id' => $revision,
+        'actor_id' => $person ? $actor : NULL,
+        'system_path' => $person ? NULL : $actor,
+        'kind' => $kind,
+        'cause' => $cause,
+        'recorded_at' => $now,
+        'category_before' => $oldCategory,
+        'category_after' => $newCategory,
+        'offices_before' => json_encode($oldOffices, JSON_THROW_ON_ERROR),
+        'offices_after' => json_encode($newOffices, JSON_THROW_ON_ERROR),
+      ])->execute();
+    }
+  }
+
+}

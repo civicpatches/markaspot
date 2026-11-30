@@ -1,0 +1,53 @@
+<?php
+
+/**
+ * @file
+ * Storage for category proposals and their decision events.
+ */
+
+declare(strict_types=1);
+
+/**
+ * Implements hook_schema().
+ */
+function markaspot_agent_schema(): array {
+  $id = ['type' => 'int', 'unsigned' => TRUE, 'not null' => TRUE];
+  $optional_id = ['type' => 'int', 'unsigned' => TRUE];
+  return [
+    'markaspot_agent_proposal' => [
+      'description' => 'Category proposals for service requests.',
+      'fields' => [
+        'id' => ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE],
+        'nid' => $id,
+        'proposed_category' => $id,
+        // Open rows have 1 in this slot. NULL frees it for the next proposal.
+        'open_slot' => ['type' => 'int', 'size' => 'tiny', 'default' => 1],
+        'end_kind' => ['type' => 'varchar_ascii', 'length' => 32],
+        'end_cause' => ['type' => 'varchar_ascii', 'length' => 32],
+        'ended_at' => $optional_id,
+        'chosen_category' => $optional_id,
+      ],
+      'primary key' => ['id'],
+      'unique keys' => ['open_proposal' => ['nid', 'open_slot']],
+    ],
+    'markaspot_agent_event' => [
+      'description' => 'Append-only record of proposal decisions.',
+      'fields' => [
+        'id' => ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE],
+        'proposal_id' => $id,
+        'revision_id' => $id,
+        'actor_id' => $optional_id,
+        'system_path' => ['type' => 'varchar_ascii', 'length' => 32],
+        'kind' => ['type' => 'varchar_ascii', 'length' => 32, 'not null' => TRUE],
+        'cause' => ['type' => 'varchar_ascii', 'length' => 32],
+        'recorded_at' => $id,
+        'category_before' => $optional_id,
+        'category_after' => $optional_id,
+        'offices_before' => ['type' => 'text', 'not null' => TRUE],
+        'offices_after' => ['type' => 'text', 'not null' => TRUE],
+      ],
+      'primary key' => ['id'],
+      'indexes' => ['proposal' => ['proposal_id']],
+    ],
+  ];
+}

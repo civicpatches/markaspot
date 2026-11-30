@@ -1,0 +1,304 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\Tests\markaspot_agent\Kernel;
+
+use Drupal\Core\Database\Connection;
+use Drupal\Core\Database\Statement\FetchAs;
+use Drupal\field\Entity\FieldConfig;
+use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\group\Entity\Group;
+use Drupal\group\Entity\GroupType;
+use Drupal\KernelTests\KernelTestBase;
+use Drupal\node\Entity\NodeType;
+use Drupal\node\NodeInterface;
+use Drupal\taxonomy\Entity\Term;
+use Drupal\taxonomy\Entity\Vocabulary;
+use Drupal\user\Entity\User;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Session\Session;
+use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
+
+/**
+ * Provides fictional service requests, groups and cookie sessions for proofs.
+ */
+abstract class AgentReportTestBase extends KernelTestBase {
+
+  /**
+   * {@inheritdoc}
+   */
+  protected static $modules = [
+    'system', 'user', 'field', 'text', 'filter', 'node', 'file', 'image',
+    'taxonomy', 'options', 'datetime', 'language', 'color_field', 'geolocation',
+    'entity', 'entity_reference_revisions', 'paragraphs', 'flexible_permissions',
+    'group', 'gnode', 'field_permissions', 'serialization', 'rest',
+    'markaspot_validation', 'markaspot_group', 'markaspot_nuxt',
+    'markaspot_open311', 'markaspot_request_id', 'services_api_key_auth',
+    'service_request', 'markaspot_agent',
+  ];
+
+  /**
+   * Database for fixture proposals and event assertions.
+   */
+  protected Connection $database;
+
+  /**
+   * Acting account for manual saves and fixture setup.
+   */
+  protected User $operator;
+
+  /**
+   * City shared by the fictional categories and report.
+   */
+  protected Group $city;
+
+  /**
+   * Report under test.
+   */
+  protected NodeInterface $report;
+
+  /**
+   * Original category.
+   */
+  protected Term $source;
+
+  /**
+   * Proposed category.
+   */
+  protected Term $target;
+
+  /**
+   * Category different from the original and the proposal.
+   */
+  protected Term $third;
+
+  /**
+   * ID of the seeded proposal.
+   */
+  protected int $proposal;
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function setUp(): void {
+    parent::setUp();
+    $this->database = $this->container->get('database');
+    foreach (['user', 'node', 'taxonomy_term', 'group', 'group_relationship', 'group_config_wrapper'] as $type) {
+      $this->installEntitySchema($type);
+    }
+    $this->installSchema('node', ['node_access']);
+    $this->installSchema('markaspot_agent', ['markaspot_agent_proposal', 'markaspot_agent_event']);
+    $this->installConfig(['system', 'user', 'field', 'filter', 'node', 'group', 'services_api_key_auth']);
+    $this->config('markaspot_open311.settings')->set('status_note_auto_create', FALSE)->save();
+    $this->config('markaspot_group.settings')->set('single_organisation_assignment', TRUE)->save();
+
+    $this->field('user', 'user', 'field_all_groups_member', 'boolean');
+    User::create(['uid' => 0, 'name' => '', 'status' => 0])->save();
+    $this->operator = User::create(['uid' => 1, 'name' => 'operator', 'status' => 1]);
+    $this->operator->save();
+    $this->container->get('current_user')->setAccount($this->operator);
+
+    NodeType::create(['type' => 'service_request', 'name' => 'Service request'])->save();
+    $this->field('node', 'service_request', 'body', 'text_with_summary');
+    Vocabulary::create(['vid' => 'service_category', 'name' => 'Categories'])->save();
+    Vocabulary::create(['vid' => 'service_status', 'name' => 'Statuses'])->save();
+    GroupType::create(['id' => 'jur', 'label' => 'City', 'creator_membership' => FALSE])->save();
+    $this->installRelationshipType('jur');
+
+    $this->field('group', 'jur', 'field_parent_jurisdiction', 'entity_reference', 'group');
+    $this->field('node', 'service_request', 'field_jurisdiction', 'entity_reference', 'group', -1);
+    $this->field('node', 'service_request', 'field_category', 'entity_reference', 'taxonomy_term');
+    $this->field('node', 'service_request', 'field_status', 'entity_reference', 'taxonomy_term');
+    $this->field('taxonomy_term', 'service_category', 'field_service_code', 'string');
+    $this->field('taxonomy_term', 'service_category', 'field_jurisdiction', 'entity_reference', 'group');
+    $this->field('taxonomy_term', 'service_status', 'field_jurisdiction', 'entity_reference', 'group');
+    $this->field('taxonomy_term', 'service_status', 'field_open311_mapping', 'string');
+    $this->city = Group::create(['type' => 'jur', 'label' => 'Fictional city', 'uid' => 1, 'status' => TRUE]);
+    $this->city->save();
+
+    $this->source = $this->category('Paving', 'paving');
+    $this->target = $this->category('Trees', 'trees');
+    $this->third = $this->category('Waste', 'waste');
+  }
+
+  /**
+   * Creates a product report and seeds one open proposal.
+   *
+   * @param array<string, mixed> $fields
+   *   Additional fields for the report fixture.
+   */
+  protected function createReport(array $fields = []): void {
+    $this->report = $this->container->get('entity_type.manager')->getStorage('node')->create($fields + [
+      'type' => 'service_request',
+      'title' => 'Fictional report',
+      'body' => ['value' => 'Original text', 'format' => 'plain_text'],
+      'request_id' => '2026-001',
+      'uid' => $this->operator->id(),
+      'status' => TRUE,
+      'field_category' => $this->source->id(),
+      'field_jurisdiction' => $this->city->id(),
+    ]);
+    $this->report->save();
+    $this->proposal = (int) $this->database->insert('markaspot_agent_proposal')->fields([
+      'nid' => $this->report->id(),
+      'proposed_category' => $this->target->id(),
+    ])->execute();
+
+    // KernelTestBase's bootstrap request must not shadow the test request.
+    $this->container->get('request_stack')->pop();
+  }
+
+  /**
+   * Creates a request with a server-side session for the real cookie provider.
+   */
+  protected function attachCookie(Request $request): void {
+    $session = new Session(new MockArraySessionStorage());
+    $session->start();
+    $session->set('uid', (int) $this->operator->id());
+    $request->setSession($session);
+    $name = $this->container->get('session_configuration')->getOptions($request)['name'];
+    $request->cookies->set($name, $session->getId());
+  }
+
+  /**
+   * Runs a manual operation under the cookie provider's authenticated account.
+   */
+  protected function withCookieAccount(callable $operation): void {
+    $request = Request::create('http://localhost/manual-edit', 'POST');
+    $this->attachCookie($request);
+    $stack = $this->container->get('request_stack');
+    $stack->push($request);
+    $currentUser = $this->container->get('current_user');
+    $previous = $currentUser->getAccount();
+    try {
+      $authenticated = $this->container->get('authentication')->authenticate($request);
+      $this->assertNotNull($authenticated);
+      $this->assertSame((int) $this->operator->id(), (int) $authenticated->id());
+      $currentUser->setAccount($authenticated);
+      $operation();
+    }
+    finally {
+      $currentUser->setAccount($previous);
+      $stack->pop();
+    }
+  }
+
+  /**
+   * Reads the default revision from storage and verifies its actual category.
+   */
+  protected function assertStoredCategory(Term $category): NodeInterface {
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $storage->resetCache([$this->report->id()]);
+    $stored = $storage->load($this->report->id());
+    $this->assertInstanceOf(NodeInterface::class, $stored);
+    $this->assertSame((int) $category->id(), (int) $stored->get('field_category')->target_id);
+    return $stored;
+  }
+
+  /**
+   * Reads the proposal row.
+   *
+   * @return array<string, mixed>
+   *   The seeded proposal.
+   */
+  protected function proposalRow(): array {
+    $row = $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->fields('proposal')->condition('id', $this->proposal)->execute()->fetchAssoc();
+    $this->assertIsArray($row);
+    return $row;
+  }
+
+  /**
+   * Reads the full event table, including any duplicate events.
+   *
+   * @return list<array<string, mixed>>
+   *   The decision events.
+   */
+  protected function events(): array {
+    return $this->database->select('markaspot_agent_event', 'event')
+      ->fields('event')->orderBy('id')->execute()->fetchAll(FetchAs::Associative);
+  }
+
+  /**
+   * Verifies that a save left the proposal open and produced no event.
+   */
+  protected function assertOpen(): void {
+    $proposal = $this->proposalRow();
+    $this->assertSame(1, (int) $proposal['open_slot']);
+    $this->assertNull($proposal['end_kind']);
+    $this->assertSame([], $this->events());
+  }
+
+  /**
+   * Verifies the single stored end and returns its event.
+   *
+   * @return array<string, mixed>
+   *   The decision event for the seeded proposal.
+   */
+  protected function assertDecision(string $kind, ?int $actor, ?string $path = NULL): array {
+    $cause = $actor === NULL ? 'category_changed_automatically' : NULL;
+    $proposal = $this->proposalRow();
+    $this->assertNull($proposal['open_slot']);
+    $this->assertSame($kind, $proposal['end_kind']);
+    $this->assertSame($cause, $proposal['end_cause']);
+    $this->assertGreaterThan(0, (int) $proposal['ended_at']);
+
+    $events = $this->events();
+    $this->assertCount(1, $events);
+    $event = $events[0];
+    $this->assertSame($this->proposal, (int) $event['proposal_id']);
+    $this->assertSame($kind, $event['kind']);
+    $this->assertSame($cause, $event['cause']);
+    $this->assertSame($actor, isset($event['actor_id']) ? (int) $event['actor_id'] : NULL);
+    $this->assertSame($path, $event['system_path']);
+    $this->assertSame((int) $proposal['ended_at'], (int) $event['recorded_at']);
+    return $event;
+  }
+
+  /**
+   * Installs the real Group relationship plugin for the given group bundle.
+   */
+  protected function installRelationshipType(string $bundle): void {
+    $storage = $this->container->get('entity_type.manager')->getStorage('group_relationship_type');
+    $storage->createFromPlugin(GroupType::load($bundle), 'group_node:service_request')->save();
+  }
+
+  /**
+   * Creates a fixture field using its real Drupal field type.
+   */
+  protected function field(string $entity, string $bundle, string $name, string $type, ?string $target = NULL, int $cardinality = 1): void {
+    if (!FieldStorageConfig::loadByName($entity, $name)) {
+      FieldStorageConfig::create([
+        'entity_type' => $entity,
+        'field_name' => $name,
+        'type' => $type,
+        'settings' => $target === NULL ? [] : ['target_type' => $target],
+        'cardinality' => $cardinality,
+      ])->save();
+    }
+    if (!FieldConfig::loadByName($entity, $bundle, $name)) {
+      FieldConfig::create([
+        'entity_type' => $entity,
+        'bundle' => $bundle,
+        'field_name' => $name,
+        'label' => $name,
+      ])->save();
+    }
+  }
+
+  /**
+   * Creates a category the real GeoReport service can address by code.
+   */
+  private function category(string $label, string $code): Term {
+    $term = Term::create([
+      'vid' => 'service_category',
+      'name' => $label,
+      'field_service_code' => $code,
+      'field_jurisdiction' => $this->city->id(),
+    ]);
+    $term->save();
+    return $term;
+  }
+
+}

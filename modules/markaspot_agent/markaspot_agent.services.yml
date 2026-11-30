@@ -1,0 +1,9 @@
+services:
+  Drupal\markaspot_agent\SaveActor:
+    arguments: ['@request_stack', '@authentication_collector', '@current_user']
+
+  Drupal\markaspot_agent\ProposalStore:
+    arguments: ['@database', '@datetime.time']
+
+  Drupal\markaspot_agent\Hook\AgentHooks:
+    arguments: ['@entity_type.manager', '@database', '@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore']
