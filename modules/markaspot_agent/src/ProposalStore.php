@@ -42,16 +42,26 @@ final class ProposalStore {
   /**
    * Finds open proposals recorded for the addressed root.
    *
+   * @param int $root
+   *   The root jurisdiction ID.
+   * @param list<int|string>|null $reportIds
+   *   The requested report IDs, or NULL for the whole root.
+   *
    * @return array<int, int>
    *   Proposed category IDs keyed by report ID.
    */
-  public function openTargets(int $root): array {
-    return array_map('intval', $this->database->select('markaspot_agent_proposal', 'proposal')
+  public function openTargets(int $root, ?array $reportIds = NULL): array {
+    if ($reportIds === []) {
+      return [];
+    }
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', ['nid', 'proposed_category'])
       ->condition('root_jurisdiction', $root)
-      ->condition('open_slot', 1)
-      ->execute()
-      ->fetchAllKeyed());
+      ->condition('open_slot', 1);
+    if ($reportIds !== NULL) {
+      $query->condition('nid', $reportIds, 'IN');
+    }
+    return array_map('intval', $query->execute()->fetchAllKeyed());
   }
 
   /**

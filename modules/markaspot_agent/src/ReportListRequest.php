@@ -18,6 +18,7 @@ final class ReportListRequest implements RequestPolicyInterface, EventSubscriber
 
   public const PARAMETER = 'agent-open';
   private const ROUTE = 'jsonapi.node--service_request.collection';
+  private const SIGNS_ROUTE = 'markaspot_agent.report_list_signs';
 
   /**
    * Constructs the private request policy.
@@ -46,14 +47,14 @@ final class ReportListRequest implements RequestPolicyInterface, EventSubscriber
    */
   public function check(Request $request) {
     // Dynamic Page Cache consults this before it looks up an ordinary list.
-    return $this->root($request) === NULL ? NULL : static::DENY;
+    return $this->isPrivate($request) ? static::DENY : NULL;
   }
 
   /**
    * Marks private list responses as uncacheable by HTTP caches too.
    */
   public function onResponse(ResponseEvent $event): void {
-    if (!$event->isMainRequest() || $this->root($event->getRequest()) === NULL) {
+    if (!$event->isMainRequest() || !$this->isPrivate($event->getRequest())) {
       return;
     }
     $response = $event->getResponse();
@@ -71,6 +72,13 @@ final class ReportListRequest implements RequestPolicyInterface, EventSubscriber
   public static function getSubscribedEvents(): array {
     // Drupal's finish-response subscriber sets its default headers at zero.
     return [KernelEvents::RESPONSE => ['onResponse', -10]];
+  }
+
+  /**
+   * Identifies the private filter and row sign reads.
+   */
+  private function isPrivate(Request $request): bool {
+    return $request->attributes->get('_route') === self::SIGNS_ROUTE || $this->root($request) !== NULL;
   }
 
 }

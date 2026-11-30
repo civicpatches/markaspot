@@ -12,6 +12,12 @@ services:
     class: Drupal\markaspot_agent\ProposalValidity
     arguments: ['@entity_type.manager']
 
+  Drupal\markaspot_agent\ReportProposalEligibility:
+    arguments: ['@entity_type.manager', '@markaspot_group.organisation_hierarchy_resolver', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_group.jurisdiction_scope_validator', '@markaspot_group.organisation_management_access']
+
+  Drupal\markaspot_agent\Controller\ReportListSignController:
+    arguments: ['@Drupal\markaspot_agent\SaveActor', '@current_user', '@entity_type.manager', '@Drupal\markaspot_agent\ReportProposalEligibility']
+
   Drupal\markaspot_agent\ReportListRequest:
     arguments: ['@Drupal\markaspot_agent\SaveActor']
     tags:
@@ -24,4 +30,4 @@ services:
     arguments: ['@markaspot_agent.group_permissions_cache_context.inner', '@request_stack', '@Drupal\markaspot_agent\ReportListRequest']
 
   Drupal\markaspot_agent\Hook\ReportListQuery:
-    arguments: ['@request_stack', '@current_user', '@entity_type.manager', '@markaspot_group.organisation_hierarchy_resolver', '@Drupal\markaspot_agent\ReportListRequest', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface']
+    arguments: ['@request_stack', '@current_user', '@Drupal\markaspot_agent\ReportListRequest', '@Drupal\markaspot_agent\ReportProposalEligibility']

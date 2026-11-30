@@ -1,0 +1,12 @@
+markaspot_agent.report_list_signs:
+  path: '/api/markaspot-agent/{city}/list-signs'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\ReportListSignController:read'
+  methods: [GET]
+  requirements:
+    _access: 'TRUE'
+    _format: 'json'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
