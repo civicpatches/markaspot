@@ -10,8 +10,10 @@ use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
+use Drupal\markaspot_agent\Session\AgentSessionInterface;
 use Drupal\Tests\markaspot_agent\Stub\ScriptedAgentTransport as Transport;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
@@ -33,6 +35,66 @@ final class AgentResultRaceKernelTest extends AgentSessionTestBase {
    * Whether terminal validation uses the last second of the work budget.
    */
   private bool $expireAtResultRead = FALSE;
+
+  /**
+   * Whether anonymous body access is denied after the attempt is claimed.
+   */
+  private bool $denyBody = FALSE;
+
+  /**
+   * Distinguishes a gone report from a published report with a private body.
+   */
+  #[DataProvider('firstRequestRaces')]
+  public function testReportChangesBeforeFirstAsk(string $change): void {
+    $report = $this->newReport(['changed' => 1000]);
+    $report->save();
+    $id = (int) $report->id();
+    $check = (int) $this->checks($report)[0]['id'];
+    $this->loop()->script = function (AgentSessionInterface $session) use ($change, $id): void {
+      $this->assertNull($this->agentRows('attempt')[0]['ended_at']);
+      match ($change) {
+        'delete' => $this->deleteFixtureReport($id),
+        'unpublish' => $this->database->update('node_field_data')->fields(['status' => 0])
+          ->condition('nid', $id)->execute(),
+        'body_denied' => $this->denyBody = TRUE,
+      };
+      $this->assertNull($session->ask());
+    };
+
+    $outcome = $this->runSession($check);
+    $this->assertSame(AttemptError::CheckUnavailable, $outcome?->error);
+    $this->assertSame(0, $outcome->requests);
+    $this->assertNotNull($this->agentRows('attempt')[0]['ended_at']);
+    $this->assertSame([], $this->calls);
+    $this->assertSame([], $this->outgoing);
+    $this->assertSame([], $this->agentRows('proposal'));
+    $this->assertSame([], $this->agentRows('tool_call'));
+    foreach (['failed', 'matches', 'no_target', 'proposed'] as $kind) {
+      $this->assertSame([], $this->requestEvents($kind));
+    }
+    $row = $this->checks($report)[0];
+    $this->assertNull($row['result_sentence']);
+    if ($change === 'body_denied') {
+      $this->assertSame('not_checked', $row['result']);
+      $this->assertSame('not_public', $row['reason']);
+      $this->assertSame('nicht geprüft: nicht öffentlich sichtbar', CheckState::from($row['result'])->label() . ': ' . Cause::from($row['reason'])->label());
+      $this->assertSame(['not_public'], array_column($this->requestEvents('not_checked'), 'cause'));
+    }
+    else {
+      $this->assertNull($row['result']);
+      $this->assertNull($row['reason']);
+      $this->assertSame([], $this->requestEvents('not_checked'));
+    }
+  }
+
+  /**
+   * Supplies stored report and anonymous field access changes after claim.
+   */
+  public static function firstRequestRaces(): iterable {
+    yield 'deleted report' => ['delete'];
+    yield 'unpublished report' => ['unpublish'];
+    yield 'published report with inaccessible body' => ['body_denied'];
+  }
 
   /**
    * Races a current attempt against changes after the model has answered.
@@ -110,18 +172,21 @@ final class AgentResultRaceKernelTest extends AgentSessionTestBase {
    */
   #[Hook('entity_field_access')]
   public function resultBodyRead(string $operation, FieldDefinitionInterface $definition, AccountInterface $account): AccessResult {
-    if ($this->expireAtResultRead && $operation === 'view' && $definition->getName() === 'body' && $account->isAnonymous()) {
+    if ($operation !== 'view' || $definition->getName() !== 'body' || !$account->isAnonymous()) {
+      return AccessResult::neutral();
+    }
+    if ($this->expireAtResultRead) {
       $this->expireAtResultRead = FALSE;
       $this->container->get('datetime.time')->microTime += 60;
     }
-    if ($this->turnOffAiAtResultRead && $operation === 'view' && $definition->getName() === 'body' && $account->isAnonymous()) {
+    if ($this->turnOffAiAtResultRead) {
       $this->turnOffAiAtResultRead = FALSE;
       $changed = $this->database->update('group__field_nuxt_config')
         ->fields(['field_nuxt_config_value' => '{"features":{"aiProcessing":false}}'])
         ->condition('entity_id', $this->city->id())->execute();
       $this->assertSame(1, $changed);
     }
-    return AccessResult::neutral();
+    return $this->denyBody ? AccessResult::forbidden() : AccessResult::neutral();
   }
 
   /**

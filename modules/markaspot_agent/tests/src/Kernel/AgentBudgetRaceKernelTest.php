@@ -162,10 +162,12 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
     $invalid = [
       ['total_tokens' => 0, 'prompt_tokens' => 20, 'completion_tokens' => 3],
       ['total_tokens' => -1, 'prompt_tokens' => 20, 'completion_tokens' => 3],
+      ['total_tokens' => 24, 'prompt_tokens' => 20, 'completion_tokens' => 3],
       ['total_tokens' => 3, 'prompt_tokens' => 0, 'completion_tokens' => 3],
       ['total_tokens' => 23, 'prompt_tokens' => 20],
       ['total_tokens' => 23, 'completion_tokens' => 3],
       ['total_tokens' => 23],
+      ['prompt_tokens' => 20, 'completion_tokens' => -1],
     ];
     foreach ($invalid as $index => $usage) {
       $this->usage = $usage;

@@ -373,11 +373,11 @@ final class AgentDestinationGate {
     $total = $usage['total_tokens'] ?? NULL;
     $prompt = $usage['prompt_tokens'] ?? NULL;
     $completion = $usage['completion_tokens'] ?? NULL;
-    if (!is_int($prompt) || $prompt < 1 || !is_int($completion) || $completion < 0 || $prompt > PHP_INT_MAX - $completion) {
+    if (!is_int($prompt) || $prompt < 1 || !is_int($completion) || $completion < 1 || $prompt > PHP_INT_MAX - $completion) {
       return NULL;
     }
     $parts = $prompt + $completion;
-    return $total === NULL ? $parts : (is_int($total) && $total >= $parts ? $total : NULL);
+    return $total === NULL || $total === $parts ? $parts : NULL;
   }
 
 }

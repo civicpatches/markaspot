@@ -10,6 +10,8 @@ use Drupal\markaspot_agent\Session\AgentSessionInterface;
  * Supplies a capability's fixed prompt and its model and tool sequence.
  *
  * Register implementations with the markaspot_agent.loop service tag.
+ * Implementations are first-party, are reviewed against sections 1.3 and 6.4,
+ * and must use only the session.
  */
 interface AgentLoopInterface {
 

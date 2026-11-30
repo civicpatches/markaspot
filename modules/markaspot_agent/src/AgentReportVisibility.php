@@ -130,14 +130,16 @@ final class AgentReportVisibility {
   /**
    * Returns the same fresh report used for the anonymous body read.
    *
-   * @return array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, text: ?string, report: ?\Drupal\node\NodeInterface}
-   *   The report and text when accessible, or a visibility or status cause.
+   * @return array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, text: ?string, report: ?\Drupal\node\NodeInterface, body_denied: bool}
+   *   The accessible report and text, or the cause and whether only the body
+   *   was inaccessible on an otherwise public, open report.
    */
   public function readReport(int $report, int $city): array {
     $result = $this->inspect([$report], $city)[$report];
     $reason = $result['reason'];
     $node = $result['report'];
     $text = NULL;
+    $bodyDenied = FALSE;
     if ($reason === NULL && $node !== NULL) {
       if ($this->isClosedStatus($this->statusId($node))) {
         $reason = Cause::ReportClosed;
@@ -155,6 +157,7 @@ final class AgentReportVisibility {
         });
         if ($text === NULL) {
           $reason = Cause::NotPublic;
+          $bodyDenied = TRUE;
         }
       }
     }
@@ -163,6 +166,7 @@ final class AgentReportVisibility {
       'reason' => $reason,
       'text' => $text,
       'report' => $reason === NULL ? $node : NULL,
+      'body_denied' => $bodyDenied,
     ];
   }
 

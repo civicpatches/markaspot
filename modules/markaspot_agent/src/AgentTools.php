@@ -78,7 +78,8 @@ final class AgentTools {
       }
       if ($report === NULL) {
         $reason = $read['reason'];
-        if (!$probe && $attempt === NULL && $reason !== NULL && CheckState::NotChecked->allowsReason($reason)) {
+        if (!$probe && ($attempt === NULL || $read['body_denied'])
+          && $reason !== NULL && CheckState::NotChecked->allowsReason($reason)) {
           $this->records->recordCheckResult($check, CheckState::NotChecked, [], $reason);
         }
         return NULL;
