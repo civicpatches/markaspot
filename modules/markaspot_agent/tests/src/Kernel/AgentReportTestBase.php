@@ -47,7 +47,7 @@ abstract class AgentReportTestBase extends KernelTestBase {
     'group', 'gnode', 'field_permissions', 'serialization', 'rest',
     'markaspot_validation', 'markaspot_group', 'markaspot_nuxt',
     'markaspot_open311', 'markaspot_request_id', 'services_api_key_auth',
-    'service_request', 'markaspot_agent',
+    'service_request', 'markaspot_ai', 'markaspot_agent',
   ];
 
   /**
@@ -105,10 +105,16 @@ abstract class AgentReportTestBase extends KernelTestBase {
       $this->installEntitySchema($type);
     }
     $this->installSchema('node', ['node_access']);
+    $this->installSchema('markaspot_ai', [
+      'markaspot_ai_embeddings', 'markaspot_ai_duplicate_matches',
+      'markaspot_ai_token_usage', 'markaspot_ai_sentiment',
+    ]);
     $this->installSchema('markaspot_agent', [
+      'markaspot_agent_install', 'markaspot_agent_city', 'markaspot_agent_instruction',
       'markaspot_agent_proposal', 'markaspot_agent_event', 'markaspot_agent_decision_block',
       'markaspot_agent_check', 'markaspot_agent_attempt', 'markaspot_agent_tool_call',
     ]);
+    markaspot_agent_install();
     $this->records = $this->container->get(AgentRecords::class);
     $this->installConfig(['system', 'user', 'field', 'filter', 'node', 'group', 'services_api_key_auth']);
     $this->config('markaspot_open311.settings')->set('status_note_auto_create', FALSE)->save();

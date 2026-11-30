@@ -123,7 +123,7 @@ final class AgentReportListProofKernelTest extends AgentReportListTestBase {
     $this->assertPage($this->get(self::COLLECTION, $sort, $this->operator), $ordinary, 6);
     $this->assertPage($this->get(self::COLLECTION, $sort, $this->contractor), [$a, $stale, $wrongProposal], 3);
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing() + $sort, $this->operator), [$a, $b], 2);
-    $this->assertPage($this->get(self::COLLECTION, $this->narrowing($this->otherCity) + $sort, $this->operator), [$other], 1);
+    $this->assertPage($this->get(self::COLLECTION, $this->narrowing($this->otherCity) + $sort, $this->operator), [], 0);
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing() + $sort, $this->moderatorA), [$a], 1);
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing() + $sort, $this->moderatorB), [$b], 1);
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing() + $sort, $this->contractor), [], 0);

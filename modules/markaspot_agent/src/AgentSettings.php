@@ -1,0 +1,474 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\markaspot_agent;
+
+use Drupal\Component\Datetime\TimeInterface;
+use Drupal\Core\Config\ConfigFactoryInterface;
+use Drupal\Core\Database\Connection;
+use Drupal\Core\Datetime\DateFormatterInterface;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Session\AccountInterface;
+use Drupal\markaspot_agent\Enum\ActorKind;
+use Drupal\markaspot_agent\Enum\Affiliation;
+use Drupal\markaspot_agent\Enum\CityState;
+use Drupal\markaspot_agent\Enum\EventKind;
+use Drupal\markaspot_agent\Record\EventActor;
+use Drupal\markaspot_agent\Record\ModelIdentity;
+use Drupal\markaspot_agent\Record\ValueSnapshot;
+use Drupal\markaspot_ai\Service\AiClientService;
+use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
+use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Drupal\user\UserInterface;
+
+/**
+ * Reads current city participation and writes the agent's private settings.
+ */
+final class AgentSettings {
+
+  private const CAPABILITY = ProposalStore::CATEGORY_CAPABILITY;
+  private const INSTALLATION = 1;
+
+  /**
+   * Constructs the settings service.
+   */
+  public function __construct(
+    private readonly Connection $database,
+    private readonly TimeInterface $time,
+    private readonly DateFormatterInterface $dates,
+    private readonly ConfigFactoryInterface $config,
+    private readonly EntityTypeManagerInterface $entities,
+    private readonly AgentReportVisibility $visibility,
+    private readonly FeatureScopeResolver $features,
+    private readonly AiClientService $client,
+    private readonly JurisdictionHierarchyResolverInterface $hierarchy,
+    private readonly AgentAffiliation $affiliation,
+    private readonly AgentRecords $records,
+    private readonly EventStore $events,
+  ) {}
+
+  /**
+   * Checks fresh participation without requiring a tested target.
+   */
+  public function participates(int $city): bool {
+    return $this->evaluate($city)['state']->participates();
+  }
+
+  /**
+   * Checks fresh permission to send. Budget is reserved separately.
+   */
+  public function mayWork(int $city): bool {
+    $status = $this->evaluate($city);
+    return $status['state']->participates()
+      && $status['tested']
+      && !$status['paused']
+      && $status['disturbed_since'] === NULL;
+  }
+
+  /**
+   * Reads the current city state, its word, and the last start/stop metadata.
+   *
+   * @return array{state: \Drupal\markaspot_agent\Enum\CityState, word: string, changed_at: ?int, account: ?int}
+   *   The private status for the city settings screen.
+   */
+  public function cityState(int $city): array {
+    $status = $this->evaluate($city);
+    $state = $status['state'];
+    $row = $status['city'];
+    $date = match ($state) {
+      CityState::DailyLimit => $this->dates->format((int) $row['limit_until'], 'custom', 'd.m.Y'),
+      CityState::Disrupted => $this->dates->format($status['disturbed_since'] ?? 0, 'custom', 'd.m.Y, H:i'),
+      default => '',
+    };
+    return [
+      'state' => $state,
+      'word' => $state->word(!isset($row['started_at']), $date),
+      'changed_at' => isset($row['stop_changed']) ? (int) $row['stop_changed'] : NULL,
+      'account' => isset($row['stop_uid']) ? (int) $row['stop_uid'] : NULL,
+    ];
+  }
+
+  /**
+   * Enables a single root through the operator command.
+   */
+  public function enable(int $city, int $dayLimit): bool {
+    $this->validateLimit($dayLimit);
+    $this->requireRoot($city);
+    if ($this->features->isSelfServicePlatform()) {
+      throw new \DomainException('The self-service platform cannot enable the agent.');
+    }
+    return $this->atomic(function () use ($city, $dayLimit): bool {
+      $this->lockInstallation();
+      $active = $this->enabledCity();
+      if ($active === $city) {
+        return FALSE;
+      }
+      if ($active !== NULL) {
+        throw new \DomainException('Another city is already enabled.');
+      }
+      $existing = $this->city($city, lock: TRUE);
+      $now = $this->time->getCurrentTime();
+      $this->database->merge('markaspot_agent_city')->key('gid', $city)->fields([
+        'enabled' => 1,
+        'day_limit' => $dayLimit,
+        'stopped' => 1,
+        'stop_uid' => NULL,
+        'stop_changed' => $now,
+        'started_at' => NULL,
+        'limit_until' => NULL,
+      ])->execute();
+      $this->flagEvent(EventKind::Enabled, $this->operator(), $city, TRUE, $now);
+      $previous = isset($existing['day_limit']) ? (int) $existing['day_limit'] : NULL;
+      if ($previous !== $dayLimit) {
+        $this->numericEvent(EventKind::DailyLimitChanged, $this->operator(), $city, $previous, $dayLimit, $now);
+      }
+      return TRUE;
+    });
+  }
+
+  /**
+   * Disables one city and closes its open work in the same transaction.
+   */
+  public function disable(int $city): bool {
+    return $this->atomic(function () use ($city): bool {
+      $this->lockInstallation();
+      if (empty($this->city($city, lock: TRUE)['enabled'])) {
+        return FALSE;
+      }
+      $this->database->update('markaspot_agent_city')->fields(['enabled' => 0])
+        ->condition('gid', $city)->execute();
+      $this->records->closeDisabledCityWork($city, $this->entities->getStorage('node'));
+      $this->flagEvent(EventKind::Disabled, $this->operator(), $city, FALSE, $this->time->getCurrentTime());
+      return TRUE;
+    });
+  }
+
+  /**
+   * Changes the day limit on an enabled city through the operator command.
+   */
+  public function setDayLimit(int $city, int $dayLimit): bool {
+    $this->validateLimit($dayLimit);
+    return $this->atomic(function () use ($city, $dayLimit): bool {
+      $row = $this->requireEnabledCity($city);
+      if ((int) $row['day_limit'] === $dayLimit) {
+        return FALSE;
+      }
+      $this->database->update('markaspot_agent_city')->fields(['day_limit' => $dayLimit])
+        ->condition('gid', $city)->execute();
+      $this->numericEvent(EventKind::DailyLimitChanged, $this->operator(), $city, (int) $row['day_limit'], $dayLimit, $this->time->getCurrentTime());
+      return TRUE;
+    });
+  }
+
+  /**
+   * Records an operator's tested combination and its audit event.
+   */
+  public function enterCombination(int $city, ModelIdentity $model, int $account): void {
+    $this->requireRoot($city);
+    $user = $this->entities->getStorage('user')->load($account);
+    if (!$user instanceof UserInterface || !$user->isActive() || $account <= 0) {
+      throw new \DomainException('An active account ID is required for attribution.');
+    }
+    if (($model->provider === 'azure') !== ($model->apiVersion !== NULL)) {
+      throw new \InvalidArgumentException('The API version is required for Azure only.');
+    }
+    $this->atomic(function () use ($city, $model, $account): void {
+      $this->lockInstallation();
+      $active = $this->enabledCity();
+      if ($active !== NULL && $active !== $city) {
+        throw new \DomainException('Use the enabled city for the combination event.');
+      }
+      $previous = $this->installation();
+      $now = $this->time->getCurrentTime();
+      $this->database->update('markaspot_agent_install')->fields($model->fields() + [
+        'entered_at' => $now,
+        'entered_uid' => $account,
+      ])->condition('id', self::INSTALLATION)->execute();
+      $this->events->append(
+        EventKind::CombinationEntered, $this->operator(), $city, self::CAPABILITY,
+        before: isset($previous['model']) ? new ValueSnapshot(0, $previous['model']) : NULL,
+        after: new ValueSnapshot(0, $model->model), model: $model, recordedAt: $now,
+      );
+    });
+  }
+
+  /**
+   * Starts the city for the first time since the operator enabled it.
+   */
+  public function start(int $city, AccountInterface $account): bool {
+    return $this->changeStop($city, $account, EventKind::Started);
+  }
+
+  /**
+   * Stops the city while retaining the checks and proposals.
+   */
+  public function stop(int $city, AccountInterface $account): bool {
+    return $this->changeStop($city, $account, EventKind::Stopped);
+  }
+
+  /**
+   * Resumes a city that had previously started.
+   */
+  public function resume(int $city, AccountInterface $account): bool {
+    return $this->changeStop($city, $account, EventKind::Resumed);
+  }
+
+  /**
+   * Saves a new plain-text version for the city's category capability.
+   */
+  public function saveInstruction(int $city, AccountInterface $account, string $text): int {
+    if (!mb_check_encoding($text, 'UTF-8') || mb_strlen($text, 'UTF-8') > 2000 || str_contains($text, "\0")) {
+      throw new \InvalidArgumentException('Work instructions must be plain text of at most 2,000 characters.');
+    }
+    $actor = $this->cityActor($city, $account);
+    return $this->atomic(function () use ($city, $text, $actor): int {
+      $this->requireEnabledCity($city);
+      $previous = (int) $this->database->select('markaspot_agent_instruction', 'i')
+        ->fields('i', ['version'])->condition('gid', $city)->condition('capability', self::CAPABILITY)
+        ->orderBy('version', 'DESC')->range(0, 1)->forUpdate()->execute()->fetchField();
+      $version = $previous + 1;
+      $now = $this->time->getCurrentTime();
+      $this->database->insert('markaspot_agent_instruction')->fields([
+        'gid' => $city,
+        'capability' => self::CAPABILITY,
+        'version' => $version,
+        'instruction' => $text,
+        'uid' => $actor->account,
+        'created_at' => $now,
+      ])->execute();
+      $this->numericEvent(EventKind::InstructionChanged, $actor, $city, $previous ?: NULL, $version, $now);
+      return $version;
+    });
+  }
+
+  /**
+   * Reads one retained instruction, with zero representing no instruction.
+   */
+  public function instruction(int $city, string $capability, int $version): ?string {
+    if ($version === 0) {
+      return NULL;
+    }
+    $text = $this->database->select('markaspot_agent_instruction', 'i')
+      ->fields('i', ['instruction'])->condition('gid', $city)
+      ->condition('capability', $capability)->condition('version', $version)->execute()->fetchField();
+    return $text === FALSE ? NULL : $text;
+  }
+
+  /**
+   * Evaluates both permission predicates from current settings.
+   *
+   * @return array{state: \Drupal\markaspot_agent\Enum\CityState, city: array<string, mixed>, tested: bool, paused: bool, disturbed_since: ?int}
+   *   The state and independent gates for sending.
+   */
+  private function evaluate(int $city): array {
+    $row = $this->city($city);
+    $tested = $paused = FALSE;
+    $disturbed = NULL;
+    if (empty($row['enabled'])) {
+      $state = CityState::Disabled;
+    }
+    elseif ($this->features->isSelfServicePlatform() || !$this->visibility->allowsTextProcessing($city)) {
+      $state = CityState::AiOff;
+    }
+    else {
+      $this->config->reset('markaspot_ai.settings');
+      try {
+        $target = $this->client->toolChatTarget();
+      }
+      catch (\RuntimeException | \TypeError) {
+        $target = NULL;
+      }
+      $install = $this->installation();
+      $tested = $target !== NULL && isset($install['entered_at'], $install['entered_uid'])
+        && $target['provider'] === $install['provider']
+        && $target['model'] === $install['model']
+        && $target['host'] === $install['host']
+        && $target['api_version'] === $install['api_version'];
+      $paused = isset($install['paused_since']);
+      $disturbed = isset($install['disturbed_since']) ? (int) $install['disturbed_since'] : NULL;
+      $state = match (TRUE) {
+        empty($target['supports_tools']) => CityState::ProviderWithoutTools,
+        (bool) $row['stopped'] => CityState::Stopped,
+        (int) $row['limit_until'] > $this->time->getCurrentTime() => CityState::DailyLimit,
+        !$tested || $paused => CityState::Paused,
+        $disturbed !== NULL => CityState::Disrupted,
+        default => CityState::Working,
+      };
+    }
+    return [
+      'state' => $state,
+      'city' => $row,
+      'tested' => $tested,
+      'paused' => $paused,
+      'disturbed_since' => $disturbed,
+    ];
+  }
+
+  /**
+   * Updates the city stop flag and records exactly one transition.
+   */
+  private function changeStop(int $city, AccountInterface $account, EventKind $kind): bool {
+    $actor = $this->cityActor($city, $account);
+    return $this->atomic(function () use ($city, $actor, $kind): bool {
+      $row = $this->requireEnabledCity($city);
+      $stop = $kind === EventKind::Stopped;
+      $neverStarted = $row['started_at'] === NULL;
+      if ((bool) $row['stopped'] === $stop || ($kind === EventKind::Started) !== $neverStarted) {
+        return FALSE;
+      }
+      $now = $this->time->getCurrentTime();
+      $this->database->update('markaspot_agent_city')->fields([
+        'stopped' => (int) $stop,
+        'stop_uid' => $actor->account,
+        'stop_changed' => $now,
+        'started_at' => $row['started_at'] ?? $now,
+      ])->condition('gid', $city)->execute();
+      $this->flagEvent($kind, $actor, $city, $stop, $now);
+      return TRUE;
+    });
+  }
+
+  /**
+   * Requires a current city administrator as the actor for a city change.
+   */
+  private function cityActor(int $city, AccountInterface $account): EventActor {
+    $this->requireRoot($city);
+    if ($account->isAnonymous() || $this->affiliation->cityRole($account, $city) !== Affiliation::CityAdministration) {
+      throw new \DomainException('City administration is required.');
+    }
+    return new EventActor(ActorKind::Person, (int) $account->id(), Affiliation::CityAdministration);
+  }
+
+  /**
+   * Accepts only an existing top-level city.
+   */
+  private function requireRoot(int $city): void {
+    $this->hierarchy->resetCache();
+    if ($city <= 0 || $this->visibility->rootOfArea($city) !== $city) {
+      throw new \DomainException('An existing root city is required.');
+    }
+  }
+
+  /**
+   * Reads the city row, optionally taking the lock for a settings change.
+   *
+   * @return array<string, mixed>
+   *   The city row, or an empty array if it does not exist.
+   */
+  private function city(int $city, bool $lock = FALSE): array {
+    $query = $this->database->select('markaspot_agent_city', 'c')->fields('c')->condition('gid', $city);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    return $query->execute()->fetchAssoc() ?: [];
+  }
+
+  /**
+   * Locks and checks the city row for a change.
+   *
+   * @return array<string, mixed>
+   *   The enabled city row.
+   */
+  private function requireEnabledCity(int $city): array {
+    $row = $this->city($city, lock: TRUE);
+    if (empty($row['enabled'])) {
+      throw new \DomainException('The city is not enabled.');
+    }
+    return $row;
+  }
+
+  /**
+   * Locks the singleton before reading or changing which city is enabled.
+   */
+  private function lockInstallation(): void {
+    $id = $this->database->select('markaspot_agent_install', 'i')->fields('i', ['id'])
+      ->condition('id', self::INSTALLATION)->forUpdate()->execute()->fetchField();
+    if ($id === FALSE) {
+      throw new \LogicException('The agent installation row is missing.');
+    }
+  }
+
+  /**
+   * Reads the enabled city as a current read after locking the installation.
+   */
+  private function enabledCity(): ?int {
+    $city = $this->database->select('markaspot_agent_city', 'c')->fields('c', ['gid'])
+      ->condition('enabled', 1)->range(0, 1)->forUpdate()->execute()->fetchField();
+    return $city === FALSE ? NULL : (int) $city;
+  }
+
+  /**
+   * Reads the installation row fresh.
+   *
+   * @return array<string, mixed>
+   *   The installation row, or an empty array.
+   */
+  private function installation(): array {
+    return $this->database->select('markaspot_agent_install', 'i')
+      ->fields('i')->condition('id', self::INSTALLATION)->execute()->fetchAssoc() ?: [];
+  }
+
+  /**
+   * Validates the positive day limit stored in the unsigned integer column.
+   */
+  private function validateLimit(int $limit): void {
+    if ($limit <= 0 || $limit > 2147483647) {
+      throw new \InvalidArgumentException('The day limit must be a positive integer up to 2147483647.');
+    }
+  }
+
+  /**
+   * Returns the operator actor used for Drush events.
+   */
+  private function operator(): EventActor {
+    return new EventActor(ActorKind::Operator);
+  }
+
+  /**
+   * Writes an audited on/off transition.
+   */
+  private function flagEvent(EventKind $kind, EventActor $actor, int $city, bool $on, int $time): void {
+    $this->events->append(
+      $kind, $actor, $city, self::CAPABILITY,
+      before: new ValueSnapshot($on ? 0 : 1, $on ? 'aus' : 'an'),
+      after: new ValueSnapshot($on ? 1 : 0, $on ? 'an' : 'aus'), recordedAt: $time,
+    );
+  }
+
+  /**
+   * Writes an audited day limit or instruction version change.
+   */
+  private function numericEvent(EventKind $kind, EventActor $actor, int $city, ?int $before, int $after, int $time): void {
+    $this->events->append(
+      $kind, $actor, $city, self::CAPABILITY,
+      before: $before === NULL ? NULL : new ValueSnapshot($before, (string) $before),
+      after: new ValueSnapshot($after, (string) $after), recordedAt: $time,
+    );
+  }
+
+  /**
+   * Commits a settings change and its events together.
+   *
+   * @param callable(): T $write
+   *   The settings writes.
+   *
+   * @return T
+   *   The change result.
+   *
+   * @template T
+   */
+  private function atomic(callable $write): mixed {
+    $transaction = $this->database->startTransaction();
+    try {
+      $result = $write();
+    }
+    catch (\Throwable $exception) {
+      $transaction->rollBack();
+      throw $exception;
+    }
+    $transaction->commitOrRelease();
+    return $result;
+  }
+
+}

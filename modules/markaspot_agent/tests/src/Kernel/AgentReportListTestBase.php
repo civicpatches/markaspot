@@ -10,6 +10,7 @@ use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupType;
+use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\ReportListRequest;
 use Drupal\node\Entity\Node;
 use Drupal\node\NodeAccessRebuild;
@@ -27,6 +28,7 @@ use Symfony\Component\HttpFoundation\Response;
 abstract class AgentReportListTestBase extends AgentReportTestBase {
 
   protected const COLLECTION = '/jsonapi/node/service_request';
+  protected const START_AGENT = TRUE;
 
   /**
    * {@inheritdoc}
@@ -143,6 +145,14 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
       $role->save();
     }
     $this->otherCity = $this->group('jur', 'Second city');
+    $this->field('group', 'jur', 'field_nuxt_config', 'string_long');
+    if (static::START_AGENT) {
+      $this->city = Group::load($this->city->id());
+      $this->city->set('field_nuxt_config', '{"features":{"aiProcessing":true}}')->save();
+      $settings = $this->container->get(AgentSettings::class);
+      $this->assertTrue($settings->enable((int) $this->city->id(), 12345));
+      $this->assertTrue($settings->start((int) $this->city->id(), $this->operator));
+    }
     $this->officeA = $this->group('org', 'Office A', $this->city);
     $this->officeB = $this->group('org', 'Office B', $this->city);
     $this->moderatorA = $this->staff('office-a-moderator', 'moderator', $this->officeA);

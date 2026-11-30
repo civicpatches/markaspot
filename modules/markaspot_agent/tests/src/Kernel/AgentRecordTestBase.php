@@ -32,6 +32,8 @@ abstract class AgentRecordTestBase extends AgentReportTestBase {
    *   The category ID, or NULL to use the fixture source.
    * @param list<int> $offices
    *   The report offices in field order.
+   * @param int|null $city
+   *   The root, or NULL to use the fixture city.
    */
   protected function input(
     int $report = 101,
@@ -40,9 +42,10 @@ abstract class AgentRecordTestBase extends AgentReportTestBase {
     int $revision = 123,
     ?int $category = NULL,
     array $offices = [8, 9],
+    ?int $city = NULL,
   ): CheckInput {
     return new CheckInput(
-      $report, (int) $this->city->id(), $capability, CheckTrigger::Published,
+      $report, $city ?? (int) $this->city->id(), $capability, CheckTrigger::Published,
       $category ?? (int) $this->source->id(), 75, $revision, hash('sha256', $text),
       'prompt.3', 17, hash('sha256', 'Catalog snapshot'), $this->model(), $offices,
     );

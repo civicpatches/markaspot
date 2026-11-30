@@ -22,13 +22,14 @@ final class ReportProposalEligibility {
     private readonly ProposalValidityInterface $validity,
     private readonly JurisdictionScopeValidator $scope,
     private readonly OrganisationManagementAccess $management,
+    private readonly AgentSettings $settings,
   ) {}
 
   /**
    * Checks whether the addressed city belongs to the person's product scope.
    */
   public function canAddressRoot(int $root, AccountInterface $account): bool {
-    if ($this->visibility->rootOfArea($root) !== $root) {
+    if (!$this->settings->participates($root)) {
       return FALSE;
     }
     if ($this->management->hasBypass($account) || $this->management->canManageJurisdiction($account, $root)) {
@@ -58,6 +59,9 @@ final class ReportProposalEligibility {
    *   The eligible reports and their proposed category IDs.
    */
   public function eligibleProposals(int $root, string $capability, AccountInterface $account, ?array $ids = NULL): array {
+    if (!$this->canAddressRoot($root, $account)) {
+      return [];
+    }
     $targets = $this->proposals->openTargets($root, $capability, $ids);
     $eligible = [];
     foreach ($this->visibility->assessProposals(array_keys($targets), $root) as $id => $decision) {

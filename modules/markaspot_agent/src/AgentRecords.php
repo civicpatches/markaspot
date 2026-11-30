@@ -6,6 +6,8 @@ namespace Drupal\markaspot_agent;
 
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Database\Connection;
+use Drupal\Core\Database\Statement\FetchAs;
+use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
@@ -20,6 +22,7 @@ use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
+use Drupal\node\NodeInterface;
 
 /**
  * Writes checks, work logs and proposal decisions with their invariants.
@@ -170,8 +173,28 @@ final class AgentRecords {
       throw new \LogicException('An attempt must commit before sending requests.');
     }
     return $this->atomic(function () use ($check): ?int {
+      $city = $this->database->select('markaspot_agent_check', 'c')->fields('c', ['root_jurisdiction'])
+        ->condition('id', $check)->execute()->fetchField();
+      if ($city === FALSE) {
+        return NULL;
+      }
+      $this->database->select('markaspot_agent_city', 'city')->fields('city', ['gid'])
+        ->condition('gid', $city)->forUpdate()->execute()->fetchField();
+      $row = $this->database->select('markaspot_agent_check', 'c')->fields('c')
+        ->condition('id', $check)->condition('pending_slot', 1)->forUpdate()->execute()->fetchAssoc();
+      if ($row === FALSE) {
+        return NULL;
+      }
+      $fields = ['state' => CheckState::Working->value, 'defer_code' => NULL, 'due_at' => NULL];
+      if (!(bool) $row['instruction_bound']) {
+        $version = $this->database->select('markaspot_agent_instruction', 'instruction')
+          ->fields('instruction', ['version'])->condition('gid', $row['root_jurisdiction'])
+          ->condition('capability', $row['capability'])->orderBy('version', 'DESC')
+          ->range(0, 1)->forUpdate()->execute()->fetchField();
+        $fields += ['instruction_version' => (int) $version, 'instruction_bound' => 1];
+      }
       $reserved = $this->database->update('markaspot_agent_check')
-        ->fields(['state' => CheckState::Working->value, 'defer_code' => NULL, 'due_at' => NULL])
+        ->fields($fields)
         ->expression('attempts', 'attempts + 1')
         ->condition('id', $check)->condition('pending_slot', 1)->condition('attempts', 2, '<')->execute();
       if ($reserved !== 1) {
@@ -183,6 +206,51 @@ final class AgentRecords {
         'counted' => 1,
       ])->execute();
     });
+  }
+
+  /**
+   * Ends the city's unfinished checks and open proposals during disablement.
+   */
+  public function closeDisabledCityWork(int $city, EntityStorageInterface $nodes): void {
+    if (!$this->database->inTransaction()) {
+      throw new \LogicException('City disablement requires a transaction.');
+    }
+    // Close checks first. A proposal writer must finish its check before it
+    // can insert a proposal, so it either wins first or the check is closed.
+    $checks = $this->database->select('markaspot_agent_check', 'c')->fields('c')
+      ->condition('root_jurisdiction', $city)->condition('pending_slot', 1)
+      ->orderBy('id')->forUpdate()->execute()->fetchAll(FetchAs::Associative);
+    foreach ($checks as $row) {
+      $this->writeSupersession(
+        $row, Cause::OperatorDisabled, SystemPath::CommandLine,
+        $this->currentOffices($nodes, (int) $row['nid']), NULL, NULL,
+      );
+    }
+
+    $proposals = $this->database->select('markaspot_agent_proposal', 'p')->fields('p', ['id', 'nid'])
+      ->condition('root_jurisdiction', $city)->condition('open_slot', 1)->orderBy('id')
+      ->execute()->fetchAllKeyed();
+    $actor = new EventActor(ActorKind::Operator);
+    foreach ($proposals as $proposal => $report) {
+      $this->decideProposal(
+        (int) $proposal, ProposalEnd::Withdrawn, $actor,
+        $this->currentOffices($nodes, (int) $report), Cause::OperatorDisabled,
+      );
+    }
+  }
+
+  /**
+   * Reads the current office IDs for an operator event.
+   *
+   * @return list<int>
+   *   The report offices in field order.
+   */
+  private function currentOffices(EntityStorageInterface $nodes, int $report): array {
+    $nodes->resetCache([$report]);
+    $node = $nodes->load($report);
+    return $node instanceof NodeInterface && $node->hasField('field_organisation')
+      ? array_values(array_map('intval', array_column($node->getUntranslated()->get('field_organisation')->getValue(), 'target_id')))
+      : [];
   }
 
   /**

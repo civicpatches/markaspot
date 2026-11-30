@@ -77,7 +77,8 @@ final class AgentListSignKernelTest extends AgentReportListTestBase {
     $this->assertFalse($a->get('field_category')->access('edit', $this->contractor));
     $this->assertSigns([], $this->signs($requested, $this->contractor));
 
-    $this->assertSigns([$other->uuid() => $label], $this->signs($requested, $this->operator, $this->otherCity));
+    [$secondCity] = $this->signs($requested, $this->operator, $this->otherCity);
+    $this->assertSame(404, $secondCity->getStatusCode());
     [$foreign] = $this->signs($requested, $this->moderatorA, $this->otherCity);
     $this->assertSame(404, $foreign->getStatusCode());
     [$invalid] = $this->signs($requested, $this->moderatorA, $this->officeA);

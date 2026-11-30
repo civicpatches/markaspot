@@ -21,6 +21,21 @@ services:
   Drupal\markaspot_agent\AgentRecords:
     arguments: ['@database', '@datetime.time', '@Drupal\markaspot_agent\EventStore', '@Drupal\markaspot_agent\ProposalStore']
 
+  Drupal\markaspot_agent\AgentSettings:
+    arguments:
+      - '@database'
+      - '@datetime.time'
+      - '@date.formatter'
+      - '@config.factory'
+      - '@entity_type.manager'
+      - '@Drupal\markaspot_agent\AgentReportVisibility'
+      - '@markaspot_nuxt.feature_scope_resolver'
+      - '@markaspot_ai.client'
+      - '@markaspot_group.organisation_hierarchy_resolver'
+      - '@Drupal\markaspot_agent\AgentAffiliation'
+      - '@Drupal\markaspot_agent\AgentRecords'
+      - '@Drupal\markaspot_agent\EventStore'
+
   Drupal\markaspot_agent\Hook\AgentHooks:
     arguments: ['@entity_type.manager', '@database', '@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentAffiliation', '@logger.channel.markaspot_agent']
 
@@ -45,7 +60,7 @@ services:
       - '@datetime.time'
 
   Drupal\markaspot_agent\ReportProposalEligibility:
-    arguments: ['@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_group.jurisdiction_scope_validator', '@markaspot_group.organisation_management_access']
+    arguments: ['@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_group.jurisdiction_scope_validator', '@markaspot_group.organisation_management_access', '@Drupal\markaspot_agent\AgentSettings']
 
   Drupal\markaspot_agent\Controller\ReportListSignController:
     arguments: ['@Drupal\markaspot_agent\SaveActor', '@current_user', '@entity_type.manager', '@Drupal\markaspot_agent\ReportProposalEligibility', '@Drupal\markaspot_agent\ProposalStore']

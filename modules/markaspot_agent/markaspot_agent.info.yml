@@ -5,6 +5,7 @@ package: 'Mark-a-Spot'
 core_version_requirement: ^11.4
 dependencies:
   - drupal:node
+  - markaspot:markaspot_ai
   - markaspot:markaspot_group
   - markaspot:markaspot_nuxt
   - markaspot:markaspot_open311

@@ -2,10 +2,17 @@
 
 /**
  * @file
- * Storage for agent checks, work logs, proposals and events.
+ * Storage for agent settings, checks, work logs, proposals and events.
  */
 
 declare(strict_types=1);
+
+/**
+ * Implements hook_install().
+ */
+function markaspot_agent_install(): void {
+  \Drupal::database()->insert('markaspot_agent_install')->fields(['id' => 1])->execute();
+}
 
 /**
  * Implements hook_schema().
@@ -31,7 +38,47 @@ function markaspot_agent_schema(): array {
     'affiliation_office_id' => $optional_id,
     'affiliation_office_name' => $label,
   ];
+  $flag = ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE];
   return [
+    'markaspot_agent_install' => [
+      'description' => 'Installation-wide tested combination and operational state.',
+      'fields' => [
+        'id' => $id,
+        'entered_at' => $optional_id,
+        'entered_uid' => $optional_id,
+        'paused_since' => $optional_id,
+        'disturbed_since' => $optional_id,
+        'disturbed_code' => $code,
+      ] + $provider,
+      'primary key' => ['id'],
+    ],
+    'markaspot_agent_city' => [
+      'description' => 'Private operator enablement, budget and city stop settings.',
+      'fields' => [
+        'gid' => $id,
+        'enabled' => $flag,
+        'day_limit' => $id,
+        'stopped' => $flag,
+        'stop_uid' => $optional_id,
+        'stop_changed' => $id,
+        'started_at' => $optional_id,
+        'limit_until' => $optional_id,
+      ],
+      'primary key' => ['gid'],
+      'indexes' => ['enabled' => ['enabled']],
+    ],
+    'markaspot_agent_instruction' => [
+      'description' => 'Immutable work instruction versions for each city and capability.',
+      'fields' => [
+        'gid' => $id,
+        'capability' => $required_code,
+        'version' => $id,
+        'instruction' => ['type' => 'text', 'not null' => TRUE],
+        'uid' => $optional_id,
+        'created_at' => $id,
+      ],
+      'primary key' => ['gid', 'capability', 'version'],
+    ],
     'markaspot_agent_check' => [
       'description' => 'One capability run and its retained input facts, result and supersession.',
       'fields' => [
@@ -47,6 +94,7 @@ function markaspot_agent_schema(): array {
         'text_fingerprint' => $fingerprint + ['not null' => TRUE],
         'prompt_version' => $required_code,
         'instruction_version' => $id,
+        'instruction_bound' => $flag + ['default' => 0],
         'catalog_version' => $fingerprint + ['not null' => TRUE],
         'offices' => ['type' => 'text', 'not null' => TRUE],
         'state' => $required_code,

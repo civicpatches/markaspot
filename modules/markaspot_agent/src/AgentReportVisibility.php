@@ -72,6 +72,8 @@ final class AgentReportVisibility {
    * Checks the city's current product setting before text can be sent.
    */
   public function allowsTextProcessing(int $city): bool {
+    $this->hierarchy->resetCache();
+    $this->publicHierarchy->resetCache();
     $groups = $this->loadAreaChains([$city]);
     return isset($groups[$city])
       && $this->hierarchy->getRootJurisdictionId($city) === $city

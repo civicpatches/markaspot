@@ -56,7 +56,7 @@ final class AgentAffiliation {
   /**
    * Classifies a direct city role, then the single-city global fallback.
    */
-  private function cityRole(AccountInterface $account, int $city): Affiliation {
+  public function cityRole(AccountInterface $account, int $city): Affiliation {
     if ($city <= 0 || $this->hierarchy->getRootJurisdictionId($city) !== $city) {
       return Affiliation::Other;
     }
