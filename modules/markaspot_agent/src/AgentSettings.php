@@ -49,6 +49,17 @@ final class AgentSettings {
   ) {}
 
   /**
+   * Checks whether the operator has enabled the addressed root city.
+   */
+  public function isEnabledRoot(int $city): bool {
+    if (empty($this->city($city)['enabled'])) {
+      return FALSE;
+    }
+    $this->hierarchy->resetCache();
+    return $this->visibility->rootOfArea($city) === $city;
+  }
+
+  /**
    * Checks fresh participation without requiring a tested target.
    */
   public function participates(int $city): bool {

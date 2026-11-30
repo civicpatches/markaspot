@@ -6,8 +6,11 @@ namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\group\Entity\Group;
+use Drupal\markaspot_agent\AgentSettings;
+use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\services_api_key_auth\Entity\ApiKey;
 use Drupal\user\Entity\User;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\HttpFoundation\Response;
@@ -37,6 +40,68 @@ final class AgentListSignKernelTest extends AgentReportListTestBase {
 
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing(), $this->moderatorA), [$both], 1);
     $this->assertSigns([$both->uuid() => $this->target->getName()], $this->signs($ids, $this->moderatorA));
+  }
+
+  /**
+   * Open proposals remain decidable while the enabled city cannot check.
+   */
+  #[DataProvider('enabledCityStates')]
+  public function testOpenProposalReadsInEnabledCity(CityState $state): void {
+    $report = $this->report('Open proposal', $this->officeA);
+    $withoutProposal = $this->report('Without proposal', $this->officeA);
+    $this->propose($report);
+    $settings = $this->container->get(AgentSettings::class);
+    $city = (int) $this->city->id();
+
+    match ($state) {
+      CityState::Stopped => $settings->stop($city, $this->operator),
+      CityState::AiOff => $this->database->update('group__field_nuxt_config')
+        ->fields(['field_nuxt_config_value' => '{"features":{"aiProcessing":false}}'])
+        ->condition('entity_id', $city)->execute(),
+      CityState::ProviderWithoutTools => $this->config('markaspot_ai.settings')
+        ->set('default_provider', 'anthropic')->save(),
+      CityState::DailyLimit => $this->database->update('markaspot_agent_city')
+        ->fields(['limit_until' => $this->container->get('datetime.time')->getCurrentTime() + 3600])
+        ->condition('gid', $city)->execute(),
+      default => $this->fail('Unexpected fixture state.'),
+    };
+    $this->assertSame($state, $settings->cityState($city)['state']);
+
+    $this->assertPage($this->get(self::COLLECTION, $this->narrowing(), $this->moderatorA), [$report], 1);
+    $this->assertSigns(
+      [$report->uuid() => $this->target->getName()],
+      $this->signs([$report->uuid(), $withoutProposal->uuid()], $this->moderatorA),
+    );
+  }
+
+  /**
+   * Provides enabled states where the agent cannot run a check.
+   */
+  public static function enabledCityStates(): array {
+    return [
+      'stopped' => [CityState::Stopped],
+      'city AI switched off' => [CityState::AiOff],
+      'provider without tools' => [CityState::ProviderWithoutTools],
+      'daily limit reached' => [CityState::DailyLimit],
+    ];
+  }
+
+  /**
+   * A disabled city cannot expose a proposal left open in storage.
+   */
+  public function testDisabledCityExposesNoOpenProposals(): void {
+    $settings = $this->container->get(AgentSettings::class);
+    $city = (int) $this->city->id();
+    $this->assertTrue($settings->disable($city));
+    $this->assertSame(CityState::Disabled, $settings->cityState($city)['state']);
+    $report = $this->report('Open proposal in disabled city', $this->officeA);
+    // Seed an open proposal so withdrawal cannot mask a broken read gate.
+    $this->propose($report);
+
+    $this->assertPage($this->get(self::COLLECTION, $this->narrowing(), $this->moderatorA), [], 0);
+    [$response, $document] = $this->signs([$report->uuid()], $this->moderatorA);
+    $this->assertSame(Response::HTTP_NOT_FOUND, $response->getStatusCode());
+    $this->assertArrayNotHasKey($report->uuid(), $document);
   }
 
   /**

@@ -26,10 +26,10 @@ final class ReportProposalEligibility {
   ) {}
 
   /**
-   * Checks whether the addressed city belongs to the person's product scope.
+   * Checks enablement and the person's scope for reading open proposals.
    */
   public function canAddressRoot(int $root, AccountInterface $account): bool {
-    if (!$this->settings->participates($root)) {
+    if (!$this->settings->isEnabledRoot($root)) {
       return FALSE;
     }
     if ($this->management->hasBypass($account) || $this->management->canManageJurisdiction($account, $root)) {
