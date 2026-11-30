@@ -21,6 +21,12 @@ services:
   Drupal\markaspot_agent\AgentRecords:
     arguments: ['@database', '@datetime.time', '@Drupal\markaspot_agent\EventStore', '@Drupal\markaspot_agent\ProposalStore']
 
+  Drupal\markaspot_agent\RunLock:
+    arguments: ['@database', '@Drupal\markaspot_agent\AgentRecords']
+
+  Drupal\markaspot_agent\Hook\RunLockHooks:
+    arguments: ['@Drupal\markaspot_agent\RunLock']
+
   Drupal\markaspot_agent\AgentCheckSave:
     arguments: ['@keyvalue.database', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentCategoryCatalog']
 

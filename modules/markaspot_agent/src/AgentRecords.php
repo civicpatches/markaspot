@@ -402,6 +402,34 @@ final class AgentRecords {
   }
 
   /**
+   * Records guard refusals together after the rejected operations unwind.
+   *
+   * @param int $attempt
+   *   The still-open attempt that held the guard.
+   * @param list<\Drupal\markaspot_agent\Enum\ToolName> $tools
+   *   One tool name per refusal, or Unknown outside a tool call.
+   */
+  public function recordRunLockRefusals(int $attempt, array $tools): void {
+    if ($this->database->inTransaction()) {
+      throw new \LogicException('Run lock refusals must be written outside the operation transaction.');
+    }
+    if ($tools === []) {
+      return;
+    }
+    $this->atomic(function () use ($attempt, $tools): void {
+      if ($this->loadRow('markaspot_agent_attempt', $attempt, lock: TRUE)['ended_at'] !== NULL) {
+        throw new \LogicException('The attempt has already ended.');
+      }
+      $insert = $this->database->insert('markaspot_agent_tool_call')
+        ->fields(['attempt_id', 'tool', 'valid', 'refusal_code']);
+      foreach ($tools as $tool) {
+        $insert->values([$attempt, $tool->value, 0, ToolRefusal::RunLock->value]);
+      }
+      $insert->execute();
+    });
+  }
+
+  /**
    * Atomically opens one proposal and records the check result and event.
    *
    * Source and target are product snapshots and reasoning is already masked.
