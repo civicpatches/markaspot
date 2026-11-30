@@ -6,6 +6,7 @@ namespace Drupal\markaspot_agent;
 
 use Drupal\Core\Cache\CacheableResponseInterface;
 use Drupal\Core\PageCache\RequestPolicyInterface;
+use Drupal\markaspot_agent\Enum\SystemPath;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpKernel\Event\ResponseEvent;
@@ -32,7 +33,7 @@ final class ReportListRequest implements RequestPolicyInterface, EventSubscriber
     if ($request === NULL
       || $request->attributes->get('_route') !== self::ROUTE
       || !$request->query->has(self::PARAMETER)
-      || !is_int($this->actor->identify())) {
+      || $this->actor->identify() instanceof SystemPath) {
       return NULL;
     }
     $value = $request->query->all()[self::PARAMETER];

@@ -51,6 +51,8 @@ final class ReportProposalEligibility {
    *
    * @param int $root
    *   The addressed root jurisdiction ID.
+   * @param string $capability
+   *   The capability being read.
    * @param \Drupal\Core\Session\AccountInterface $account
    *   The acting account.
    * @param array<int|string, \Drupal\Core\Entity\EntityInterface>|null $reports
@@ -59,11 +61,11 @@ final class ReportProposalEligibility {
    * @return array<int, int>
    *   Proposed category IDs keyed by eligible report ID.
    */
-  public function targets(int $root, AccountInterface $account, ?array $reports = NULL): array {
+  public function targets(int $root, string $capability, AccountInterface $account, ?array $reports = NULL): array {
     if (!$this->isRoot($root)) {
       return [];
     }
-    $targets = $this->proposals->openTargets($root, $reports === NULL ? NULL : array_keys($reports));
+    $targets = $this->proposals->openTargets($root, $capability, $reports === NULL ? NULL : array_keys($reports));
     if ($targets === []) {
       return [];
     }

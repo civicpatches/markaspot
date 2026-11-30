@@ -7,6 +7,7 @@ namespace Drupal\markaspot_agent\Controller;
 use Drupal\Component\Uuid\Uuid;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\markaspot_agent\SaveActor;
@@ -39,7 +40,7 @@ final class ReportListSignController {
    * Returns only the eligible requested UUIDs and proposed category names.
    */
   public function read(Request $request, string $city): JsonResponse {
-    if (!is_int($this->actor->identify())) {
+    if ($this->actor->identify() instanceof SystemPath) {
       throw new AccessDeniedHttpException();
     }
     $root = filter_var($city, FILTER_VALIDATE_INT);
@@ -47,9 +48,9 @@ final class ReportListSignController {
       throw new NotFoundHttpException();
     }
 
-    $ids = $this->proposals->openReportIdsForUuids($root, $this->requestedUuids($request));
+    $ids = $this->proposals->openReportIdsForUuids($root, ProposalStore::CATEGORY_CAPABILITY, $this->requestedUuids($request));
     $reports = $this->entityTypeManager->getStorage('node')->loadMultiple($ids);
-    $targets = $this->eligibility->targets($root, $this->account, $reports);
+    $targets = $this->eligibility->targets($root, ProposalStore::CATEGORY_CAPABILITY, $this->account, $reports);
     $terms = $this->entityTypeManager->getStorage('taxonomy_term')->loadMultiple(array_values($targets));
     $signs = [];
     foreach ($targets as $id => $target) {

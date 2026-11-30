@@ -8,9 +8,7 @@ use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityStorageException;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\group\Entity\Group;
-use Drupal\group\Entity\GroupType;
 use Drupal\node\NodeInterface;
-use Drupal\taxonomy\Entity\Term;
 use Drupal\Tests\content_moderation\Traits\ContentModerationTestTrait;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -66,11 +64,7 @@ final class AgentNestedSaveKernelTest extends AgentReportTestBase {
    */
   protected function setUp(): void {
     parent::setUp();
-    GroupType::create(['id' => 'org', 'label' => 'Office', 'creator_membership' => FALSE])->save();
-    $this->installRelationshipType('org');
-    $this->field('group', 'org', 'field_jurisdiction', 'entity_reference', 'group');
-    $this->field('group', 'org', 'field_service_categories', 'entity_reference', 'taxonomy_term', -1);
-    $this->field('node', 'service_request', 'field_organisation', 'entity_reference', 'group', -1);
+    $this->installOfficeFields();
     $this->pavingOffice = $this->createOffice('Paving office', $this->source);
     $this->treeOffice = $this->createOffice('Tree office', $this->target);
     $this->createReport(['field_organisation' => $this->pavingOffice->id()]);
@@ -126,6 +120,9 @@ final class AgentNestedSaveKernelTest extends AgentReportTestBase {
     $this->assertNotEmpty($this->nestedRevisions, 'Group re-saved the report before the rollback.');
     $this->assertTrue($this->decisionBeforeRollback, 'The outer transaction had both the end and the event.');
     $this->assertOpen();
+    $blocks = $this->database->select('markaspot_agent_decision_block', 'block')
+      ->condition('proposal_id', $this->proposal)->countQuery()->execute()->fetchField();
+    $this->assertSame(0, (int) $blocks);
   }
 
   /**
@@ -190,7 +187,7 @@ final class AgentNestedSaveKernelTest extends AgentReportTestBase {
   #[Hook('entity_update')]
   public function rejectOuterSave(EntityInterface $entity): void {
     if ($this->rejectUpdate && $entity instanceof NodeInterface && $entity->id() === $this->report->id() && !_markaspot_group_is_syncing()) {
-      $this->decisionBeforeRollback = $this->proposalRow()['end_kind'] === 'accepted' && count($this->events()) === 1;
+      $this->decisionBeforeRollback = $this->proposalRow()['end_kind'] === 'accepted' && count($this->decisionEvents()) === 1;
       throw new EntityStorageException('Fixture rejects the outer report update.');
     }
   }
@@ -205,22 +202,6 @@ final class AgentNestedSaveKernelTest extends AgentReportTestBase {
       $this->report->set('body', ['value' => 'New report text', 'format' => 'plain_text']);
       $this->report->save();
     });
-  }
-
-  /**
-   * Creates an office mapped to a category for Group's routing logic.
-   */
-  private function createOffice(string $name, Term $category): Group {
-    $office = Group::create([
-      'type' => 'org',
-      'label' => $name,
-      'uid' => 1,
-      'status' => TRUE,
-      'field_jurisdiction' => $this->city->id(),
-      'field_service_categories' => $category->id(),
-    ]);
-    $office->save();
-    return $office;
   }
 
   /**

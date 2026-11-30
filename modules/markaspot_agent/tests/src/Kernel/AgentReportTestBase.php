@@ -9,8 +9,20 @@ use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\group\Entity\Group;
+use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\markaspot_agent\AgentRecords;
+use Drupal\markaspot_agent\Enum\ActorKind;
+use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\CheckTrigger;
+use Drupal\markaspot_agent\Enum\ProposalEnd;
+use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\ProposalStore;
+use Drupal\markaspot_agent\Record\CheckInput;
+use Drupal\markaspot_agent\Record\EventActor;
+use Drupal\markaspot_agent\Record\ModelIdentity;
+use Drupal\markaspot_agent\Record\ValueSnapshot;
 use Drupal\node\Entity\NodeType;
 use Drupal\node\NodeInterface;
 use Drupal\taxonomy\Entity\Term;
@@ -42,6 +54,11 @@ abstract class AgentReportTestBase extends KernelTestBase {
    * Database for fixture proposals and event assertions.
    */
   protected Connection $database;
+
+  /**
+   * The store used by fixtures and the report hooks.
+   */
+  protected AgentRecords $records;
 
   /**
    * Acting account for manual saves and fixture setup.
@@ -90,7 +107,9 @@ abstract class AgentReportTestBase extends KernelTestBase {
     $this->installSchema('node', ['node_access']);
     $this->installSchema('markaspot_agent', [
       'markaspot_agent_proposal', 'markaspot_agent_event', 'markaspot_agent_decision_block',
+      'markaspot_agent_check', 'markaspot_agent_attempt', 'markaspot_agent_tool_call',
     ]);
+    $this->records = $this->container->get(AgentRecords::class);
     $this->installConfig(['system', 'user', 'field', 'filter', 'node', 'group', 'services_api_key_auth']);
     $this->config('markaspot_open311.settings')->set('status_note_auto_create', FALSE)->save();
     $this->config('markaspot_group.settings')->set('single_organisation_assignment', TRUE)->save();
@@ -129,8 +148,10 @@ abstract class AgentReportTestBase extends KernelTestBase {
    *
    * @param array<string, mixed> $fields
    *   Additional fields for the report fixture.
+   * @param bool $openProposal
+   *   Whether to open a category proposal on the new report.
    */
-  protected function createReport(array $fields = []): void {
+  protected function createReport(array $fields = [], bool $openProposal = TRUE): void {
     $this->report = $this->container->get('entity_type.manager')->getStorage('node')->create($fields + [
       'type' => 'service_request',
       'title' => 'Fictional report',
@@ -146,15 +167,50 @@ abstract class AgentReportTestBase extends KernelTestBase {
     $stored = $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($this->report->id());
     $this->assertInstanceOf(NodeInterface::class, $stored);
     $this->report = $stored;
-    $this->proposal = (int) $this->database->insert('markaspot_agent_proposal')->fields([
-      'nid' => $this->report->id(),
-      'source_category' => $this->report->get('field_category')->target_id,
-      'source_revision' => $this->report->getRevisionId(),
-      'proposed_category' => $this->target->id(),
-    ])->execute();
+    if ($openProposal) {
+      $this->proposal = $this->propose($this->report);
+    }
 
     // KernelTestBase's bootstrap request must not shadow the test request.
     $this->container->get('request_stack')->pop();
+  }
+
+  /**
+   * Opens a proposal through its originating check and the record store.
+   */
+  protected function propose(NodeInterface $report, ?Group $root = NULL, ?Term $target = NULL, string $capability = ProposalStore::CATEGORY_CAPABILITY): int {
+    $target ??= $this->target;
+    $source = $report->get('field_category')->entity;
+    $offices = $report->hasField('field_organisation')
+      ? array_values(array_map('intval', array_column($report->get('field_organisation')->getValue(), 'target_id')))
+      : [];
+    $status = $report->get('field_status')->target_id;
+    $sourceValue = $source instanceof Term ? new ValueSnapshot((int) $source->id(), $source->getName()) : NULL;
+    $check = $this->records->createCheck(new CheckInput(
+      (int) $report->id(), (int) ($root ?? $this->city)->id(), $capability, CheckTrigger::Published,
+      $sourceValue?->id, $status === NULL ? NULL : (int) $status, (int) $report->getRevisionId(),
+      hash('sha256', (string) $report->get('body')->value), 'prompt.3', 17,
+      hash('sha256', 'Catalog snapshot'), $this->model(), $offices,
+    ));
+    $proposal = $this->records->openProposal($check, $sourceValue, new ValueSnapshot((int) $target->id(), $target->getName()), $offices);
+    $this->assertNotNull($proposal);
+    return $proposal;
+  }
+
+  /**
+   * Ends a list fixture proposal without changing its report.
+   */
+  protected function obsoleteProposal(int $proposal): void {
+    $this->assertTrue($this->records->decideProposal(
+      $proposal, ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: SystemPath::Cron), [], Cause::NoLongerVisible,
+    ));
+  }
+
+  /**
+   * Returns a fictional model identity used only as a stored snapshot.
+   */
+  protected function model(): ModelIdentity {
+    return new ModelIdentity('azure', 'fixture-model', 'model.invalid', '2025-01-01');
   }
 
   /**
@@ -175,9 +231,10 @@ abstract class AgentReportTestBase extends KernelTestBase {
   /**
    * Runs a manual operation under the cookie provider's authenticated account.
    */
-  protected function withCookieAccount(callable $operation): void {
+  protected function withCookieAccount(callable $operation, ?User $account = NULL): void {
+    $account ??= $this->operator;
     $request = Request::create('http://localhost/manual-edit', 'POST');
-    $this->attachCookie($request);
+    $this->attachCookie($request, $account);
     $stack = $this->container->get('request_stack');
     $stack->push($request);
     $currentUser = $this->container->get('current_user');
@@ -185,7 +242,7 @@ abstract class AgentReportTestBase extends KernelTestBase {
     try {
       $authenticated = $this->container->get('authentication')->authenticate($request);
       $this->assertNotNull($authenticated);
-      $this->assertSame((int) $this->operator->id(), (int) $authenticated->id());
+      $this->assertSame((int) $account->id(), (int) $authenticated->id());
       $currentUser->setAccount($authenticated);
       $operation();
     }
@@ -224,7 +281,7 @@ abstract class AgentReportTestBase extends KernelTestBase {
    * Reads the full event table, including any duplicate events.
    *
    * @return list<array<string, mixed>>
-   *   The decision events.
+   *   All events, including openings.
    */
   protected function events(): array {
     return $this->database->select('markaspot_agent_event', 'event')
@@ -232,13 +289,26 @@ abstract class AgentReportTestBase extends KernelTestBase {
   }
 
   /**
-   * Verifies that a save left the proposal open and produced no event.
+   * Reads only proposal decisions, excluding opening events from the fixtures.
+   *
+   * @return list<array<string, mixed>>
+   *   The decision events in event order.
+   */
+  protected function decisionEvents(): array {
+    return $this->database->select('markaspot_agent_event', 'event')->fields('event')
+      ->condition('kind', array_column(ProposalEnd::cases(), 'value'), 'IN')
+      ->orderBy('id')->execute()->fetchAll(FetchAs::Associative);
+  }
+
+  /**
+   * Verifies that a save left the proposal open with its opening event only.
    */
   protected function assertOpen(): void {
     $proposal = $this->proposalRow();
     $this->assertSame(1, (int) $proposal['open_slot']);
     $this->assertNull($proposal['end_kind']);
-    $this->assertSame([], $this->events());
+    $events = array_filter($this->events(), fn (array $event): bool => (int) $event['proposal_id'] === $this->proposal);
+    $this->assertSame(['proposed'], array_column($events, 'kind'));
   }
 
   /**
@@ -255,7 +325,7 @@ abstract class AgentReportTestBase extends KernelTestBase {
     $this->assertSame($cause, $proposal['end_cause']);
     $this->assertGreaterThan(0, (int) $proposal['ended_at']);
 
-    $events = $this->events();
+    $events = $this->decisionEvents();
     $this->assertCount(1, $events);
     $event = $events[0];
     $this->assertSame($this->proposal, (int) $event['proposal_id']);
@@ -273,6 +343,36 @@ abstract class AgentReportTestBase extends KernelTestBase {
   protected function installRelationshipType(string $bundle): void {
     $storage = $this->container->get('entity_type.manager')->getStorage('group_relationship_type');
     $storage->createFromPlugin(GroupType::load($bundle), 'group_node:service_request')->save();
+  }
+
+  /**
+   * Installs the report office field and the product's routing inputs.
+   */
+  protected function installOfficeFields(): void {
+    GroupType::create(['id' => 'org', 'label' => 'Office', 'creator_membership' => FALSE])->save();
+    GroupRole::create([
+      'id' => 'jur-org_member', 'label' => 'Organisation member', 'group_type' => 'jur', 'scope' => 'individual',
+    ])->save();
+    $this->installRelationshipType('org');
+    $this->field('group', 'org', 'field_jurisdiction', 'entity_reference', 'group');
+    $this->field('group', 'org', 'field_service_categories', 'entity_reference', 'taxonomy_term', -1);
+    $this->field('node', 'service_request', 'field_organisation', 'entity_reference', 'group', -1);
+  }
+
+  /**
+   * Creates an office in a city, optionally mapped to a category.
+   */
+  protected function createOffice(string $name, ?Term $category = NULL, ?Group $city = NULL): Group {
+    $office = Group::create([
+      'type' => 'org',
+      'label' => $name,
+      'uid' => 1,
+      'status' => TRUE,
+      'field_jurisdiction' => ($city ?? $this->city)->id(),
+      'field_service_categories' => $category?->id(),
+    ]);
+    $office->save();
+    return $office;
   }
 
   /**

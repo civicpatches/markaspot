@@ -60,9 +60,7 @@ final class AgentReportListCountKernelTest extends AgentReportListTestBase {
 
     $moderated = $this->narrowing() + $active;
     $this->assertPage($this->get(self::COLLECTION, $moderated, $this->moderatorA), [$first], 2);
-    $this->database->update('markaspot_agent_proposal')
-      ->fields(['open_slot' => NULL, 'end_kind' => 'obsolete'])
-      ->condition('id', $closed)->execute();
+    $this->obsoleteProposal($closed);
 
     $result = $this->get(self::COLLECTION, $full, $this->operator);
     $this->assertPage($result, [$second], 4);

@@ -41,7 +41,7 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $connection = Database::getConnection('default', 'agent_record_other');
     $this->assertNotSame($this->database->getClientConnection(), $connection->getClientConnection());
     $time = $this->container->get('datetime.time');
-    $this->other = new AgentRecords($connection, $time, new EventStore($connection, $time), new ProposalStore($connection, $time));
+    $this->other = new AgentRecords($connection, $time, new EventStore($connection, $time), new ProposalStore($connection));
   }
 
   /**
@@ -175,8 +175,10 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
    * A second open proposal fails without committing its check result.
    */
   public function testOpenProposalUniqueness(): void {
-    $first = $this->openProposal($this->records->createCheck($this->input()));
-    $check = $this->other->createCheck($this->input());
+    $this->createReport(openProposal: FALSE);
+    $report = (int) $this->report->id();
+    $first = $this->openProposal($this->records->createCheck($this->input(report: $report)));
+    $check = $this->other->createCheck($this->input(report: $report));
     try {
       $this->other->openProposal($check, new ValueSnapshot((int) $this->source->id(), 'Source'), new ValueSnapshot((int) $this->third->id(), 'Third'), [8]);
       $this->fail('The second open proposal must be refused by the database.');
@@ -191,7 +193,7 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $this->assertNull($this->other->openProposal($check, $source, $blocked, [8]));
     $this->assertNull($this->stored('markaspot_agent_check', $check)['result']);
     $this->assertSame(['proposed', 'rejected'], array_column($this->events(), 'kind'));
-    $otherCapability = $this->other->createCheck($this->input(capability: 'another_capability'));
+    $otherCapability = $this->other->createCheck($this->input(report: $report, capability: 'another_capability'));
     $this->assertGreaterThan($first, $this->openProposal($otherCapability));
     $this->assertGreaterThan($first, $this->records->openProposal($check, $source, new ValueSnapshot((int) $this->third->id(), 'Third'), [8]));
   }

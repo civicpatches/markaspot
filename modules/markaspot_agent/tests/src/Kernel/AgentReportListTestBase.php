@@ -162,20 +162,9 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
       'field_organisation' => $office?->id(),
     ]);
     $report->save();
-    return $report;
-  }
-
-  /**
-   * Seeds one open proposal for a report.
-   */
-  protected function propose(Node $report, ?Group $root = NULL): int {
-    return (int) $this->database->insert('markaspot_agent_proposal')->fields([
-      'nid' => $report->id(),
-      'root_jurisdiction' => ($root ?? $this->city)->id(),
-      'source_category' => $report->get('field_category')->target_id,
-      'source_revision' => $report->getRevisionId(),
-      'proposed_category' => $this->target->id(),
-    ])->execute();
+    $stored = $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($report->id());
+    $this->assertInstanceOf(Node::class, $stored);
+    return $stored;
   }
 
   /**

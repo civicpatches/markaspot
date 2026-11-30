@@ -61,18 +61,19 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     parent::setUp();
     $this->enableModules(['dblog']);
     $this->installSchema('dblog', ['watchdog']);
-    $this->createReport();
+    $this->createReport(openProposal: FALSE);
   }
 
   /**
    * A failed proposal write signals, then cron ends and blocks it once.
    */
   public function testFailedSaveStepSignalsAndCronRecoversOnce(): void {
+    $this->proposal = $this->propose($this->report);
     $revision = $this->saveWithFailedEventInsert();
     $this->assertSignal($revision);
     $store = $this->container->get(ProposalStore::class);
     $nid = (int) $this->report->id();
-    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->target->id()));
+    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
     $stored = $this->assertStoredCategory($this->target);
     $this->assertSame('Fictional edited report text', $stored->get('body')->value);
     $sourceRevision = (int) $this->proposalRow()['source_revision'];
@@ -84,16 +85,16 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
 
     $this->runCron();
     $this->assertLateEnd($revision, (int) $this->target->id());
-    $this->assertTrue($store->isTargetBlocked($nid, (int) $this->source->id()));
-    $this->assertTrue($store->isTargetBlocked($nid, (int) $this->target->id()));
-    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->third->id()));
-    $this->assertFalse($store->isTargetBlocked($nid + 1, (int) $this->target->id()));
+    $this->assertTrue($store->isTargetBlocked($nid, (int) $this->source->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertTrue($store->isTargetBlocked($nid, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->third->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertFalse($store->isTargetBlocked($nid + 1, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
 
     $end = $this->proposalRow();
-    $events = $this->events();
+    $events = $this->decisionEvents();
     $this->runCron();
     $this->assertSame($end, $this->proposalRow());
-    $this->assertSame($events, $this->events());
+    $this->assertSame($events, $this->decisionEvents());
     $this->assertSignal($revision);
     $this->assertSame($stored->getRevisionId(), $this->assertStoredCategory($this->target)->getRevisionId());
   }
@@ -102,6 +103,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * Two newer revisions leave the saving revision unavailable.
    */
   public function testLaterTextSaveLeavesRevisionUnavailable(): void {
+    $this->proposal = $this->propose($this->report);
     $revision = $this->saveWithFailedEventInsert();
     $this->withCookieAccount(function (): void {
       $this->report->setNewRevision(TRUE);
@@ -119,6 +121,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * Several category transitions cannot be attributed to a single save.
    */
   public function testLaterCategoryChangeLeavesRevisionUnavailable(): void {
+    $this->proposal = $this->propose($this->report);
     $this->saveWithFailedEventInsert();
     $this->withCookieAccount(function (): void {
       $this->report->set('field_category', $this->third->id())->save();
@@ -133,6 +136,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * A failed reload after a return to the source cannot reuse old evidence.
    */
   public function testFailedReloadAfterReturnToSourceLeavesRevisionUnavailable(): void {
+    $this->proposal = $this->propose($this->report);
     $this->saveWithFailedEventInsert();
     $this->withCookieAccount(function (): void {
       $this->report->set('field_category', $this->source->id())->save();
@@ -150,15 +154,16 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * Two failed writes with the same predecessor leave attribution unavailable.
    */
   public function testFailedSavesWithSamePredecessorLeaveRevisionUnavailable(): void {
+    $this->proposal = $this->propose($this->report);
     $original = clone $this->report;
     $second = clone $original;
     $second->setOriginal($original);
-    $this->dropEventKind();
+    $this->breakEventWrites();
     $this->withCookieAccount(function () use ($second): void {
       $this->report->set('field_category', $this->target->id())->save();
       $second->set('field_category', $this->target->id())->save();
     });
-    $this->restoreEventKind();
+    $this->restoreEventWrites();
     $logs = $this->database->select('watchdog', 'log')
       ->condition('type', 'markaspot_agent')->countQuery()->execute()->fetchField();
     $this->assertSame(2, (int) $logs);
@@ -172,6 +177,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * A return to the source before cron leaves no stored category mismatch.
    */
   public function testReturnToSourceLeavesProposalOpenAndUnblocked(): void {
+    $this->proposal = $this->propose($this->report);
     $this->saveWithFailedEventInsert();
     $this->withCookieAccount(function (): void {
       $this->report->setNewRevision(TRUE);
@@ -189,6 +195,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * An overwritten source revision gives cron no exact saving revision.
    */
   public function testInPlaceChangeEndsWithUnavailableRevision(): void {
+    $this->proposal = $this->propose($this->report);
     $sourceRevision = (int) $this->report->getRevisionId();
     $this->overwriteRevision = TRUE;
     $this->assertSame($sourceRevision, $this->saveWithFailedEventInsert());
@@ -213,9 +220,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->report->set('body', ['value' => 'Text before the proposal', 'format' => 'plain_text'])->save();
     $sourceRevision = (int) $this->report->getRevisionId();
     $this->assertGreaterThan($pendingRevision, $sourceRevision);
-    $this->database->update('markaspot_agent_proposal')
-      ->fields(['source_revision' => $sourceRevision])
-      ->condition('id', $this->proposal)->execute();
+    $this->proposal = $this->propose($this->report);
 
     $this->report = $storage->loadRevision($pendingRevision);
     $this->assertFalse($this->report->isDefaultRevision());
@@ -240,8 +245,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->report->save();
     $sourceRevision = (int) $this->report->getRevisionId();
     $this->assertGreaterThan($pendingRevision, $sourceRevision);
-    $this->database->update('markaspot_agent_proposal')->fields(['source_revision' => $sourceRevision])
-      ->condition('id', $this->proposal)->execute();
+    $this->proposal = $this->propose($this->report);
 
     $this->saveWithFailedEventInsert();
     $this->runCron();
@@ -252,6 +256,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * A post-proposal pending revision can be promoted after the missed save.
    */
   public function testPromotionAfterFailedSaveAndTextEditLeaveRevisionUnavailable(): void {
+    $this->proposal = $this->propose($this->report);
     $storage = $this->container->get('entity_type.manager')->getStorage('node');
     $sourceRevision = (int) $this->report->getRevisionId();
     $pending = clone $this->report;
@@ -284,6 +289,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * A PHP error in one candidate leaves the other decisions recoverable.
    */
   public function testCronContinuesAfterCandidateError(): void {
+    $this->proposal = $this->propose($this->report);
     $proposals = [];
     for ($index = 0; $index < 3; $index++) {
       if ($index > 0) {
@@ -301,7 +307,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $open = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', ['id'])->condition('open_slot', 1)->execute()->fetchCol();
     $this->assertSame([$failedProposal], array_map('intval', $open));
-    $ended = array_map('intval', array_column($this->events(), 'proposal_id'));
+    $ended = array_map('intval', array_column($this->decisionEvents(), 'proposal_id'));
     $this->assertEqualsCanonicalizing(array_values(array_diff($proposals, [$failedProposal])), $ended);
   }
 
@@ -353,6 +359,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * Deleting the deciding revision leaves later snapshots without provenance.
    */
   public function testDeletedDecidingRevisionIsUnavailable(): void {
+    $this->proposal = $this->propose($this->report);
     $revision = $this->saveWithFailedEventInsert();
     $this->report->setNewRevision(TRUE);
     $this->report->set('body', ['value' => 'Later text', 'format' => 'plain_text'])->save();
@@ -367,6 +374,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * Capture failures signal before the outer revision ID is assigned.
    */
   public function testCaptureFailureSignalsWithoutRevision(): void {
+    $this->proposal = $this->propose($this->report);
     $this->withCookieAccount(function (): void {
       $provider = $this->createMock(AuthenticationProviderInterface::class);
       $provider->expects($this->once())->method('applies')->willThrowException(new \RuntimeException('Fictional exception text.'));
@@ -387,13 +395,14 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * An automatic category save noticed by proof 1a creates neither block.
    */
   public function testOrdinaryAutomaticEndLeavesSourceAndTargetUnblocked(): void {
+    $this->proposal = $this->propose($this->report);
     $this->report->set('field_category', $this->target->id())->save();
     $this->assertStoredCategory($this->target);
     $event = $this->assertDecision('obsolete', NULL, 'no_web_request');
 
     $this->runCron();
     $this->assertSourceAndTargetUnblocked();
-    $this->assertSame([$event], $this->events());
+    $this->assertSame([$event], $this->decisionEvents());
   }
 
   /**
@@ -421,13 +430,13 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    */
   private function saveWithFailedEventInsert(): int {
     $before = $this->proposalRow();
-    $this->dropEventKind();
+    $this->breakEventWrites();
     $this->withCookieAccount(function (): void {
       $this->report->setNewRevision(TRUE);
       $this->report->set('body', ['value' => 'Fictional edited report text', 'format' => 'plain_text']);
       $this->report->set('field_category', $this->target->id())->save();
     });
-    $this->restoreEventKind();
+    $this->restoreEventWrites();
     $this->assertStoredCategory($this->target);
     $this->assertSame($before, $this->proposalRow());
     $this->assertOpen();
@@ -438,19 +447,15 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   /**
    * Makes an event insert fail without failing the report write.
    */
-  private function dropEventKind(): void {
-    $this->assertTrue($this->database->schema()->dropField('markaspot_agent_event', 'kind'));
+  private function breakEventWrites(): void {
+    $this->database->schema()->renameTable('markaspot_agent_event', 'fixture_agent_event');
   }
 
   /**
    * Restores event writes for cron after the injected save failure.
    */
-  private function restoreEventKind(): void {
-    $this->database->schema()->addField('markaspot_agent_event', 'kind', [
-      'type' => 'varchar_ascii',
-      'length' => 32,
-      'not null' => TRUE,
-    ]);
+  private function restoreEventWrites(): void {
+    $this->database->schema()->renameTable('fixture_agent_event', 'markaspot_agent_event');
   }
 
   /**
@@ -489,7 +494,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->assertSame('category_change_detected_late', $proposal['end_cause']);
     $this->assertNull($proposal['chosen_category']);
     $this->assertGreaterThan(0, (int) $proposal['ended_at']);
-    $events = $this->events();
+    $events = $this->decisionEvents();
     $this->assertCount(1, $events);
     $event = $events[0];
     $this->assertSame($this->proposal, (int) $event['proposal_id']);
@@ -508,8 +513,8 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   private function assertSourceAndTargetUnblocked(): void {
     $store = $this->container->get(ProposalStore::class);
     $nid = (int) $this->report->id();
-    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->source->id()));
-    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->target->id()));
+    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->source->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
   }
 
 }

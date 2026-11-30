@@ -8,6 +8,7 @@ use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Entity\Query\Sql\Query as SqlQuery;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ReportListRequest;
 use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\markaspot_nuxt\JsonApi\CandidateEntityQuery;
@@ -52,7 +53,7 @@ final class ReportListQuery {
     if (!$request instanceof Request || ($root = $this->listRequest->root($request)) === NULL) {
       return;
     }
-    $ids = $this->eligible[$request] ??= array_keys($this->eligibility->targets($root, $this->account));
+    $ids = $this->eligible[$request] ??= array_keys($this->eligibility->targets($root, ProposalStore::CATEGORY_CAPABILITY, $this->account));
     // Zero cannot match a node ID. An empty IN is invalid in SQL.
     $query->condition('nid', $ids ?: [0], 'IN');
   }

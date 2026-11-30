@@ -69,10 +69,10 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
         ->fields('block', ['category_id'])->condition('proposal_id', $proposal)->orderBy('category_id')->execute()->fetchCol();
       $this->assertSame($expected, array_map('intval', $stored), $end->name);
       foreach ([$source, $target, $third] as $category) {
-        $this->assertSame(in_array($category, $expected, TRUE), $reader->isTargetBlocked($report, $category), $end->name);
+        $this->assertSame(in_array($category, $expected, TRUE), $reader->isTargetBlocked($report, $category, ProposalStore::CATEGORY_CAPABILITY), $end->name);
       }
     }
-    $this->assertFalse($reader->isTargetBlocked(999, $target));
+    $this->assertFalse($reader->isTargetBlocked(999, $target, ProposalStore::CATEGORY_CAPABILITY));
     $events = $this->events();
     $this->assertCount(count($cases) * 2, $events);
     $moved = array_values(array_filter($events, static fn (array $event): bool => $event['cause'] === 'different_city'));
@@ -86,14 +86,13 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
    * Report text edits and expiry do not remove the proposal facts or blocks.
    */
   public function testBlocksAndProposalSurviveReportEditAndExpiry(): void {
-    $this->createReport();
-    $this->database->delete('markaspot_agent_proposal')->condition('id', $this->proposal)->execute();
+    $this->createReport(openProposal: FALSE);
     $report = (int) $this->report->id();
     $oldRevision = (int) $this->report->getRevisionId();
 
     $fixtureTime = $this->createStub(TimeInterface::class);
     $fixtureTime->method('getCurrentTime')->willReturn(1700000000);
-    $store = new AgentRecords($this->database, $fixtureTime, new EventStore($this->database, $fixtureTime), new ProposalStore($this->database, $fixtureTime));
+    $store = new AgentRecords($this->database, $fixtureTime, new EventStore($this->database, $fixtureTime), new ProposalStore($this->database));
     $check = $store->createCheck($this->input(report: $report, text: 'Original text', revision: $oldRevision));
     $proposal = $store->openProposal(
       $check, new ValueSnapshot((int) $this->source->id(), 'Paving at capture'),
@@ -123,9 +122,9 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
     $this->assertSame([], $this->events());
 
     $reader = $this->container->get(ProposalStore::class);
-    $this->assertTrue($reader->isTargetBlocked($report, (int) $this->source->id()));
-    $this->assertTrue($reader->isTargetBlocked($report, (int) $this->target->id()));
-    $this->assertFalse($reader->isTargetBlocked($report, (int) $this->third->id()));
+    $this->assertTrue($reader->isTargetBlocked($report, (int) $this->source->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertTrue($reader->isTargetBlocked($report, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertFalse($reader->isTargetBlocked($report, (int) $this->third->id(), ProposalStore::CATEGORY_CAPABILITY));
     $row = $this->stored('markaspot_agent_proposal', $proposal);
     $this->assertSame($check, (int) $row['check_id']);
     $this->assertSame($oldRevision, (int) $row['source_revision']);
@@ -157,7 +156,7 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
       $schema->renameTable('fixture_decision_block', 'markaspot_agent_decision_block');
     }
     $this->assertTrue($this->records->decideProposal($proposal, ProposalEnd::Rejected, $this->person(), [8]));
-    $this->assertTrue($this->container->get(ProposalStore::class)->isTargetBlocked(101, (int) $this->target->id()));
+    $this->assertTrue($this->container->get(ProposalStore::class)->isTargetBlocked(101, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
   }
 
 }

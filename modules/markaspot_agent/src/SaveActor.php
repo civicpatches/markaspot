@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Drupal\markaspot_agent;
 
 use Drupal\Core\Authentication\AuthenticationCollectorInterface;
+use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\Session\AccountProxyInterface;
 use Drupal\Core\Session\WriteSafeSessionHandlerInterface;
+use Drupal\markaspot_agent\Enum\SystemPath;
 use Symfony\Component\HttpFoundation\RequestStack;
 
 /**
@@ -25,25 +27,26 @@ final class SaveActor {
   ) {}
 
   /**
-   * Returns the acting account ID or a fixed code for a system save.
+   * Returns the acting account or a fixed path for a system save.
    */
-  public function identify(): int|string {
+  public function identify(): AccountInterface|SystemPath {
     $request = $this->requests->getCurrentRequest();
     if ($request === NULL) {
-      return 'no_web_request';
+      return SystemPath::NoWebRequest;
     }
 
     foreach ($this->providers->getSortedProviders() as $id => $provider) {
       if ($id !== 'cookie' && $provider->applies($request)) {
         return match ($id) {
-          'api_key_auth', 'basic_auth' => $id,
-          default => 'other_auth',
+          'api_key_auth' => SystemPath::ApiKeyAuth,
+          'basic_auth' => SystemPath::BasicAuth,
+          default => SystemPath::OtherAuth,
         };
       }
     }
 
     if ($request !== $this->requests->getMainRequest()) {
-      return 'subrequest';
+      return SystemPath::Subrequest;
     }
 
     // Each of these product routes runs queue items in the calling session.
@@ -51,25 +54,25 @@ final class SaveActor {
       'markaspot_ai.processing_run',
       'markaspot_ai.admin_process_queue',
     ], TRUE)) {
-      return 'queue_worker';
+      return SystemPath::QueueWorker;
     }
 
     // Drupal's account switcher disables session writes even for the same UID.
     if (!$this->sessionHandler->isSessionWritable()) {
-      return 'session_write_disabled';
+      return SystemPath::SessionWriteDisabled;
     }
 
     if (!$request->hasSession() || !$this->providers->getProvider('cookie')?->applies($request)) {
-      return 'no_cookie_login';
+      return SystemPath::NoCookieLogin;
     }
 
     $session = $request->getSession();
     $account = (int) $this->currentUser->id();
     if (!$this->currentUser->isAuthenticated() || $session->getId() === '' || (int) $session->get('uid', 0) !== $account) {
-      return 'cookie_account_mismatch';
+      return SystemPath::CookieAccountMismatch;
     }
 
-    return $account;
+    return $this->currentUser->getAccount();
   }
 
 }

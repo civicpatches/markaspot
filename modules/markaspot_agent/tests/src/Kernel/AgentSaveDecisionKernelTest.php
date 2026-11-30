@@ -342,7 +342,7 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
       $this->updatedReportLoads = NULL;
     });
     $this->assertStoredCategory($this->target);
-    $this->assertSame([], $this->events());
+    $this->assertSame([], $this->decisionEvents());
   }
 
   /**
@@ -363,10 +363,16 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
    */
   public function testFailedEventInsertRollsBackAgentWrites(): void {
     $proposal = $this->proposalRow();
-    $this->assertTrue($this->database->schema()->dropField('markaspot_agent_event', 'kind'));
-    $this->withCookieAccount(function (): void {
-      $this->report->set('field_category', $this->target->id())->save();
-    });
+    $schema = $this->database->schema();
+    $schema->renameTable('markaspot_agent_event', 'fixture_agent_event');
+    try {
+      $this->withCookieAccount(function (): void {
+        $this->report->set('field_category', $this->target->id())->save();
+      });
+    }
+    finally {
+      $schema->renameTable('fixture_agent_event', 'markaspot_agent_event');
+    }
     $this->assertStoredCategory($this->target);
     $this->assertSame($proposal, $this->proposalRow());
     $this->assertOpen();
@@ -415,7 +421,7 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
     $report = $this->assertStoredCategory($this->target);
     $report->set('field_category', $this->third->id())->save();
     $this->assertStoredCategory($this->third);
-    $this->assertSame([$event], $this->events());
+    $this->assertSame([$event], $this->decisionEvents());
   }
 
   /**

@@ -25,6 +25,21 @@ final class AgentListSignKernelTest extends AgentReportListTestBase {
   private ?int $reportLoads = NULL;
 
   /**
+   * Category reads ignore open proposals for another capability.
+   */
+  public function testListAndSignsOnlyReadTheCategoryCapability(): void {
+    $otherOnly = $this->report('Other capability only', $this->officeA);
+    $both = $this->report('Category and other capability', $this->officeA);
+    $this->propose($otherOnly, target: $this->third, capability: 'another_capability');
+    $this->propose($both);
+    $this->propose($both, target: $this->third, capability: 'another_capability');
+    $ids = [$otherOnly->uuid(), $both->uuid()];
+
+    $this->assertPage($this->get(self::COLLECTION, $this->narrowing(), $this->moderatorA), [$both], 1);
+    $this->assertSigns([$both->uuid() => $this->target->getName()], $this->signs($ids, $this->moderatorA));
+  }
+
+  /**
    * Restricts signs to requested UUIDs the acting account can decide.
    */
   public function testRequestedSignsRespectOfficeAndCityScope(): void {
@@ -39,11 +54,7 @@ final class AgentListSignKernelTest extends AgentReportListTestBase {
       $this->propose($report);
     }
     $this->propose($other, $this->otherCity);
-    $staleId = $this->propose($stale);
-    $this->database->update('markaspot_agent_proposal')
-      ->fields(['proposed_category' => $this->third->id()])
-      ->condition('id', $staleId)
-      ->execute();
+    $this->propose($stale, target: $this->third);
     $this->third->setUnpublished()->save();
 
     $ordinary = $this->get(self::COLLECTION, ['page' => ['limit' => 2], 'sort' => 'created'], $this->operator);
@@ -82,14 +93,15 @@ final class AgentListSignKernelTest extends AgentReportListTestBase {
     $foreign = $this->report('Other city', root: $this->otherCity);
     $this->propose($foreign, $this->otherCity);
     $withoutProposal = $this->report('No proposal', $this->officeA);
+    $otherCapability = $this->report('Other capability', $this->officeA);
+    $this->propose($otherCapability, capability: 'another_capability');
     $closed = $this->report('Closed proposal', $this->officeA);
     $proposal = $this->propose($closed);
-    $this->database->update('markaspot_agent_proposal')
-      ->fields(['open_slot' => NULL, 'end_kind' => 'obsolete'])
-      ->condition('id', $proposal)
-      ->execute();
+    $this->obsoleteProposal($proposal);
     $this->container->get('entity_type.manager')->getStorage('node')->resetCache();
-    $uuids = [$foreign->uuid(), $withoutProposal->uuid(), $closed->uuid(), $this->container->get('uuid')->generate()];
+    $uuids = [
+      $foreign->uuid(), $withoutProposal->uuid(), $otherCapability->uuid(), $closed->uuid(), $this->container->get('uuid')->generate(),
+    ];
 
     $this->reportLoads = 0;
     $this->assertSigns([], $this->signs($uuids, $this->moderatorA));
@@ -141,10 +153,7 @@ final class AgentListSignKernelTest extends AgentReportListTestBase {
     $expected = [$report->uuid() => $this->target->getName()];
     $this->assertSigns($expected, $this->signs($requested, $this->moderatorA));
     $this->assertSigns($expected, $this->signs($requested, $this->moderatorA));
-    $this->database->update('markaspot_agent_proposal')
-      ->fields(['open_slot' => NULL, 'end_kind' => 'obsolete'])
-      ->condition('id', $proposal)
-      ->execute();
+    $this->obsoleteProposal($proposal);
     $this->assertSigns([], $this->signs($requested, $this->moderatorA));
   }
 

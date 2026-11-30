@@ -10,10 +10,19 @@ use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Order\Order;
+use Drupal\markaspot_agent\AgentAffiliation;
+use Drupal\markaspot_agent\AgentRecords;
+use Drupal\markaspot_agent\Enum\ActorKind;
+use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\ProposalEnd;
+use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\ProposalStore;
+use Drupal\markaspot_agent\Record\EventActor;
+use Drupal\markaspot_agent\Record\ValueSnapshot;
 use Drupal\markaspot_agent\SaveActor;
 use Drupal\node\NodeInterface;
 use Drupal\node\NodeStorageInterface;
+use Drupal\taxonomy\TermInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -24,7 +33,7 @@ final class AgentHooks {
   /**
    * Original values and revision for the outer update of each report object.
    *
-   * @var \WeakMap<\Drupal\node\NodeInterface, array{category: ?int, offices: list<int>, revision: ?int, actor: int|string|null, proposal: array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int}}>
+   * @var \WeakMap<\Drupal\node\NodeInterface, array{before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, offices: list<int>, revision: ?int, actor: \Drupal\markaspot_agent\Record\EventActor, proposal: int, target: int}>
    */
   private \WeakMap $updates;
 
@@ -36,6 +45,8 @@ final class AgentHooks {
     private readonly Connection $database,
     private readonly SaveActor $actor,
     private readonly ProposalStore $proposals,
+    private readonly AgentRecords $records,
+    private readonly AgentAffiliation $affiliation,
     private readonly LoggerInterface $logger,
   ) {
     $this->updates = new \WeakMap();
@@ -65,7 +76,7 @@ final class AgentHooks {
       if ($original instanceof NodeInterface && $original->isDefaultRevision() && $this->category($original) === $category) {
         return;
       }
-      $proposal = $this->proposals->findOpen((int) $node->id());
+      $proposal = $this->proposals->findOpen((int) $node->id(), ProposalStore::CATEGORY_CAPABILITY);
       if ($proposal === NULL) {
         return;
       }
@@ -81,14 +92,18 @@ final class AgentHooks {
       if (($proposal['source_revision'] !== NULL || $proposal['source_category'] !== NULL) && $proposal['source_category'] !== $this->category($original)) {
         return;
       }
+      $offices = $this->offices($original);
+      $actor = $this->actor->identify();
       $this->updates[$node] = [
-        'category' => $this->category($original),
-        'offices' => $this->offices($original),
+        'before' => $this->categorySnapshot($this->category($original), $proposal['source_category_name']),
+        'offices' => $offices,
         'revision' => NULL,
-        'actor' => NULL,
-        'proposal' => $proposal,
+        'actor' => $actor instanceof SystemPath
+          ? new EventActor(ActorKind::System, path: $actor)
+          : $this->affiliation->capture($actor, $original, $proposal['city'], $offices),
+        'proposal' => $proposal['id'],
+        'target' => $proposal['proposed_category'],
       ];
-      $this->updates[$node]['actor'] = $this->actor->identify();
     }
     catch (\Throwable) {
       // A failed capture leaves the proposal open without affecting the save.
@@ -109,7 +124,7 @@ final class AgentHooks {
     catch (\Throwable) {
       $update = $this->updates[$node] ?? NULL;
       unset($this->updates[$node]);
-      $this->signalSaveFailure($node, $update['proposal']['id'] ?? NULL, $update['revision'] ?? NULL);
+      $this->signalSaveFailure($node, $update['proposal'] ?? NULL, $update['revision'] ?? NULL);
     }
   }
 
@@ -129,7 +144,7 @@ final class AgentHooks {
       $update = $this->updates[$node];
       unset($this->updates[$node]);
       if ($update['revision'] === NULL) {
-        $failed = $update['actor'] !== NULL;
+        $failed = TRUE;
         return;
       }
 
@@ -145,22 +160,25 @@ final class AgentHooks {
         $storage->resetCache([$nid]);
       }
       $category = $stored instanceof NodeInterface ? $this->category($stored) : NULL;
-      if ($stored instanceof NodeInterface && $update['category'] !== $category && $update['actor'] !== NULL) {
-        $this->proposals->end(
-          $update['proposal'],
-          $update['revision'],
-          $update['actor'],
-          $update['category'],
-          $category,
-          $update['offices'],
-          $this->offices($stored),
+      if ($stored instanceof NodeInterface && $update['before']?->id !== $category) {
+        $person = $update['actor']->kind === ActorKind::Person;
+        $end = match (TRUE) {
+          !$person => ProposalEnd::Obsolete,
+          $category === $update['target'] => ProposalEnd::Accepted,
+          default => ProposalEnd::SetManually,
+        };
+        $this->records->decideProposal(
+          $update['proposal'], $end, $update['actor'], $update['offices'],
+          cause: $person ? NULL : Cause::AutomaticCategoryChange,
+          after: $this->categorySnapshot($category), revision: $update['revision'],
+          officesAfter: $this->offices($stored), before: $update['before'],
         );
       }
       $savepoint->commitOrRelease();
     }
     catch (\Throwable) {
       // Keep the product save independent of a failed proposal step.
-      $failed = $update === NULL || $update['actor'] !== NULL;
+      $failed = TRUE;
       try {
         $savepoint?->rollBack();
       }
@@ -178,7 +196,7 @@ final class AgentHooks {
         $failed = TRUE;
       }
       if ($failed) {
-        $this->signalSaveFailure($node, $update['proposal']['id'] ?? NULL, $update['revision'] ?? NULL);
+        $this->signalSaveFailure($node, $update['proposal'] ?? NULL, $update['revision'] ?? NULL);
       }
     }
   }
@@ -207,7 +225,7 @@ final class AgentHooks {
     try {
       /** @var \Drupal\node\NodeStorageInterface $storage */
       $storage = $this->entityTypeManager->getStorage('node');
-      foreach ($this->proposals->recoveryCandidates() as $nid) {
+      foreach ($this->proposals->recoveryCandidates(ProposalStore::CATEGORY_CAPABILITY) as $nid) {
         $transaction = NULL;
         try {
           $transaction = $this->database->startTransaction();
@@ -235,7 +253,7 @@ final class AgentHooks {
     // Serialize with default revision saves before rereading the proposal.
     $locked = $this->database->select('node', 'node')->fields('node', ['nid'])
       ->condition('nid', $nid)->forUpdate()->execute()->fetchField();
-    $proposal = $locked ? $this->proposals->findOpen($nid) : NULL;
+    $proposal = $locked ? $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY) : NULL;
     if ($proposal === NULL || ($proposal['source_revision'] === NULL && $proposal['source_category'] === NULL)) {
       return;
     }
@@ -244,13 +262,12 @@ final class AgentHooks {
       return;
     }
     [$before, $after] = $this->categoryChangeRevisions($storage, $stored, $proposal);
-    $this->proposals->endLateCategoryChange(
-      $proposal['id'],
-      $after === NULL ? NULL : (int) $after->getRevisionId(),
-      $proposal['source_category'],
-      $this->category($after ?? $stored),
-      $before === NULL ? [] : $this->offices($before),
-      $this->offices($after ?? $stored),
+    $this->records->decideProposal(
+      $proposal['id'], ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: SystemPath::Cron),
+      $before === NULL ? $proposal['offices'] : $this->offices($before),
+      cause: Cause::LateCategoryChange, after: $this->categorySnapshot($this->category($after ?? $stored)),
+      revision: $after === NULL ? NULL : (int) $after->getRevisionId(), officesAfter: $this->offices($after ?? $stored),
+      before: $this->categorySnapshot($proposal['source_category'], $proposal['source_category_name']),
     );
   }
 
@@ -329,6 +346,23 @@ final class AgentHooks {
     return $node->hasField('field_category') && !$node->get('field_category')->isEmpty()
       ? (int) $node->get('field_category')->target_id
       : NULL;
+  }
+
+  /**
+   * Captures the current product label, or the retained label after deletion.
+   */
+  private function categorySnapshot(?int $id, ?string $retainedName = NULL): ?ValueSnapshot {
+    if ($id === NULL) {
+      return NULL;
+    }
+    $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($id);
+    if ($term instanceof TermInterface) {
+      return new ValueSnapshot($id, $term->getName());
+    }
+    if ($retainedName !== NULL) {
+      return new ValueSnapshot($id, $retainedName);
+    }
+    throw new \UnexpectedValueException('The category snapshot is unavailable.');
   }
 
   /**

@@ -5,35 +5,17 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Database\Statement\FetchAs;
-use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\EventActor;
-use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
 
 /**
  * Installs the records and provides fictional input snapshots.
  */
 abstract class AgentRecordTestBase extends AgentReportTestBase {
-
-  /**
-   * The store on the test's default connection.
-   */
-  protected AgentRecords $records;
-
-  /**
-   * {@inheritdoc}
-   */
-  protected function setUp(): void {
-    parent::setUp();
-    $this->installSchema('markaspot_agent', [
-      'markaspot_agent_check', 'markaspot_agent_attempt', 'markaspot_agent_tool_call',
-    ]);
-    $this->records = $this->container->get(AgentRecords::class);
-  }
 
   /**
    * Builds a check input with fixed fictional metadata.
@@ -44,13 +26,6 @@ abstract class AgentRecordTestBase extends AgentReportTestBase {
       $category ?? (int) $this->source->id(), 75, $revision, hash('sha256', $text),
       'prompt.3', 17, hash('sha256', 'Catalog snapshot'), $this->model(), [8, 9],
     );
-  }
-
-  /**
-   * Returns a model identity that is never contacted.
-   */
-  protected function model(): ModelIdentity {
-    return new ModelIdentity('azure', 'fixture-model', 'model.invalid', '2025-01-01');
   }
 
   /**
