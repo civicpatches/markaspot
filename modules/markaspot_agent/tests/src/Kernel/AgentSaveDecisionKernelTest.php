@@ -5,10 +5,15 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Component\Serialization\Yaml;
+use Drupal\Core\Authentication\AuthenticationProviderInterface;
 use Drupal\Core\Cache\NullBackend;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Hook\Attribute\Hook;
+use Drupal\Core\Queue\QueueWorkerInterface;
+use Drupal\Core\Queue\QueueWorkerManagerInterface;
 use Drupal\Core\Session\AnonymousUserSession;
+use Drupal\markaspot_ai\Controller\ProcessingController;
+use Drupal\markaspot_ai\Service\EmbeddingService;
 use Drupal\rest\Entity\RestResourceConfig;
 use Drupal\services_api_key_auth\Entity\ApiKey;
 use Drupal\taxonomy\Entity\Term;
@@ -35,6 +40,11 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
    * Whether this test wants the cron hook to save its report.
    */
   private bool $changeOnCron = FALSE;
+
+  /**
+   * Number of loads that saw the updated category during the save.
+   */
+  private ?int $updatedReportLoads = NULL;
 
   /**
    * {@inheritdoc}
@@ -78,14 +88,32 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
    * The Open311 resource changes the same category using API key credentials.
    */
   public function testGeoreportServiceCodeIsAutomatic(): void {
+    $this->assertSame(200, $this->writeGeoreportCategory()->getStatusCode());
+    $this->assertStoredCategory($this->target);
+    $this->assertDecision('obsolete', NULL, 'api_key_auth');
+  }
+
+  /**
+   * An inner API write is automatic even with the same outer cookie account.
+   */
+  public function testNestedGeoreportWithSameAccountIsAutomatic(): void {
+    $this->withCookieAccount(function (): void {
+      $this->assertSame(200, $this->writeGeoreportCategory()->getStatusCode());
+    });
+    $this->assertStoredCategory($this->target);
+    $this->assertDecision('obsolete', NULL, 'api_key_auth');
+  }
+
+  /**
+   * Writes the proposed category through the real API resource.
+   */
+  private function writeGeoreportCategory(): Response {
     $request = Request::create('http://localhost/georeport/v2/requests/2026-001.json?_format=json', 'POST', content: json_encode([
       'service_code' => 'trees',
     ], JSON_THROW_ON_ERROR));
     $request->headers->add(['Content-Type' => 'application/json', 'Accept' => 'application/json']);
     $request->headers->set('api_key', $this->createKey());
-    $this->assertSame(200, $this->http($request)->getStatusCode());
-    $this->assertStoredCategory($this->target);
-    $this->assertDecision('obsolete', NULL, 'api_key_auth');
+    return $this->http($request);
   }
 
   /**
@@ -97,7 +125,37 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
       $this->assertTrue($this->container->get('cron')->run());
     });
     $this->assertStoredCategory($this->target);
-    $this->assertDecision('obsolete', NULL, 'cookie_account_mismatch');
+    $this->assertDecision('obsolete', NULL, 'session_write_disabled');
+  }
+
+  /**
+   * The dashboard queue runner's category write is automatic under a cookie.
+   */
+  public function testWebQueueCategoryChangeIsAutomatic(): void {
+    // Load the controller without enabling AI hooks or provider services.
+    $this->classLoader->addPsr4('Drupal\\markaspot_ai\\', dirname(__DIR__, 4) . '/markaspot_ai/src');
+    $queues = $this->container->get('queue');
+    $queue = $queues->get('markaspot_ai_embedding');
+    $queue->createItem((int) $this->target->id());
+    $worker = $this->createMock(QueueWorkerInterface::class);
+    $worker->expects($this->once())->method('processItem')->with((int) $this->target->id())
+      ->willReturnCallback(function (int $category): void {
+        $this->report->set('field_category', $category)->save();
+      });
+    $manager = $this->createMock(QueueWorkerManagerInterface::class);
+    $manager->expects($this->once())->method('createInstance')->with('markaspot_ai_embedding')->willReturn($worker);
+    $stack = $this->container->get('request_stack');
+    $controller = new ProcessingController($this->database, $queues, $manager, $this->createStub(EmbeddingService::class), $stack);
+    $this->withCookieAccount(function () use ($stack, $controller): void {
+      $request = $stack->getCurrentRequest();
+      $request->attributes->set('_route', 'markaspot_ai.processing_run');
+      $result = json_decode($controller->processQueue($request)->getContent(), TRUE, flags: JSON_THROW_ON_ERROR);
+      $this->assertSame(1, $result['processed']);
+      $this->assertSame(0, $result['errors']);
+    });
+    $this->assertSame(0, $queue->numberOfItems());
+    $this->assertStoredCategory($this->target);
+    $this->assertDecision('obsolete', NULL, 'queue_worker');
   }
 
   /**
@@ -164,7 +222,85 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
       }
     });
     $this->assertStoredCategory($this->target);
-    $this->assertDecision('obsolete', NULL, 'cookie_account_mismatch');
+    $this->assertDecision('obsolete', NULL, 'session_write_disabled');
+  }
+
+  /**
+   * Switching to the very same cookie account still makes a save automatic.
+   */
+  public function testSwitchToSameAccountIsAutomatic(): void {
+    $this->withCookieAccount(function (): void {
+      $currentUser = $this->container->get('current_user');
+      $switcher = $this->container->get('account_switcher');
+      $switcher->switchTo($currentUser->getAccount());
+      try {
+        $this->report->set('field_category', $this->target->id())->save();
+      }
+      finally {
+        $switcher->switchBack();
+      }
+    });
+    $this->assertStoredCategory($this->target);
+    $this->assertDecision('obsolete', NULL, 'session_write_disabled');
+  }
+
+  /**
+   * A provider failure leaves a successfully saved report without a decision.
+   */
+  public function testThrowingProviderLeavesProposalOpen(): void {
+    $this->withCookieAccount(function (): void {
+      $provider = $this->createMock(AuthenticationProviderInterface::class);
+      $provider->expects($this->once())->method('applies')->willThrowException(new \RuntimeException('Fixture provider failed.'));
+      $this->container->get('authentication_collector')->addProvider($provider, 'fixture_failure', 100);
+      $this->report->set('field_category', $this->target->id())->save();
+    });
+    $this->assertStoredCategory($this->target);
+    $this->assertOpen();
+  }
+
+  /**
+   * Without a proposal, only Group reloads the newly saved report.
+   */
+  public function testCategoryChangeWithoutProposalSkipsAgentReload(): void {
+    $this->database->delete('markaspot_agent_proposal')->condition('id', $this->proposal)->execute();
+    $this->withCookieAccount(function (): void {
+      $provider = $this->createMock(AuthenticationProviderInterface::class);
+      $provider->expects($this->never())->method('applies');
+      $this->container->get('authentication_collector')->addProvider($provider, 'unused_fixture', 100);
+      $this->updatedReportLoads = 0;
+      $this->report->set('field_category', $this->target->id())->save();
+      $this->assertSame(1, $this->updatedReportLoads);
+      $this->updatedReportLoads = NULL;
+    });
+    $this->assertStoredCategory($this->target);
+    $this->assertSame([], $this->events());
+  }
+
+  /**
+   * Counts storage loads of the report after its category has been written.
+   *
+   * @param \Drupal\node\NodeInterface[] $nodes
+   *   The loaded nodes.
+   */
+  #[Hook('node_load')]
+  public function observeReportLoads(array $nodes): void {
+    if ($this->updatedReportLoads !== NULL && isset($nodes[$this->report->id()]) && (int) $nodes[$this->report->id()]->get('field_category')->target_id === (int) $this->target->id()) {
+      $this->updatedReportLoads++;
+    }
+  }
+
+  /**
+   * A rejected event insert undoes the proposal update but keeps the report.
+   */
+  public function testFailedEventInsertRollsBackAgentWrites(): void {
+    $proposal = $this->proposalRow();
+    $this->assertTrue($this->database->schema()->dropField('markaspot_agent_event', 'kind'));
+    $this->withCookieAccount(function (): void {
+      $this->report->set('field_category', $this->target->id())->save();
+    });
+    $this->assertStoredCategory($this->target);
+    $this->assertSame($proposal, $this->proposalRow());
+    $this->assertOpen();
   }
 
   /**

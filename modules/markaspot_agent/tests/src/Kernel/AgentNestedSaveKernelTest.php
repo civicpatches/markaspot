@@ -11,6 +11,7 @@ use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupType;
 use Drupal\node\NodeInterface;
 use Drupal\taxonomy\Entity\Term;
+use Drupal\Tests\content_moderation\Traits\ContentModerationTestTrait;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 
@@ -20,6 +21,8 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 #[TestGroup('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentNestedSaveKernelTest extends AgentReportTestBase {
+
+  use ContentModerationTestTrait;
 
   /**
    * The office from the report's original category.
@@ -123,6 +126,44 @@ final class AgentNestedSaveKernelTest extends AgentReportTestBase {
     $this->assertNotEmpty($this->nestedRevisions, 'Group re-saved the report before the rollback.');
     $this->assertTrue($this->decisionBeforeRollback, 'The outer transaction had both the end and the event.');
     $this->assertOpen();
+  }
+
+  /**
+   * Promoting a pending revision compares it to the previous default revision.
+   */
+  public function testPendingPromotionUsesPreviousDefaultValues(): void {
+    $this->enableModules(['workflows', 'content_moderation']);
+    $this->installEntitySchema('content_moderation_state');
+    $this->addEntityTypeAndBundleToWorkflow($this->createEditorialWorkflow(), 'node', 'service_request');
+    $this->container->get('entity_field.manager')->clearCachedFieldDefinitions();
+    $this->report = $this->assertStoredCategory($this->source);
+    $this->report->set('moderation_state', 'published')->save();
+
+    $this->report->set('moderation_state', 'draft');
+    $this->report->set('field_category', $this->target->id());
+    $this->report->set('field_organisation', $this->treeOffice->id());
+    $this->report->save();
+    $this->assertOpen();
+    $default = $this->assertStoredCategory($this->source);
+    $this->assertSame((int) $this->pavingOffice->id(), (int) $default->get('field_organisation')->target_id);
+
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $pending = $storage->loadRevision($this->report->getRevisionId());
+    $this->assertInstanceOf(NodeInterface::class, $pending);
+    $this->assertFalse($pending->isDefaultRevision());
+    $this->assertSame((int) $this->target->id(), (int) $pending->get('field_category')->target_id);
+    $this->assertSame((int) $this->treeOffice->id(), (int) $pending->get('field_organisation')->target_id);
+    $this->withCookieAccount(function () use ($pending): void {
+      $pending->set('moderation_state', 'published')->save();
+    });
+
+    $stored = $this->assertStoredCategory($this->target);
+    $this->assertSame((int) $this->treeOffice->id(), (int) $stored->get('field_organisation')->target_id);
+    $event = $this->assertDecision('accepted', (int) $this->operator->id());
+    $this->assertSame((int) $this->source->id(), (int) $event['category_before']);
+    $this->assertSame((int) $this->target->id(), (int) $event['category_after']);
+    $this->assertSame([(int) $this->pavingOffice->id()], json_decode($event['offices_before'], TRUE, flags: JSON_THROW_ON_ERROR));
+    $this->assertSame([(int) $this->treeOffice->id()], json_decode($event['offices_after'], TRUE, flags: JSON_THROW_ON_ERROR));
   }
 
   /**

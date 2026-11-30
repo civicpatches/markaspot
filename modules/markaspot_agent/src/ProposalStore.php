@@ -21,10 +21,29 @@ final class ProposalStore {
   ) {}
 
   /**
+   * Finds the proposal open for this report at the time of capture.
+   *
+   * @return array{id: int, proposed_category: int}|null
+   *   The open proposal, if any.
+   */
+  public function findOpen(int $nid): ?array {
+    $proposal = $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->fields('proposal', ['id', 'proposed_category'])
+      ->condition('nid', $nid)
+      ->condition('open_slot', 1)
+      ->execute()
+      ->fetchAssoc();
+    return $proposal === FALSE ? NULL : [
+      'id' => (int) $proposal['id'],
+      'proposed_category' => (int) $proposal['proposed_category'],
+    ];
+  }
+
+  /**
    * Ends the open proposal if it is still open at the time of the write.
    *
-   * @param int $nid
-   *   The report ID.
+   * @param array{id: int, proposed_category: int} $proposal
+   *   The proposal that was open at capture.
    * @param int $revision
    *   The outer save's revision ID.
    * @param int|string $actor
@@ -39,7 +58,7 @@ final class ProposalStore {
    *   The final stored offices.
    */
   public function end(
-    int $nid,
+    array $proposal,
     int $revision,
     int|string $actor,
     ?int $oldCategory,
@@ -47,20 +66,10 @@ final class ProposalStore {
     array $oldOffices,
     array $newOffices,
   ): void {
-    $proposal = $this->database->select('markaspot_agent_proposal', 'proposal')
-      ->fields('proposal', ['id', 'proposed_category'])
-      ->condition('nid', $nid)
-      ->condition('open_slot', 1)
-      ->execute()
-      ->fetchAssoc();
-    if ($proposal === FALSE) {
-      return;
-    }
-
     $person = is_int($actor);
     $kind = match (TRUE) {
       !$person => 'obsolete',
-      $newCategory === (int) $proposal['proposed_category'] => 'accepted',
+      $newCategory === $proposal['proposed_category'] => 'accepted',
       default => 'set_manually',
     };
     $cause = $person ? NULL : 'category_changed_automatically';

@@ -1,6 +1,6 @@
 services:
   Drupal\markaspot_agent\SaveActor:
-    arguments: ['@request_stack', '@authentication_collector', '@current_user']
+    arguments: ['@request_stack', '@authentication_collector', '@current_user', '@session_handler.write_safe']
 
   Drupal\markaspot_agent\ProposalStore:
     arguments: ['@database', '@datetime.time']
