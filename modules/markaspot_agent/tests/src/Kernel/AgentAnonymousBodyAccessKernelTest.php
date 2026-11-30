@@ -17,6 +17,7 @@ use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\SaveActor;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpFoundation\Request;
 
 /**
  * Proves anonymous access to the original body and caller restoration.
@@ -171,6 +172,39 @@ final class AgentAnonymousBodyAccessKernelTest extends AgentVisibilityTestBase {
       $this->assertSame('Fictional body access failure.', $exception->getMessage());
     }
     $this->assertSame($this->moderatorA, $currentUser->getAccount());
+    $this->assertNull($requests->getCurrentRequest());
+  }
+
+  /**
+   * Restores the caller when creating the temporary request fails.
+   */
+  public function testRestoresStaffAccountAfterRequestSetupFails(): void {
+    $report = $this->report('Report read without an active request');
+    $requests = $this->container->get('request_stack');
+    $requests->pop();
+    $this->assertNull($requests->getCurrentRequest());
+    $currentUser = $this->container->get('current_user');
+    $currentUser->setAccount($this->moderatorA);
+    $sessionHandler = $this->container->get('session_handler.write_safe');
+    $this->assertTrue($sessionHandler->isSessionWritable());
+    $failure = new \RuntimeException('Fictional request setup failure.');
+
+    Request::setFactory(static function () use ($failure): never {
+      throw $failure;
+    });
+    try {
+      $this->visibility->assess((int) $report->id(), (int) $this->city->id());
+      $this->fail('The request setup exception should propagate.');
+    }
+    catch (\RuntimeException $exception) {
+      $this->assertSame($failure, $exception);
+    }
+    finally {
+      Request::setFactory(NULL);
+    }
+
+    $this->assertSame($this->moderatorA, $currentUser->getAccount());
+    $this->assertTrue($sessionHandler->isSessionWritable());
     $this->assertNull($requests->getCurrentRequest());
   }
 
