@@ -15,6 +15,7 @@ use Drupal\Core\Database\StatementInterface;
 use Drupal\Core\Datetime\DateFormatterInterface;
 use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Extension\ModuleHandlerInterface;
 use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\jsonapi\JsonApiResource\ResourceObject;
@@ -124,7 +125,8 @@ class ServiceRequestVersionHistoryTest extends UnitTestCase {
       $this->dateFormatter,
       $this->logger,
       $this->database,
-      $language_manager
+      $language_manager,
+      $this->createMock(ModuleHandlerInterface::class),
     );
   }
 

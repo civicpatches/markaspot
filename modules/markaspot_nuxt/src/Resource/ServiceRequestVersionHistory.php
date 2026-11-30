@@ -16,6 +16,7 @@ use Drupal\Core\Datetime\DateFormatterInterface;
 use Drupal\Core\DependencyInjection\ContainerInjectionInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Language\LanguageManagerInterface;
+use Drupal\Core\Extension\ModuleHandlerInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\jsonapi\JsonApiResource\LinkCollection;
 use Drupal\jsonapi\JsonApiResource\ResourceObject;
@@ -61,7 +62,8 @@ use Symfony\Component\Routing\Route;
  *
  * Change contract (civic.revision.v1): each change has field, before and after.
  * service_provider compares the selected provider in adjacent field-visible
- * revisions at read time. Its reference labels require organisation scope.
+ * revisions at read time. Both sides must pass the request's organisation
+ * scope before the change and its reference labels can be exposed.
  * Existing responsibility, person, team and status entries are unchanged.
  * category (field_category) and photos (field_request_media) use before/after
  * lists of {id: string, label: string}. Photos contain the full media ID sets;
@@ -112,6 +114,8 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
    *   The database connection.
    * @param \Drupal\Core\Language\LanguageManagerInterface $languageManager
    *   The language manager.
+   * @param \Drupal\Core\Extension\ModuleHandlerInterface $moduleHandler
+   *   The module handler.
    */
   public function __construct(
     protected EntityTypeManagerInterface $entityTypeManager,
@@ -120,6 +124,7 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
     protected LoggerInterface $logger,
     protected Connection $database,
     protected LanguageManagerInterface $languageManager,
+    protected ModuleHandlerInterface $moduleHandler,
   ) {}
 
   /**
@@ -136,6 +141,7 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
       $container->get('logger.factory')->get('markaspot_nuxt'),
       $container->get('database'),
       $container->get('language_manager'),
+      $container->get('module_handler'),
     );
   }
 
@@ -254,22 +260,29 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
       && $revision->hasField('field_assignee')
       && $revision->get('field_assignee')->access('view', $this->currentUser, TRUE)->isAllowed());
     $entries = [];
+    $provider_changes = [];
     foreach ($rows as $row) {
       $vid = (int) $row->vid;
-      $entry = RevisionLog::decode((string) ($row->revision_log ?? ''));
-      if ($entry !== NULL && isset($visible[$vid])) {
-        $entries[$vid] = $this->filterEntry($entry, $entity, $visible[$vid]);
-        // Compare consecutive stored versions, including those saved before
-        // the timeline supported providers. Never bridge a hidden revision.
-        $has_baseline = isset($visible[$preceding_vid]) || ($preceding_vid === NULL && $entry['action'] === 'created');
-        if ($has_baseline) {
-          $change = $this->providerChange($entity, $visible[$vid], $visible[$preceding_vid] ?? NULL);
+      if (isset($visible[$vid])) {
+        $revision = $visible[$vid];
+        $entry = RevisionLog::decode((string) ($row->revision_log ?? ''));
+        if ($entry !== NULL) {
+          $entries[$vid] = $this->filterEntry($entry, $entity, $revision);
+        }
+        // Compare stored field values even when there is no structured log.
+        // Only a creation can be compared without a preceding revision.
+        $previous = $visible[$preceding_vid] ?? NULL;
+        if ($previous !== NULL || ($preceding_vid === NULL && ($entry['action'] ?? NULL) === 'created')) {
+          $change = $this->providerChange($entity, $revision, $previous);
           if ($change !== NULL) {
-            $entries[$vid]['changes'][] = $change;
+            $provider_changes[$vid] = $change;
           }
         }
       }
       $preceding_vid = $vid;
+    }
+    foreach ($this->filterProviderChanges($provider_changes, $entity) as $vid => $change) {
+      $entries[$vid]['changes'][] = $change;
     }
     $rows = array_filter($rows, static fn($row): bool => isset($visible[(int) $row->vid]));
 
@@ -422,6 +435,34 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
       'before' => $before === NULL ? [] : [['id' => (string) $before]],
       'after' => $after === NULL ? [] : [['id' => (string) $after]],
     ];
+  }
+
+  /**
+   * Keeps provider changes only when every referenced provider is in scope.
+   */
+  private function filterProviderChanges(array $changes, NodeInterface $request): array {
+    if ($changes === [] || !$this->moduleHandler->moduleExists('markaspot_service_provider')
+      || !class_exists(ServiceProviderOrganisationScopeHelper::class)) {
+      return [];
+    }
+
+    $provider_ids = [];
+    $ids_by_revision = [];
+    foreach ($changes as $vid => $change) {
+      $ids_by_revision[$vid] = array_column(array_merge($change['before'], $change['after']), 'id', 'id');
+      $provider_ids += $ids_by_revision[$vid];
+    }
+    $providers = $this->entityTypeManager->getStorage('taxonomy_term')->loadMultiple(array_values($provider_ids));
+    $in_scope = array_filter($providers, static fn(EntityInterface $provider): bool => $provider instanceof TermInterface
+      && $provider->bundle() === 'service_provider'
+      && ServiceProviderOrganisationScopeHelper::providerMatchesRequest($provider, $request));
+
+    foreach ($ids_by_revision as $vid => $ids) {
+      if (array_diff_key($ids, $in_scope) !== []) {
+        unset($changes[$vid]);
+      }
+    }
+    return $changes;
   }
 
   /**

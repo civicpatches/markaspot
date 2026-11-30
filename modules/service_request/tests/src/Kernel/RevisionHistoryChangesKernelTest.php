@@ -168,26 +168,14 @@ final class RevisionHistoryChangesKernelTest extends KernelTestBase {
   }
 
   /**
-   * Provider changes survive old empty log entries and respect field scope.
+   * Provider changes track adjacent revisions and respect field and org scope.
    */
   public function testProviderChangesFromStoredRevisions(): void {
-    Vocabulary::create(['vid' => 'service_provider', 'name' => 'Service providers'])->save();
-    if (!FieldConfig::loadByName('node', 'service_request', 'field_service_provider')) {
-      FieldConfig::create([
-        'field_name' => 'field_service_provider', 'entity_type' => 'node', 'bundle' => 'service_request',
-      ])->save();
-    }
-    FieldStorageConfig::create([
-      'field_name' => 'field_organisation', 'entity_type' => 'taxonomy_term',
-      'type' => 'entity_reference', 'settings' => ['target_type' => 'node'],
-    ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_organisation', 'entity_type' => 'taxonomy_term', 'bundle' => 'service_provider',
-    ])->save();
+    $this->setUpServiceProviders();
     $allowed = $this->createUser(['access content', 'view field_service_provider']);
     $denied = $this->createUser(['access content']);
     $this->enableModules(['markaspot_service_provider']);
-    $first = Term::create(['vid' => 'service_provider', 'name' => 'First provider']);
+    $first = Term::create(['vid' => 'service_provider', 'name' => 'First provider', 'tid' => 8675309]);
     $first->save();
     $second = Term::create(['vid' => 'service_provider', 'name' => 'Second provider']);
     $second->save();
@@ -209,12 +197,6 @@ final class RevisionHistoryChangesKernelTest extends KernelTestBase {
       $this->assertSame([], $item['changes']);
     }
 
-    // Restrict the provider to another organisation. Only its ID survives.
-    $second->set('field_organisation', $node->id())->save();
-    $restricted = $this->history($node, $allowed);
-    $this->assertSame('#' . $second->id(), $restricted[3]['changes'][0]['after'][0]['label']);
-    $this->assertSame('#' . $second->id(), $restricted[4]['changes'][0]['before'][0]['label']);
-
     // The first assignment becomes the oldest displayed row at the 50 cap.
     for ($i = 0; $i < 46; $i++) {
       $node->save();
@@ -225,6 +207,68 @@ final class RevisionHistoryChangesKernelTest extends KernelTestBase {
     $this->assertSame($first_ref, $capped[0]['changes'][0]['after']);
     $this->container->get('state')->set('history_test.hide_assignee_on_title', 'First version');
     $this->assertSame([], $this->history($node, $allowed)[0]['changes']);
+
+    // A foreign provider suppresses both its assignment and its replacement.
+    $this->container->get('state')->delete('history_test.hide_assignee_on_title');
+    $first->set('field_organisation', 202)->save();
+    $restricted = $this->history($node, $allowed);
+    $this->assertSame([], $restricted[0]['changes']);
+    $this->assertSame([], $restricted[2]['changes']);
+    $this->assertStringNotContainsString((string) $first->id(), json_encode($restricted, JSON_THROW_ON_ERROR));
+  }
+
+  /**
+   * A legacy log retains its message and action alongside the provider diff.
+   */
+  public function testProviderAssignmentWithPlainTextLog(): void {
+    $this->setUpServiceProviders();
+    $allowed = $this->createUser(['access content', 'view field_service_provider']);
+    $this->enableModules(['markaspot_service_provider']);
+    $node = Node::create(['type' => 'service_request', 'title' => 'Provider history']);
+    $node->save();
+    $provider = Term::create(['vid' => 'service_provider', 'name' => 'Local provider']);
+    $provider->save();
+    $node->set('field_service_provider', $provider->id())->save();
+    $assignment_vid = (int) $node->getRevisionId();
+    $node->save();
+    // Replace the structured log written by presave with a legacy message.
+    $message = 'Provider assigned manually';
+    $this->container->get('database')->update('node_revision')
+      ->fields(['revision_log' => $message])
+      ->condition('vid', $assignment_vid)
+      ->execute();
+
+    $history = $this->history($node, $allowed);
+    $this->assertCount(3, $history);
+    $this->assertSame($assignment_vid, $history[1]['vid']);
+    $this->assertSame($message, $history[1]['log_message']);
+    $this->assertNull($history[1]['action']);
+    $this->assertSame([], $history[1]['events']);
+    $this->assertSame([[
+      'field' => 'service_provider',
+      'before' => [],
+      'after' => [['id' => (string) $provider->id(), 'label' => 'Local provider']],
+    ]], $history[1]['changes']);
+    $this->assertSame([], $history[2]['changes']);
+  }
+
+  /**
+   * Installs the fields required by the service provider history fixtures.
+   */
+  private function setUpServiceProviders(): void {
+    Vocabulary::create(['vid' => 'service_provider', 'name' => 'Service providers'])->save();
+    if (!FieldConfig::loadByName('node', 'service_request', 'field_service_provider')) {
+      FieldConfig::create([
+        'field_name' => 'field_service_provider', 'entity_type' => 'node', 'bundle' => 'service_request',
+      ])->save();
+    }
+    FieldStorageConfig::create([
+      'field_name' => 'field_organisation', 'entity_type' => 'taxonomy_term',
+      'type' => 'entity_reference', 'settings' => ['target_type' => 'node'],
+    ])->save();
+    FieldConfig::create([
+      'field_name' => 'field_organisation', 'entity_type' => 'taxonomy_term', 'bundle' => 'service_provider',
+    ])->save();
   }
 
   /**
@@ -405,6 +449,7 @@ final class RevisionHistoryChangesKernelTest extends KernelTestBase {
         $this->container->get('entity_type.manager'), $account,
         $this->container->get('date.formatter'), $this->container->get('logger.factory')->get('history_test'),
         $this->container->get('database'), $this->container->get('language_manager'),
+        $this->container->get('module_handler'),
       );
       $this->assertSame($expected, $method->invoke($resource, $term));
     }
@@ -462,13 +507,11 @@ final class RevisionHistoryChangesKernelTest extends KernelTestBase {
       $this->container->get('entity_type.manager'), $account,
       $this->container->get('date.formatter'), $this->container->get('logger.factory')->get('history_test'),
       $this->container->get('database'), $this->container->get('language_manager'),
+      $this->container->get('module_handler'),
     );
     $method = new \ReflectionMethod(ServiceRequestVersionHistory::class, 'buildRevisionItems');
     $items = $method->invoke($resource, $node)['items'];
-    $keys = ['vid', 'author', 'timestamp', 'log_message', 'action', 'changes', 'events'];
-    return array_map(static fn($item): array => array_combine(
-      $keys, array_map(static fn(string $key) => $item->getField($key), $keys),
-    ), $items);
+    return array_map(static fn($item): array => $item->getFields(), $items);
   }
 
 }
