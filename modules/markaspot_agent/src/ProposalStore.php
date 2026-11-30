@@ -40,6 +40,21 @@ final class ProposalStore {
   }
 
   /**
+   * Finds open proposals recorded for the addressed root.
+   *
+   * @return array<int, int>
+   *   Proposed category IDs keyed by report ID.
+   */
+  public function openTargets(int $root): array {
+    return array_map('intval', $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->fields('proposal', ['nid', 'proposed_category'])
+      ->condition('root_jurisdiction', $root)
+      ->condition('open_slot', 1)
+      ->execute()
+      ->fetchAllKeyed());
+  }
+
+  /**
    * Ends the open proposal if it is still open at the time of the write.
    *
    * @param array{id: int, proposed_category: int} $proposal

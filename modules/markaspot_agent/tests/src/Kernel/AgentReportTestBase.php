@@ -152,13 +152,16 @@ abstract class AgentReportTestBase extends KernelTestBase {
   /**
    * Creates a request with a server-side session for the real cookie provider.
    */
-  protected function attachCookie(Request $request): void {
-    $session = new Session(new MockArraySessionStorage());
-    $session->start();
-    $session->set('uid', (int) $this->operator->id());
+  protected function attachCookie(Request $request, ?User $account = NULL, ?Session $session = NULL): Session {
+    $session ??= new Session(new MockArraySessionStorage());
+    if (!$session->isStarted()) {
+      $session->start();
+    }
+    $session->set('uid', (int) ($account ?? $this->operator)->id());
     $request->setSession($session);
     $name = $this->container->get('session_configuration')->getOptions($request)['name'];
     $request->cookies->set($name, $session->getId());
+    return $session;
   }
 
   /**

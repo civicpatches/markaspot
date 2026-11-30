@@ -7,3 +7,21 @@ services:
 
   Drupal\markaspot_agent\Hook\AgentHooks:
     arguments: ['@entity_type.manager', '@database', '@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore']
+
+  Drupal\markaspot_agent\ProposalValidityInterface:
+    class: Drupal\markaspot_agent\ProposalValidity
+    arguments: ['@entity_type.manager']
+
+  Drupal\markaspot_agent\ReportListRequest:
+    arguments: ['@Drupal\markaspot_agent\SaveActor']
+    tags:
+      - { name: dynamic_page_cache_request_policy }
+      - { name: event_subscriber }
+
+  markaspot_agent.group_permissions_cache_context:
+    class: Drupal\markaspot_agent\Cache\ReportListPermissionsCacheContext
+    decorates: cache_context.user.group_permissions
+    arguments: ['@markaspot_agent.group_permissions_cache_context.inner', '@request_stack', '@Drupal\markaspot_agent\ReportListRequest']
+
+  Drupal\markaspot_agent\Hook\ReportListQuery:
+    arguments: ['@request_stack', '@current_user', '@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@Drupal\markaspot_agent\ReportListRequest', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface']

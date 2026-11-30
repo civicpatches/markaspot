@@ -19,6 +19,7 @@ function markaspot_agent_schema(): array {
       'fields' => [
         'id' => ['type' => 'serial', 'unsigned' => TRUE, 'not null' => TRUE],
         'nid' => $id,
+        'root_jurisdiction' => $optional_id,
         'proposed_category' => $id,
         // Open rows have 1 in this slot. NULL frees it for the next proposal.
         'open_slot' => ['type' => 'int', 'size' => 'tiny', 'default' => 1],
@@ -29,6 +30,7 @@ function markaspot_agent_schema(): array {
       ],
       'primary key' => ['id'],
       'unique keys' => ['open_proposal' => ['nid', 'open_slot']],
+      'indexes' => ['root_open' => ['root_jurisdiction', 'open_slot']],
     ],
     'markaspot_agent_event' => [
       'description' => 'Append-only record of proposal decisions.',
@@ -50,4 +52,15 @@ function markaspot_agent_schema(): array {
       'indexes' => ['proposal' => ['proposal_id']],
     ],
   ];
+}
+
+/**
+ * Adds the proposal's recorded root jurisdiction for the private list.
+ */
+function markaspot_agent_update_11001(): void {
+  $schema = \Drupal::database()->schema();
+  $definition = markaspot_agent_schema()['markaspot_agent_proposal'];
+  $schema->addField('markaspot_agent_proposal', 'root_jurisdiction', $definition['fields']['root_jurisdiction'], [
+    'indexes' => ['root_open' => $definition['indexes']['root_open']],
+  ]);
 }
