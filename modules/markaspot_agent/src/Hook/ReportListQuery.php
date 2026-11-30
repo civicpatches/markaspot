@@ -53,7 +53,7 @@ final class ReportListQuery {
     if (!$request instanceof Request || ($root = $this->listRequest->root($request)) === NULL) {
       return;
     }
-    $ids = $this->eligible[$request] ??= array_keys($this->eligibility->targets($root, ProposalStore::CATEGORY_CAPABILITY, $this->account));
+    $ids = $this->eligible[$request] ??= array_keys($this->eligibility->eligibleProposals($root, ProposalStore::CATEGORY_CAPABILITY, $this->account));
     // Zero cannot match a node ID. An empty IN is invalid in SQL.
     $query->condition('nid', $ids ?: [0], 'IN');
   }

@@ -7,3 +7,4 @@ dependencies:
   - drupal:node
   - markaspot:markaspot_group
   - markaspot:markaspot_nuxt
+  - markaspot:markaspot_open311

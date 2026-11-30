@@ -49,14 +49,13 @@ final class ReportListSignController {
     }
 
     $ids = $this->proposals->openReportIdsForUuids($root, ProposalStore::CATEGORY_CAPABILITY, $this->requestedUuids($request));
-    $reports = $this->entityTypeManager->getStorage('node')->loadMultiple($ids);
-    $targets = $this->eligibility->targets($root, ProposalStore::CATEGORY_CAPABILITY, $this->account, $reports);
-    $terms = $this->entityTypeManager->getStorage('taxonomy_term')->loadMultiple(array_values($targets));
+    $proposals = $this->eligibility->eligibleProposals($root, ProposalStore::CATEGORY_CAPABILITY, $this->account, $ids);
+    $terms = $this->entityTypeManager->getStorage('taxonomy_term')->loadMultiple(array_column($proposals, 'target'));
     $signs = [];
-    foreach ($targets as $id => $target) {
-      $term = $terms[$target] ?? NULL;
+    foreach ($proposals as $proposal) {
+      $term = $terms[$proposal['target']] ?? NULL;
       if ($term instanceof TermInterface) {
-        $signs[$reports[$id]->uuid()] = $term->getName();
+        $signs[$proposal['report']->uuid()] = $term->getName();
       }
     }
     return new JsonResponse((object) $signs);
