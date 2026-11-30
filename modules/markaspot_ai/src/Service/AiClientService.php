@@ -13,6 +13,8 @@ use GuzzleHttp\Exception\GuzzleException;
 use Psr\Log\LoggerInterface;
 use Drupal\markaspot_ai\Utility\ProviderError;
 use Drupal\markaspot_ai\Exception\ProviderRequestException;
+use Drupal\markaspot_ai\Exception\ToolChatException;
+use GuzzleHttp\TransferStats;
 
 /**
  * Provider-agnostic HTTP client for AI APIs.
@@ -32,6 +34,9 @@ use Drupal\markaspot_ai\Exception\ProviderRequestException;
  * When a provider omits usage, a conservative estimate is booked instead
  * (see estimateTokens()), so a provider without usage reporting cannot
  * bypass the limit.
+ * The one exception is chatWithTools(): it neither checks the daily limit nor
+ * books usage, and returns the provider-reported usage to its caller, the
+ * report agent, which keeps its own count.
  *
  * The daily limit is the install-wide provider-cost ceiling for everything
  * that goes through this client. Two separate limits sit next to it and are
@@ -211,6 +216,169 @@ class AiClientService {
     }
 
     return $this->sendChatRequest($endpoint, $headers, $payload, $options, $provider, $model);
+  }
+
+  /**
+   * Sends one tool-enabled chat completion to the installation's provider.
+   *
+   * Provider, address, key and model are resolved read-only and exactly as
+   * chat() resolves them without call options, including the sovereign-mode
+   * policy: the 'provider' and 'model' options are ignored. Tools are carried
+   * for OpenAI, Azure and IONOS; any other provider, Anthropic included, is
+   * refused before anything is sent. Unlike chat(), the method makes exactly
+   * one HTTP attempt with redirects off and no parameter repair, compares the
+   * host actually called with the host of the resolved address, never checks
+   * the daily token limit and books no usage: the caller counts usage itself
+   * from the returned 'usage'.
+   *
+   * @param array $messages
+   *   OpenAI-style messages, including assistant tool_calls and tool results.
+   * @param array $tools
+   *   OpenAI-style function tool definitions, sent with tool_choice 'auto'.
+   * @param array $options
+   *   Optional request parameters:
+   *   - 'timeout': Seconds for the single attempt, clamped to 1-20
+   *     (default: 20).
+   *   - 'max_tokens': Answer limit, sent under providers.<provider>
+   *     .max_tokens_param like chat() does.
+   *   - 'temperature': Sent only when providers.<provider>.send_temperature
+   *     allows it.
+   *
+   * @return array
+   *   - 'provider': The provider the request was sent to.
+   *   - 'model': The model or deployment sent.
+   *   - 'host': The host actually called (lowercase).
+   *   - 'api_version': The api-version sent (Azure), otherwise NULL.
+   *   - 'message': The first choice message as the provider returned it.
+   *   - 'tool_calls': The message's tool_calls as a list, or an empty list.
+   *   - 'finish_reason': The first choice finish reason, or NULL.
+   *   - 'usage': ['prompt_tokens' => ?int, 'completion_tokens' => ?int,
+   *     'total_tokens' => ?int] as the provider reported them, or NULL when
+   *     it reported none of them (unknown).
+   *
+   * @throws \Drupal\markaspot_ai\Exception\ToolChatException
+   *   With a fixed reason code (see the exception class). No message contains
+   *   the key or any provider response text.
+   */
+  public function chatWithTools(array $messages, array $tools, array $options = []): array {
+    $config = $this->getConfig();
+    $provider = SovereignPolicy::provider($config->get('default_provider') ?? 'openai');
+    if (!in_array($provider, ['openai', 'azure', 'ionos'], TRUE)) {
+      throw new ToolChatException('provider_unsupported');
+    }
+    $provider_config = $config->get("providers.{$provider}") ?? [];
+
+    try {
+      $model = $this->resolveChatModel(NULL, $provider, $messages);
+      if (SovereignPolicy::enforced()) {
+        $provider_config['auth_type'] = 'bearer';
+      }
+      $endpoint = $this->buildEndpoint($provider, $provider_config, $model, 'chat/completions');
+    }
+    catch (\RuntimeException) {
+      throw new ToolChatException('sovereign_blocked');
+    }
+
+    $key = $this->resolveApiKey($provider, $provider_config);
+    if ($key === '') {
+      throw new ToolChatException('key_missing');
+    }
+    // A control, space or non-ASCII character would make the HTTP client
+    // throw an exception whose message repeats the header value.
+    if (preg_match('/[^\x21-\x7E]/', $key)) {
+      throw new ToolChatException('key_invalid');
+    }
+    $headers = $this->buildAuthHeaders($provider_config['auth_type'] ?? 'bearer', $key);
+
+    $expected_host = strtolower((string) parse_url($endpoint, PHP_URL_HOST));
+    if ($expected_host === '') {
+      throw new ToolChatException('host_mismatch');
+    }
+    parse_str((string) parse_url($endpoint, PHP_URL_QUERY), $query);
+    $api_version = is_string($query['api-version'] ?? NULL) ? $query['api-version'] : NULL;
+
+    $payload = [
+      'model' => $model,
+      'messages' => $messages,
+      'tools' => $tools,
+      'tool_choice' => 'auto',
+    ];
+    if (isset($options['temperature']) && ($provider_config['send_temperature'] ?? TRUE)) {
+      $payload['temperature'] = (float) $options['temperature'];
+    }
+    $limit_param = $provider_config['max_tokens_param'] ?? 'max_tokens';
+    if (isset($options['max_tokens']) && $limit_param !== 'none') {
+      $payload[$limit_param] = max((int) $options['max_tokens'], (int) ($provider_config['max_tokens_min'] ?? 0));
+    }
+    $timeout = max(1.0, min(20.0, (float) ($options['timeout'] ?? 20)));
+
+    try {
+      SovereignPolicy::assertEndpoint($endpoint, $this->logger);
+    }
+    catch (\RuntimeException) {
+      throw new ToolChatException('sovereign_blocked');
+    }
+    $called_host = NULL;
+    try {
+      $response = $this->httpClient->request('POST', $endpoint, [
+        'headers' => $headers,
+        'json' => $payload,
+        'http_errors' => FALSE,
+        'allow_redirects' => FALSE,
+        'timeout' => $timeout,
+        'connect_timeout' => $timeout,
+        'on_stats' => function (TransferStats $stats) use (&$called_host): void {
+          $called_host = $stats->getEffectiveUri()->getHost();
+        },
+      ]);
+    }
+    catch (\Throwable $e) {
+      // No message of the transport leaves this method: it can repeat the
+      // request headers. The cURL errno tells a timeout (28) from DNS (6).
+      $context = method_exists($e, 'getHandlerContext') ? $e->getHandlerContext() : [];
+      $errno = is_numeric($context['errno'] ?? NULL) ? (int) $context['errno'] : 0;
+      throw new ToolChatException('transport:' . (new \ReflectionClass($e))->getShortName() . ':' . $errno);
+    }
+
+    // The host is checked before the answer is read at all.
+    if (!is_string($called_host) || $called_host === '') {
+      throw new ToolChatException('no_stats');
+    }
+    if (strtolower($called_host) !== $expected_host) {
+      throw new ToolChatException('host_mismatch');
+    }
+    $status = $response->getStatusCode();
+    if ($status >= 300) {
+      throw new ToolChatException('http:' . $status, $status);
+    }
+    $decoded = json_decode((string) $response->getBody(), TRUE);
+    $message = is_array($decoded) ? ($decoded['choices'][0]['message'] ?? NULL) : NULL;
+    if (!is_array($message)) {
+      throw new ToolChatException('no_message');
+    }
+
+    return [
+      'provider' => $provider,
+      'model' => $model,
+      'host' => $expected_host,
+      'api_version' => $api_version,
+      'message' => $message,
+      'tool_calls' => is_array($message['tool_calls'] ?? NULL) ? array_values($message['tool_calls']) : [],
+      'finish_reason' => is_string($decoded['choices'][0]['finish_reason'] ?? NULL) ? $decoded['choices'][0]['finish_reason'] : NULL,
+      'usage' => $this->toolChatUsage($decoded['usage'] ?? NULL),
+    ];
+  }
+
+  /**
+   * Reads the usage a provider reported for chatWithTools(), or NULL.
+   */
+  private function toolChatUsage(mixed $usage): ?array {
+    $counts = [];
+    foreach (['prompt_tokens', 'completion_tokens', 'total_tokens'] as $field) {
+      $value = is_array($usage) ? ($usage[$field] ?? NULL) : NULL;
+      $counts[$field] = is_numeric($value) ? max(0, (int) $value) : NULL;
+    }
+    return array_filter($counts, static fn (?int $count): bool => $count !== NULL) === [] ? NULL : $counts;
   }
 
   /**
