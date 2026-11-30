@@ -2106,7 +2106,7 @@ function markaspot_group_entity_field_access(string $operation, FieldDefinitionI
       || ($field_entity instanceof GroupInterface
         && $field_entity->bundle() === _markaspot_group_get_org_group_type()));
 
-  if ($is_organisation_mail_setting && ($operation === 'view' || ($operation === 'edit' && $field_definition->getName() === 'field_assignment_notifications'))) {
+  if ($is_organisation_mail_setting && in_array($operation, ['view', 'edit'], TRUE)) {
     if (!$field_entity instanceof GroupInterface) {
       return AccessResult::forbidden('Organisation context is required for notification settings access.')
         ->setCacheMaxAge(0);

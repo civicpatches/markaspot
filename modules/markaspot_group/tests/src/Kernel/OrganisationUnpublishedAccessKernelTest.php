@@ -166,6 +166,47 @@ final class OrganisationUnpublishedAccessKernelTest extends KernelTestBase {
   }
 
   /**
+   * Both mailbox operations require jurisdiction management access.
+   */
+  public function testOrganisationMailboxWriteAccessMatchesReadAccess(): void {
+    $field = 'field_head_organisation_e_mail';
+    FieldStorageConfig::create([
+      'field_name' => $field,
+      'entity_type' => 'group',
+      'type' => 'email',
+    ])->save();
+    FieldConfig::create([
+      'field_name' => $field,
+      'entity_type' => 'group',
+      'bundle' => 'org',
+      'label' => 'Notification mailbox',
+    ])->save();
+    GroupRole::create([
+      'id' => 'org-local_manager',
+      'label' => 'Organisation manager',
+      'group_type' => 'org',
+      'scope' => 'individual',
+      'permissions' => ['edit group'],
+    ])->save();
+    GroupRole::create([
+      'id' => 'jur-org_member',
+      'label' => 'Organisation member',
+      'group_type' => 'jur',
+      'scope' => 'individual',
+    ])->save();
+    $org = Group::load($this->managedOrganisation->id());
+    $foreignOrg = Group::load($this->foreignOrganisation->id());
+    $org->addMember($this->foreignAccount, ['group_roles' => ['org-local_manager']]);
+    $this->assertTrue($org->access('update', $this->foreignAccount));
+    foreach (['view', 'edit'] as $operation) {
+      $this->assertTrue($org->get($field)->access($operation, $this->manager));
+      $this->assertFalse($org->get($field)->access($operation, $this->foreignAccount));
+      $this->assertFalse($foreignOrg->get($field)->access($operation, $this->manager));
+      $this->assertFalse($org->get($field)->access($operation, new AnonymousUserSession()));
+    }
+  }
+
+  /**
    * Tests collection and entity access stay scoped for unpublished orgs.
    */
   public function testUnpublishedOrganisationCollectionAccessIsScoped(): void {
