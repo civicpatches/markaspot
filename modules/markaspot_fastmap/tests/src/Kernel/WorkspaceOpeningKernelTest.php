@@ -570,22 +570,44 @@ final class WorkspaceOpeningKernelTest extends KernelTestBase {
     $group = $this->workspace('mine');
     $stored = $group->get('field_visibility')->value;
     $name = $group->get('field_platform_name')->value;
-    $response = $this->patchGeneral('mine', $owner, [
-      'field_visibility' => $mode,
-      'field_platform_name' => 'Rejected map name',
-    ]);
-    $this->assertSame(422, $response->getStatusCode());
-    $this->assertSame(
-      ['error' => sprintf('field_visibility cannot be set to "%s" in self-service mode.', $mode)],
-      json_decode((string) $response->getContent(), TRUE),
-    );
-    $group = $this->workspace('mine');
-    $this->assertSame($stored, $group->get('field_visibility')->value);
-    $this->assertSame($name, $group->get('field_platform_name')->value);
+    foreach ([$owner, $this->accounts['platform admin']] as $account) {
+      $response = $this->patchGeneral('mine', $account, [
+        'field_visibility' => $mode,
+        'field_platform_name' => 'Rejected map name',
+      ]);
+      $this->assertSame(422, $response->getStatusCode());
+      $this->assertSame(
+        ['error' => sprintf('field_visibility cannot be set to "%s" in self-service mode.', $mode)],
+        json_decode((string) $response->getContent(), TRUE),
+      );
+      $group = $this->workspace('mine');
+      $this->assertSame($stored, $group->get('field_visibility')->value);
+      $this->assertSame($name, $group->get('field_platform_name')->value);
+    }
 
     $this->assertSame(403, $this->patchGeneral('mine', $owner, ['field_visibility' => 'blocked'])->getStatusCode());
     $group->set('field_visibility', 'blocked')->save();
     $this->assertSame(403, $this->patchGeneral('mine', $owner, ['field_visibility' => $other])->getStatusCode());
+  }
+
+  /**
+   * The Drush unblock command cannot set restricted visibility in SaaS.
+   */
+  public function testUnblockRejectsRestrictedVisibility(): void {
+    $this->workspace('mine')->set('field_visibility', 'blocked')->save();
+    $commands = new WorkspaceCommands(
+      $this->container->get('entity_type.manager'),
+      $this->container->get('markaspot_fastmap.workspace_deletion'),
+      $this->container->get('markaspot_fastmap.workspace_opening'),
+    );
+    try {
+      $commands->unblock('mine', ['visibility' => 'authenticated']);
+      $this->fail('The unblock command accepted authenticated visibility.');
+    }
+    catch (EntityStorageException $e) {
+      $this->assertInstanceOf(UnprocessableEntityHttpException::class, $e->getPrevious());
+    }
+    $this->assertSame('blocked', $this->workspace('mine')->get('field_visibility')->value);
   }
 
   /**

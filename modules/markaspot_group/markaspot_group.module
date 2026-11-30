@@ -41,13 +41,13 @@ use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupMembership as GroupMembershipEntity;
 use Drupal\group\Entity\GroupRelationshipInterface;
 use Drupal\group\PermissionScopeInterface;
-use Drupal\markaspot_fastmap\Service\WorkspaceDeletionService;
 use Drupal\markaspot_group\Entity\ProtectedGroup;
 use Drupal\markaspot_group\Exception\OrganisationDeleteBlockedException;
 use Drupal\markaspot_group\Field\AssigneeLabelItemList;
 use Drupal\markaspot_group\MembershipRoleNormalizer;
 use Drupal\markaspot_group\Service\EditorialOrgMembership;
 use Drupal\markaspot_group\Service\TenantAdminHelper;
+use Drupal\markaspot_group\Service\WorkspaceVisibilityRestore;
 use Drupal\markaspot_group\WorkspaceVisibilityNodeAccessControlHandler;
 use Drupal\markaspot_validation\Plugin\Validation\Geo\GeoJsonBoundary;
 use Drupal\node\NodeInterface;
@@ -153,25 +153,51 @@ function markaspot_group_group_presave(GroupInterface $group): void {
   }
 
   $visibility = (string) $group->get('field_visibility')->value;
-  $modules = \Drupal::moduleHandler();
-  if (!in_array($visibility, ['authenticated', 'submission_only'], TRUE) || !WorkspaceTier::isSelfService($modules)) {
+  if (!in_array($visibility, ['authenticated', 'submission_only'], TRUE)
+    || !WorkspaceTier::isSelfService(\Drupal::moduleHandler())) {
     return;
   }
 
-  if (!$group->isNew()) {
-    // Compare against storage even if the caller supplied an original entity.
-    $stored = \Drupal::entityTypeManager()->getStorage('group')->loadUnchanged($group->id());
-    $previous = $stored instanceof GroupInterface && $stored->hasField('field_visibility')
-      ? (string) $stored->get('field_visibility')->value
-      : '';
-    if ($previous === $visibility || ($previous === 'blocked'
-      && $modules->moduleExists('markaspot_fastmap')
-      && WorkspaceDeletionService::isRestoringVisibility($group, $visibility))) {
-      return;
-    }
+  $previous = _markaspot_group_stored_workspace_visibility($group);
+  if ($previous === $visibility || ($previous === 'blocked'
+    && WorkspaceVisibilityRestore::matches($group, $visibility))) {
+    return;
   }
 
   throw new UnprocessableEntityHttpException(sprintf('field_visibility cannot be set to "%s" in self-service mode.', $visibility));
+}
+
+/**
+ * Implements hook_options_list_alter().
+ */
+function markaspot_group_options_list_alter(array &$options, array $context): void {
+  $group = $context['entity'];
+  if ($context['fieldDefinition']->getName() !== 'field_visibility'
+    || !$group instanceof GroupInterface
+    || !_markaspot_group_is_jurisdiction_group($group)
+    || !WorkspaceTier::isSelfService(\Drupal::moduleHandler())) {
+    return;
+  }
+
+  $stored = _markaspot_group_stored_workspace_visibility($group);
+  foreach (['authenticated', 'submission_only'] as $mode) {
+    if ($mode !== $stored) {
+      unset($options[$mode]);
+    }
+  }
+}
+
+/**
+ * Returns the exact visibility in storage, regardless of unsaved changes.
+ */
+function _markaspot_group_stored_workspace_visibility(GroupInterface $group): string {
+  if ($group->isNew()) {
+    return '';
+  }
+  $stored = \Drupal::entityTypeManager()->getStorage('group')->loadUnchanged($group->id());
+  return $stored instanceof GroupInterface && $stored->hasField('field_visibility')
+    ? (string) $stored->get('field_visibility')->value
+    : '';
 }
 
 /**

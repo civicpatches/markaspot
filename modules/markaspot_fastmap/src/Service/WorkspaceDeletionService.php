@@ -15,6 +15,7 @@ use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Mail\MailManagerInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\group\Entity\GroupInterface;
+use Drupal\markaspot_group\Service\WorkspaceVisibilityRestore;
 use Drupal\user\UserInterface;
 use Psr\Log\LoggerInterface;
 
@@ -59,13 +60,6 @@ class WorkspaceDeletionService {
    * Key/value collection holding the scheduled deletions, keyed by group ID.
    */
   private const SCHEDULE_COLLECTION = 'markaspot_fastmap_workspace_deletions';
-
-  /**
-   * The group and recorded visibility during the restore save.
-   *
-   * @var array{\Drupal\group\Entity\GroupInterface, string}|null
-   */
-  private static ?array $restoringVisibility = NULL;
 
   public function __construct(
     protected readonly EntityTypeManagerInterface $entityTypeManager,
@@ -273,7 +267,7 @@ class WorkspaceDeletionService {
         'confirmed_at' => $now,
         'scheduled_for' => $scheduledFor,
         'prior_status' => $group->isPublished(),
-        'prior_visibility' => $group->hasField('field_visibility') ? $this->fieldValue($group, 'field_visibility') : '',
+        'prior_visibility' => $group->hasField('field_visibility') ? (string) $group->get('field_visibility')->value : '',
         'prior_tier' => $this->fieldValue($group, 'field_tier'),
         'prior_expiry' => (int) $this->fieldValue($group, 'field_expiry_date'),
         'had_subscription' => $this->fieldValue($group, 'field_stripe_subscription_id') !== '',
@@ -394,26 +388,10 @@ class WorkspaceDeletionService {
     if ($group->hasField('field_visibility')) {
       $group->set('field_visibility', $prior !== '' && $prior !== 'blocked' ? $prior : NULL);
     }
-    $previousRestore = self::$restoringVisibility;
-    self::$restoringVisibility = [$group, $prior];
-    try {
-      $group->save();
-    }
-    finally {
-      self::$restoringVisibility = $previousRestore;
-    }
+    WorkspaceVisibilityRestore::save($group, $prior);
     $store->delete((string) $group->id());
     $this->logger->notice('Scheduled deletion of workspace @id cancelled; workspace restored.', ['@id' => $group->id()]);
     return TRUE;
-  }
-
-  /**
-   * Checks whether this save is restoring the recorded visibility.
-   */
-  public static function isRestoringVisibility(GroupInterface $group, string $visibility): bool {
-    return self::$restoringVisibility !== NULL
-      && self::$restoringVisibility[0] === $group
-      && self::$restoringVisibility[1] === $visibility;
   }
 
   /**

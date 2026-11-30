@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_fastmap\Kernel;
 
+use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityStorageException;
+use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Test\AssertMailTrait;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
@@ -78,6 +80,11 @@ final class WorkspaceSelfDeletionKernelTest extends KernelTestBase {
    * Its tenant admin.
    */
   private UserInterface $admin;
+
+  /**
+   * Runs checks inside the restore save before it writes to storage.
+   */
+  private ?\Closure $restorePresave = NULL;
 
   /**
    * {@inheritdoc}
@@ -288,7 +295,7 @@ final class WorkspaceSelfDeletionKernelTest extends KernelTestBase {
    * Only the deletion service can restore legacy visibility after blocking.
    */
   #[DataProvider('legacyVisibilityModes')]
-  public function testDeletionAndRestoreOfLegacyVisibility(string $mode): void {
+  public function testDeletionAndRestoreOfLegacyVisibility(string $mode, string $other): void {
     $this->setSetting('markaspot_operating_mode', 'self_hosted');
     $this->workspace->set('field_visibility', $mode)->save();
     $this->setSetting('markaspot_operating_mode', 'saas');
@@ -302,16 +309,44 @@ final class WorkspaceSelfDeletionKernelTest extends KernelTestBase {
     $this->assertFalse($group->isPublished());
     $this->assertSame('blocked', $group->get('field_visibility')->value);
 
+    $this->restorePresave = function (EntityInterface $entity) use ($group, $mode, $other): void {
+      if ($entity !== $group) {
+        return;
+      }
+      $separate = $this->reloadWorkspace();
+      $this->assertNotSame($group, $separate);
+      $separate->set('field_visibility', $mode);
+      $this->assertVisibilitySaveRejected($separate);
+
+      // Run the group guard for the other mode without saving recursively.
+      $group->set('field_visibility', $other);
+      try {
+        markaspot_group_group_presave($group);
+        $this->fail('The restore exception allowed the other restricted mode.');
+      }
+      catch (UnprocessableEntityHttpException $e) {
+        $this->assertStringContainsString($other, $e->getMessage());
+      }
+      finally {
+        $group->set('field_visibility', $mode);
+      }
+      throw new \RuntimeException('Simulated restore save failure.');
+    };
+
     try {
-      $group->set('field_visibility', $mode)->save();
-      $this->fail('A direct save restored the scheduled visibility.');
+      $service->restore($group);
+      $this->fail('The restore save should have failed.');
     }
     catch (EntityStorageException $e) {
-      $this->assertInstanceOf(UnprocessableEntityHttpException::class, $e->getPrevious());
+      $this->assertSame('Simulated restore save failure.', $e->getMessage());
+    }
+    finally {
+      $this->restorePresave = NULL;
     }
 
-    $group = $this->reloadWorkspace();
-    $this->assertSame('blocked', $group->get('field_visibility')->value);
+    $this->assertSame('blocked', $this->reloadWorkspace()->get('field_visibility')->value);
+    $this->assertSame($mode, $service->getSchedule((int) $group->id())['prior_visibility']);
+    $this->assertVisibilitySaveRejected($group);
     $this->assertTrue($service->restore($group));
     $group = $this->reloadWorkspace();
     $this->assertTrue($group->isPublished());
@@ -331,9 +366,53 @@ final class WorkspaceSelfDeletionKernelTest extends KernelTestBase {
    */
   public static function legacyVisibilityModes(): array {
     return [
-      'private' => ['authenticated'],
-      'submission only' => ['submission_only'],
+      'private' => ['authenticated', 'submission_only'],
+      'submission only' => ['submission_only', 'authenticated'],
     ];
+  }
+
+  /**
+   * A padded legacy value stays exact and still resolves to public.
+   */
+  public function testDeletionAndRestoreOfPaddedVisibility(): void {
+    $this->setSetting('markaspot_operating_mode', 'saas');
+    $legacy = ' authenticated ';
+    $this->workspace->set('field_visibility', $legacy)->save();
+
+    $service = $this->service();
+    $gid = (int) $this->workspace->id();
+    $this->assertSame('sent', $service->request($this->workspace, $this->admin, 'pothole-patrol', 'https://fastmap.test')['status']);
+    $this->assertSame('scheduled', $service->confirm($this->tokenFromMail(), TRUE)['status']);
+    $this->assertSame($legacy, $service->getSchedule($gid)['prior_visibility']);
+    $group = $this->reloadWorkspace();
+    $this->assertSame('blocked', $group->get('field_visibility')->value);
+
+    $this->assertTrue($service->restore($group));
+    $this->assertSame($legacy, $this->reloadWorkspace()->get('field_visibility')->value);
+    $this->assertSame('public', $this->container->get('markaspot_group.workspace_visibility')->getVisibility($gid));
+  }
+
+  /**
+   * Runs the test callback during the entity presave hook.
+   */
+  #[Hook('entity_presave')]
+  public function probeRestorePresave(EntityInterface $entity): void {
+    if ($this->restorePresave !== NULL) {
+      ($this->restorePresave)($entity);
+    }
+  }
+
+  /**
+   * Asserts the group guard refuses this visibility save.
+   */
+  private function assertVisibilitySaveRejected(GroupInterface $group): void {
+    try {
+      $group->save();
+      $this->fail('A direct save restored the scheduled visibility.');
+    }
+    catch (EntityStorageException $e) {
+      $this->assertInstanceOf(UnprocessableEntityHttpException::class, $e->getPrevious());
+    }
   }
 
   /**
