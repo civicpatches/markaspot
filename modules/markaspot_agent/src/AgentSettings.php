@@ -20,7 +20,6 @@ use Drupal\markaspot_agent\Record\ValueSnapshot;
 use Drupal\markaspot_ai\Service\AiClientService;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
-use Drupal\user\UserInterface;
 
 /**
  * Reads current city participation and writes the agent's private settings.
@@ -175,16 +174,12 @@ final class AgentSettings {
   /**
    * Records an operator's tested combination and its audit event.
    */
-  public function enterCombination(int $city, ModelIdentity $model, int $account): void {
+  public function enterCombination(int $city, ModelIdentity $model): void {
     $this->requireRoot($city);
-    $user = $this->entities->getStorage('user')->load($account);
-    if (!$user instanceof UserInterface || !$user->isActive() || $account <= 0) {
-      throw new \DomainException('An active account ID is required for attribution.');
-    }
     if (($model->provider === 'azure') !== ($model->apiVersion !== NULL)) {
       throw new \InvalidArgumentException('The API version is required for Azure only.');
     }
-    $this->atomic(function () use ($city, $model, $account): void {
+    $this->atomic(function () use ($city, $model): void {
       $this->lockInstallation();
       $active = $this->enabledCity();
       if ($active !== NULL && $active !== $city) {
@@ -194,7 +189,7 @@ final class AgentSettings {
       $now = $this->time->getCurrentTime();
       $this->database->update('markaspot_agent_install')->fields($model->fields() + [
         'entered_at' => $now,
-        'entered_uid' => $account,
+        'entered_uid' => NULL,
       ])->condition('id', self::INSTALLATION)->execute();
       $this->events->append(
         EventKind::CombinationEntered, $this->operator(), $city, self::CAPABILITY,
@@ -291,7 +286,7 @@ final class AgentSettings {
         $target = NULL;
       }
       $install = $this->installation();
-      $tested = $target !== NULL && isset($install['entered_at'], $install['entered_uid'])
+      $tested = $target !== NULL && isset($install['entered_at'])
         && $target['provider'] === $install['provider']
         && $target['model'] === $install['model']
         && $target['host'] === $install['host']

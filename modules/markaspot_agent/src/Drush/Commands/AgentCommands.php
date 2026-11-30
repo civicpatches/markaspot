@@ -63,14 +63,13 @@ final class AgentCommands extends DrushCommands {
    */
   #[CLI\Command(name: 'mas:agent:enter-combination')]
   #[CLI\Argument(name: 'city', description: 'Root jurisdiction ID for the event.')]
-  #[CLI\Argument(name: 'account', description: 'Active Drupal account ID for operator attribution.')]
   #[CLI\Argument(name: 'provider', description: 'Effective provider code.')]
   #[CLI\Argument(name: 'model', description: 'Effective model identifier.')]
   #[CLI\Argument(name: 'host', description: 'Bare endpoint host.')]
   #[CLI\Argument(name: 'apiVersion', description: 'Effective API version, required for Azure.')]
-  public function enterCombination(int $city, int $account, string $provider, string $model, string $host, ?string $apiVersion = NULL): int {
-    return $this->run(function () use ($city, $account, $provider, $model, $host, $apiVersion): bool {
-      $this->settings->enterCombination($city, new ModelIdentity($provider, $model, strtolower($host), $apiVersion), $account);
+  public function enterCombination(int $city, string $provider, string $model, string $host, ?string $apiVersion = NULL): int {
+    return $this->run(function () use ($city, $provider, $model, $host, $apiVersion): bool {
+      $this->settings->enterCombination($city, new ModelIdentity($provider, $model, strtolower($host), $apiVersion));
       return TRUE;
     }, 'Tested combination recorded.', '');
   }

@@ -83,7 +83,7 @@ final class AgentRecords {
           return (int) $current['id'];
         }
         $cause = $textChanged ? Cause::TextChanged : Cause::CategoryChanged;
-        if (!$this->writeSupersession($current, $cause, $path, $officesBefore, $input->revision, $input->offices)) {
+        if (!$this->writeSupersession($current, $cause, new EventActor(ActorKind::System, path: $path), $officesBefore, $input->revision, $input->offices)) {
           throw new \LogicException('The unfinished check changed during replacement.');
         }
       }
@@ -156,12 +156,12 @@ final class AgentRecords {
    *   Offices after a save, if one triggered supersession.
    */
   public function supersedeCheck(int $check, Cause $cause, SystemPath $path, array $officesBefore, ?int $revision = NULL, ?array $officesAfter = NULL): bool {
-    if (!$cause->supersedesCheck()) {
+    if (!$cause->supersedesCheck() || $cause === Cause::OperatorDisabled) {
       throw new \InvalidArgumentException('Invalid supersession cause.');
     }
     return $this->atomic(function () use ($check, $cause, $path, $officesBefore, $revision, $officesAfter): bool {
       $row = $this->loadRow('markaspot_agent_check', $check, lock: TRUE);
-      return $this->writeSupersession($row, $cause, $path, $officesBefore, $revision, $officesAfter);
+      return $this->writeSupersession($row, $cause, new EventActor(ActorKind::System, path: $path), $officesBefore, $revision, $officesAfter);
     });
   }
 
@@ -220,9 +220,10 @@ final class AgentRecords {
     $checks = $this->database->select('markaspot_agent_check', 'c')->fields('c')
       ->condition('root_jurisdiction', $city)->condition('pending_slot', 1)
       ->orderBy('id')->forUpdate()->execute()->fetchAll(FetchAs::Associative);
+    $actor = new EventActor(ActorKind::Operator);
     foreach ($checks as $row) {
       $this->writeSupersession(
-        $row, Cause::OperatorDisabled, SystemPath::CommandLine,
+        $row, Cause::OperatorDisabled, $actor,
         $this->currentOffices($nodes, (int) $row['nid']), NULL, NULL,
       );
     }
@@ -230,7 +231,6 @@ final class AgentRecords {
     $proposals = $this->database->select('markaspot_agent_proposal', 'p')->fields('p', ['id', 'nid'])
       ->condition('root_jurisdiction', $city)->condition('open_slot', 1)->orderBy('id')
       ->execute()->fetchAllKeyed();
-    $actor = new EventActor(ActorKind::Operator);
     foreach ($proposals as $proposal => $report) {
       $this->decideProposal(
         (int) $proposal, ProposalEnd::Withdrawn, $actor,
@@ -480,8 +480,8 @@ final class AgentRecords {
    *   The locked check row.
    * @param \Drupal\markaspot_agent\Enum\Cause $cause
    *   The reason its input is stale.
-   * @param \Drupal\markaspot_agent\Enum\SystemPath $path
-   *   The execution path that detected the change.
+   * @param \Drupal\markaspot_agent\Record\EventActor $actor
+   *   The system or operator that superseded the check.
    * @param list<int> $officesBefore
    *   The report offices immediately before the event.
    * @param int|null $revision
@@ -489,7 +489,7 @@ final class AgentRecords {
    * @param list<int>|null $officesAfter
    *   The offices after the save, if applicable.
    */
-  private function writeSupersession(array $row, Cause $cause, SystemPath $path, array $officesBefore, ?int $revision, ?array $officesAfter): bool {
+  private function writeSupersession(array $row, Cause $cause, EventActor $actor, array $officesBefore, ?int $revision, ?array $officesAfter): bool {
     $time = $this->time->getCurrentTime();
     $updated = $this->database->update('markaspot_agent_check')->fields([
       'superseded_at' => $time,
@@ -502,7 +502,7 @@ final class AgentRecords {
     if ($updated !== 1) {
       return FALSE;
     }
-    $this->writeCheckEvent($row, EventKind::Superseded, $time, $cause, $path, revision: $revision, officesAfter: $officesAfter, officesBefore: $officesBefore);
+    $this->writeCheckEvent($row, EventKind::Superseded, $time, $cause, $actor, revision: $revision, officesAfter: $officesAfter, officesBefore: $officesBefore);
     return TRUE;
   }
 
@@ -517,8 +517,8 @@ final class AgentRecords {
    *   The timestamp shared with the check update.
    * @param \Drupal\markaspot_agent\Enum\Cause|null $cause
    *   The result or supersession cause, if applicable.
-   * @param \Drupal\markaspot_agent\Enum\SystemPath|null $path
-   *   The path for a system supersession.
+   * @param \Drupal\markaspot_agent\Record\EventActor|null $actor
+   *   The supersession actor. Check results are attributed to the agent.
    * @param int|null $proposal
    *   The proposal opened by this check, when applicable.
    * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $before
@@ -537,7 +537,7 @@ final class AgentRecords {
     EventKind $kind,
     int $time,
     ?Cause $cause = NULL,
-    ?SystemPath $path = NULL,
+    ?EventActor $actor = NULL,
     ?int $proposal = NULL,
     ?ValueSnapshot $before = NULL,
     ?ValueSnapshot $after = NULL,
@@ -546,7 +546,7 @@ final class AgentRecords {
     ?array $officesBefore = NULL,
   ): void {
     $this->events->append(
-      $kind, new EventActor($path === NULL ? ActorKind::Agent : ActorKind::System, path: $path),
+      $kind, $actor ?? new EventActor(ActorKind::Agent),
       (int) $row['root_jurisdiction'], $row['capability'], report: (int) $row['nid'], check: (int) $row['id'],
       proposal: $proposal, savingRevision: $revision, before: $before, after: $after, cause: $cause,
       trigger: CheckTrigger::from($row['trigger_code']), seenCategory: isset($row['seen_category']) ? (int) $row['seen_category'] : NULL,

@@ -98,7 +98,7 @@ enum EventKind: string {
       self::Proposed, self::Matches, self::NoTarget, self::Failed, self::NotChecked => $actor === ActorKind::Agent,
       self::Accepted, self::Rejected, self::RejectionUndone, self::SetManually,
       self::Started, self::Stopped, self::Resumed, self::InstructionChanged => $actor === ActorKind::Person,
-      self::Withdrawn => $actor === ActorKind::System || $actor === ActorKind::Operator,
+      self::Withdrawn, self::Superseded => $actor === ActorKind::System || $actor === ActorKind::Operator,
       self::Enabled, self::Disabled, self::DailyLimitChanged, self::CombinationEntered => $actor === ActorKind::Operator,
       default => $actor === ActorKind::System,
     };

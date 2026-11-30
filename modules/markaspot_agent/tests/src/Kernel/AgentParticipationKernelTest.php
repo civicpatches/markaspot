@@ -52,7 +52,7 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
 
     $this->assertState(CityState::Paused, 'pausiert: Modell oder Adresse gewechselt, der Betreiber prüft', TRUE, FALSE);
     $commands = $this->commands();
-    $this->assertSame(0, $commands->enterCombination($city, (int) $this->operator->id(), 'azure', 'fixture-model', 'TEST.INVALID', '2024-12-01-preview'));
+    $this->assertSame(0, $commands->enterCombination($city, 'azure', 'fixture-model', 'TEST.INVALID', '2024-12-01-preview'));
     $this->assertState(CityState::Working, 'arbeitet', TRUE, TRUE);
 
     // Bypass entity cache invalidation to imitate a separate writer.
@@ -108,7 +108,6 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
   public function testEachTestedTargetFieldMustMatch(): void {
     $settings = $this->container->get(AgentSettings::class);
     $city = (int) $this->city->id();
-    $uid = (int) $this->operator->id();
     $this->configureCity(TRUE);
     $this->configureTarget();
     $commands = $this->commands();
@@ -117,10 +116,10 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
     $this->config('markaspot_ai.settings')->set('default_provider', 'openai')
       ->set('providers.openai.chat_model', 'fixture-model')
       ->set('providers.openai.api_url', 'https://test.invalid')->save();
-    $this->assertSame(0, $commands->enterCombination($city, $uid, 'ionos', 'fixture-model', 'test.invalid'));
+    $this->assertSame(0, $commands->enterCombination($city, 'ionos', 'fixture-model', 'test.invalid'));
     $this->assertTrue($settings->participates($city));
     $this->assertFalse($settings->mayWork($city));
-    $this->assertSame(0, $commands->enterCombination($city, $uid, 'openai', 'fixture-model', 'test.invalid'));
+    $this->assertSame(0, $commands->enterCombination($city, 'openai', 'fixture-model', 'test.invalid'));
     $this->assertTrue($settings->mayWork($city));
 
     $this->configureTarget();
@@ -130,12 +129,16 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
       ['azure', 'fixture-model', 'test.invalid', '2025-01-01-preview'],
       ['azure', 'fixture-model', 'test.invalid', '2024-12-01-preview'],
     ] as $index => $args) {
-      $this->assertSame(0, $commands->enterCombination($city, $uid, ...$args));
+      $this->assertSame(0, $commands->enterCombination($city, ...$args));
       $this->assertTrue($settings->participates($city));
       $this->assertSame($index === 3, $settings->mayWork($city));
     }
     $install = $this->database->select('markaspot_agent_install', 'i')->fields('i')->execute()->fetchAssoc();
-    $this->assertSame($uid, (int) $install['entered_uid']);
+    $this->assertNull($install['entered_uid']);
+    $event = $this->database->select('markaspot_agent_event', 'e')
+      ->fields('e', ['actor_kind', 'actor_id'])->condition('kind', 'combination_entered')
+      ->orderBy('id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
+    $this->assertSame(['actor_kind' => 'operator', 'actor_id' => NULL], $event);
     $this->assertGreaterThan(0, (int) $install['entered_at']);
     $this->assertSame('test.invalid', $install['host']);
   }
@@ -253,7 +256,7 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
 
     $commands = $this->commands();
     $this->assertSame(0, $commands->enable($city, 913579));
-    $this->assertSame(0, $commands->enterCombination($city, (int) $this->operator->id(), 'azure', 'fixture-model', 'test.invalid', '2024-12-01-preview'));
+    $this->assertSame(0, $commands->enterCombination($city, 'azure', 'fixture-model', 'test.invalid', '2024-12-01-preview'));
     $this->assertTrue($settings->start($city, $this->operator));
     $this->assertSame(1, $settings->saveInstruction($city, $this->operator, 'Private instruction fixture'));
     $tables = ['markaspot_agent_city', 'markaspot_agent_install', 'markaspot_agent_instruction'];

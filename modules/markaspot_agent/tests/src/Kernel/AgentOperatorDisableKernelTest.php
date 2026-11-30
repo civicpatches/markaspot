@@ -72,11 +72,12 @@ final class AgentOperatorDisableKernelTest extends AgentRecordTestBase {
 
     $events = array_slice($this->events(), -5);
     $this->assertSame(['superseded', 'superseded', 'superseded', 'withdrawn', 'disabled'], array_column($events, 'kind'));
-    $this->assertSame(['system', 'system', 'system', 'operator', 'operator'], array_column($events, 'actor_kind'));
+    $this->assertSame(array_fill(0, 5, 'operator'), array_column($events, 'actor_kind'));
+    $this->assertSame(array_fill(0, 5, NULL), array_column($events, 'actor_id'));
     $this->assertSame([
-      ['drush', 'operator_disabled'],
-      ['drush', 'operator_disabled'],
-      ['drush', 'operator_disabled'],
+      [NULL, 'operator_disabled'],
+      [NULL, 'operator_disabled'],
+      [NULL, 'operator_disabled'],
       [NULL, 'operator_disabled'],
       [NULL, NULL],
     ], array_map(static fn (array $row): array => [$row['system_path'], $row['cause']], $events));

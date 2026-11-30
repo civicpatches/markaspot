@@ -121,6 +121,7 @@ final class EventStore {
     if ($state !== NULL) {
       $validCause = $state === CheckState::Superseded ? $cause?->supersedesCheck() : $state->allowsReason($cause);
       if ($trigger === NULL || $seenRevision === NULL || !$validCause
+        || ($state === CheckState::Superseded && (($actor->kind === ActorKind::Operator) !== ($cause === Cause::OperatorDisabled)))
         || ($kind === EventKind::Proposed && ($after === NULL || $after->id <= 0 || $before?->id !== $seenCategory))) {
         throw new \InvalidArgumentException('Invalid check event facts.');
       }
