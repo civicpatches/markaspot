@@ -8,6 +8,7 @@ use Drupal\Core\Access\AccessResult;
 use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountInterface;
+use Drupal\markaspot_agent\AgentRequestBound;
 use Drupal\markaspot_agent\AgentTextMask;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\ToolName;
@@ -103,6 +104,13 @@ final class AgentSessionBoundaryKernelTest extends AgentSessionTestBase {
       $attempt['request_count'], $attempt['usage'], $attempt['duration_ms'], $attempt['counted'],
     ]);
     $this->assertSame([2, 240, 250, 1], $metrics);
+    $requests = $this->agentRows('request');
+    $this->assertSame(['id', 'attempt_id', 'bound_bytes'], array_keys($requests[0]));
+    $this->assertSame([$attempt['id'], $attempt['id']], array_column($requests, 'attempt_id'));
+    $this->assertSame(
+      array_map(static fn (string $body): int => strlen($body) + AgentRequestBound::ANSWER_LIMIT, array_column($this->outgoing, 'body')),
+      array_map('intval', array_column($requests, 'bound_bytes')),
+    );
     $toolLog = $this->agentRows('tool_call');
     $this->assertSame(['unknown', 'read_report', 'read_categories', 'record_result'], array_column($toolLog, 'tool'));
     $this->assertSame(['unknown_tool', NULL, NULL, NULL], array_column($toolLog, 'refusal_code'));

@@ -224,13 +224,14 @@ final class AgentDestinationGate {
             return $timeoutMs === NULL ? $timeout : $timeoutMs / 1_000;
           };
         }
+        $recordBound = $attempt === NULL ? NULL : fn (int $bound) => $this->records->recordRequestBound($attempt, $bound);
         $dispatchedAt = $this->time->getCurrentMicroTime();
         try {
           $result = AgentRequestBound::withTransportTimeout($timeout, fn (): array => $this->client->chatWithTools($messages, $tools, [
             'expect_target' => $expected->fields(),
             'max_tokens' => AgentRequestBound::ANSWER_LIMIT,
             'timeout' => min($timeout, AgentRequestBound::REQUEST_TIMEOUT),
-          ]), $beforeTransport);
+          ]), $beforeTransport, $recordBound);
         }
         catch (ToolChatException $exception) {
           // A credential or policy refusal can happen before the HTTP stack.

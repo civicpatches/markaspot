@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Database\Statement\FetchAs;
+use Drupal\markaspot_agent\AgentBudget;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\node\Entity\Node;
 use Drupal\node\NodeInterface;
@@ -44,7 +45,7 @@ abstract class AgentSaveTriggerTestBase extends AgentVisibilityTestBase {
    */
   protected function startCity(): void {
     $city = (int) $this->city->id();
-    $this->assertTrue($this->settings->enable($city, 12345));
+    $this->assertTrue($this->settings->enable($city, 2 * AgentBudget::REQUEST_LIMIT + 345));
     $this->assertTrue($this->settings->start($city, $this->operator));
     $this->assertTrue($this->settings->participates($city));
     $this->assertFalse($this->settings->mayWork($city));

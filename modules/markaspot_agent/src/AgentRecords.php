@@ -587,6 +587,20 @@ final class AgentRecords {
   }
 
   /**
+   * Logs the numeric bound of a prepared request on an unfinished attempt.
+   */
+  public function recordRequestBound(int $attempt, int $bound): void {
+    $this->atomic(function () use ($attempt, $bound): void {
+      if ($this->loadRow('markaspot_agent_attempt', $attempt, lock: TRUE)['ended_at'] === NULL) {
+        $this->database->insert('markaspot_agent_request')->fields([
+          'attempt_id' => $attempt,
+          'bound_bytes' => $bound,
+        ])->execute();
+      }
+    });
+  }
+
+  /**
    * Ends the city's unfinished checks and open proposals during disablement.
    */
   public function closeDisabledCityWork(int $city, EntityStorageInterface $nodes): void {

@@ -169,6 +169,16 @@ function markaspot_agent_schema(): array {
         'expired' => ['ended_at', 'lease_until'],
       ],
     ],
+    'markaspot_agent_request' => [
+      'description' => 'Serialized request bounds per attempt.',
+      'fields' => [
+        'id' => $sequence,
+        'attempt_id' => $id,
+        'bound_bytes' => $id,
+      ],
+      'primary key' => ['id'],
+      'indexes' => ['attempt' => ['attempt_id', 'id']],
+    ],
     'markaspot_agent_tool_call' => [
       'description' => 'Validated tool call outcomes with fixed codes.',
       'fields' => [
@@ -296,5 +306,15 @@ function markaspot_agent_update_11001(): void {
     if (!$schema->indexExists($table, $index)) {
       $schema->addIndex($table, $index, $tables[$table]['indexes'][$index], $tables[$table]);
     }
+  }
+}
+
+/**
+ * Adds numeric request bounds to the attempt work log.
+ */
+function markaspot_agent_update_11002(): void {
+  $schema = \Drupal::database()->schema();
+  if (!$schema->tableExists('markaspot_agent_request')) {
+    $schema->createTable('markaspot_agent_request', markaspot_agent_schema()['markaspot_agent_request']);
   }
 }

@@ -51,13 +51,21 @@ final class AgentRequestBoundUnitTest extends UnitTestCase {
       return new FulfilledPromise(new Response());
     });
     $guard(new Request('POST', 'https://fixture.invalid', [], $body), []);
+    $bound = NULL;
     try {
       $larger = json_encode($this->payload(str_repeat('x', $padding + 1)), JSON_THROW_ON_ERROR);
-      $guard(new Request('POST', 'https://fixture.invalid', [], $larger), []);
+      AgentRequestBound::withTransportTimeout(
+        20.0,
+        static fn (): array => [$guard(new Request('POST', 'https://fixture.invalid', [], $larger), [])],
+        recordBound: static function (int $size) use (&$bound): void {
+          $bound = $size;
+        },
+      );
       $this->fail('Transport should never see the oversized body.');
     }
     catch (AgentRequestTooLargeException) {
       $this->assertSame(1, $sent);
+      $this->assertSame(AgentBudget::REQUEST_LIMIT + 1, $bound);
     }
   }
 

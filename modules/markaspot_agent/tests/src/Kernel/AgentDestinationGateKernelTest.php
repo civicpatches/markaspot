@@ -9,6 +9,7 @@ use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountInterface;
+use Drupal\markaspot_agent\AgentBudget;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Event\AgentInstallationSignal;
@@ -196,7 +197,7 @@ final class AgentDestinationGateKernelTest extends AgentRequestTestBase {
     $clock = $this->container->get('datetime.time');
     $clock->microTime = ceil($clock->getCurrentMicroTime()) + 60;
     $clock->now = (int) $clock->microTime;
-    $this->settings->setDayLimit($city, 30_000);
+    $this->settings->setDayLimit($city, 3 * AgentBudget::REQUEST_LIMIT);
     $this->status = 200;
     $this->send($check, probe: TRUE);
     $this->assertSame(CityState::Working, $this->settings->cityState($city)['state']);
@@ -219,7 +220,7 @@ final class AgentDestinationGateKernelTest extends AgentRequestTestBase {
     $this->settings->enterCombination($city, new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
     $large = $this->waitingCheck();
     try {
-      $this->send($large, str_repeat("ä\"\\\n", 800));
+      $this->send($large, str_repeat("ä\"\\\n", AgentBudget::REQUEST_LIMIT));
       $this->fail('The oversized request reached the provider.');
     }
     catch (AgentRequestException $exception) {

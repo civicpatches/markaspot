@@ -21,9 +21,9 @@ final class AgentRequestBound {
   public const REQUEST_TIMEOUT = 20;
 
   /**
-   * The timeout and optional admission callback for the current Stage 1 call.
+   * The timeout, admission and work log callbacks for the current call.
    *
-   * @var array{float, ?\Fiber, ?\Closure(): float}|null
+   * @var array{float, ?\Fiber, ?\Closure(): float, ?\Closure(int): void}|null
    */
   private static ?array $dispatch = NULL;
 
@@ -49,16 +49,18 @@ final class AgentRequestBound {
    * @param (\Closure(): float)|null $beforeTransport
    *   Final admission immediately before the HTTP handler, returning the time
    *   still available for this request in seconds.
+   * @param (\Closure(int): void)|null $recordBound
+   *   Records the numeric bound, including when the request is oversized.
    *
    * @return array
    *   The Stage 1 answer.
    */
-  public static function withTransportTimeout(float $timeout, callable $send, ?\Closure $beforeTransport = NULL): array {
-    if (($timeout >= 1.0 || $timeout <= 0.0) && $beforeTransport === NULL) {
+  public static function withTransportTimeout(float $timeout, callable $send, ?\Closure $beforeTransport = NULL, ?\Closure $recordBound = NULL): array {
+    if (($timeout >= 1.0 || $timeout <= 0.0) && $beforeTransport === NULL && $recordBound === NULL) {
       return $send();
     }
     $previous = self::$dispatch;
-    self::$dispatch = [$timeout > 0.0 ? $timeout : 1.0, \Fiber::getCurrent(), $beforeTransport];
+    self::$dispatch = [$timeout > 0.0 ? $timeout : 1.0, \Fiber::getCurrent(), $beforeTransport, $recordBound];
     try {
       return $send();
     }
@@ -72,9 +74,12 @@ final class AgentRequestBound {
    */
   public static function middleware(callable $next): callable {
     return static function (RequestInterface $request, array $options) use ($next): PromiseInterface {
-      self::check((string) $request->getBody());
       $dispatch = self::$dispatch;
-      if ($dispatch !== NULL && $dispatch[1] === \Fiber::getCurrent()) {
+      if ($dispatch !== NULL && $dispatch[1] !== \Fiber::getCurrent()) {
+        $dispatch = NULL;
+      }
+      self::check((string) $request->getBody(), $dispatch[3] ?? NULL);
+      if ($dispatch !== NULL) {
         [$timeout, , $beforeTransport] = $dispatch;
         if ($beforeTransport !== NULL) {
           $timeout = min($timeout, $beforeTransport());
@@ -88,9 +93,19 @@ final class AgentRequestBound {
 
   /**
    * Counts the entire wire body and the fixed maximum completion.
+   *
+   * @param string $json
+   *   The serialized payload.
+   * @param (\Closure(int): void)|null $recordBound
+   *   Receives the bound computed from the payload.
+   *
+   * @return int
+   *   The bound in bytes plus the fixed completion limit.
    */
-  public static function check(string $json): int {
-    if (strlen($json) + self::ANSWER_LIMIT > AgentBudget::REQUEST_LIMIT) {
+  public static function check(string $json, ?\Closure $recordBound = NULL): int {
+    $bound = strlen($json) + self::ANSWER_LIMIT;
+    $recordBound?->__invoke($bound);
+    if ($bound > AgentBudget::REQUEST_LIMIT) {
       throw new AgentRequestTooLargeException();
     }
     $payload = json_decode($json, TRUE);
@@ -107,7 +122,7 @@ final class AgentRequestBound {
         throw new AgentRequestPolicyException();
       }
     }
-    return strlen($json) + self::ANSWER_LIMIT;
+    return $bound;
   }
 
 }

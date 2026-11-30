@@ -23,7 +23,12 @@ use Drupal\markaspot_agent\Record\ValueSnapshot;
 final class AgentBudget {
 
   public const DEFAULT_DAY_LIMIT = 500_000;
-  public const REQUEST_LIMIT = 6_000;
+
+  // The canonical offline fixtures peaked at 36,229 bytes on 2026-11-30
+  // across eight requests per check, including the fixed answer allowance.
+  // Multiply the measured bound by 1.5 and round up to the next 1,000.
+  public const REQUEST_LIMIT = 55_000;
+
   private const TARGET = 'markaspot_agent_budget';
 
   /**

@@ -37,7 +37,7 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
    */
   public function testIndependentReservationsAndOneLimitEventPerDay(): void {
     $city = (int) $this->city->id();
-    $this->settings->setDayLimit($city, 12_000);
+    $this->settings->setDayLimit($city, 2 * AgentBudget::REQUEST_LIMIT);
     $clock = $this->container->get('datetime.time');
     $this->config('system.date')->set('timezone.default', 'Europe/Berlin')->save();
     $this->settings->enterCombination($city, new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
@@ -57,7 +57,7 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
         $independent->query('SET SESSION innodb_lock_wait_timeout = 1');
         $limitChange = $this->database->startTransaction();
         try {
-          $this->settings->setDayLimit($city, 6_000);
+          $this->settings->setDayLimit($city, AgentBudget::REQUEST_LIMIT);
           try {
             $budget->reserve($city);
             $this->fail('A contender must wait for the operator limit row.');
@@ -78,9 +78,9 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
       finally {
         $reportTransaction->rollBack();
       }
-      $this->assertSame(['2026-03-30' => 6_000], $this->dayCharges());
+      $this->assertSame(['2026-03-30' => AgentBudget::REQUEST_LIMIT], $this->dayCharges());
       $second = $contender->reserve($city);
-      $this->assertSame(['2026-03-30' => 12_000], $this->dayCharges());
+      $this->assertSame(['2026-03-30' => 2 * AgentBudget::REQUEST_LIMIT], $this->dayCharges());
       foreach ([$budget, $contender] as $writer) {
         $this->assertDailyLimit(static fn () => $writer->reserve($city), strtotime('2026-03-30T22:00:00Z'));
       }
@@ -96,7 +96,7 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
       $budget->settle($first, 345);
       $contender->settle($first, 12);
       $contender->release($second);
-      $this->assertSame(['2026-03-30' => 345, '2026-03-31' => 6_000], $this->dayCharges());
+      $this->assertSame(['2026-03-30' => 345, '2026-03-31' => AgentBudget::REQUEST_LIMIT], $this->dayCharges());
       $this->assertSame(CityState::Working, $this->settings->cityState($city)['state']);
       $this->assertSame(120, $this->send($check)['usage']['total_tokens']);
       $this->assertCount(1, $this->outgoing);
@@ -114,7 +114,7 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
    */
   public function testUnknownUsageAndTimeoutPreserveBudget(): void {
     $city = (int) $this->city->id();
-    $this->settings->setDayLimit($city, 30_000);
+    $this->settings->setDayLimit($city, 5 * AgentBudget::REQUEST_LIMIT);
     $this->settings->enterCombination($city, new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
     $this->database->insert('markaspot_ai_token_usage')->fields([
       'provider' => 'openai',
@@ -140,12 +140,12 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
       $this->assertSame(AttemptError::Timeout, $exception->error);
       $this->assertTrue($exception->sent);
     }
-    $this->assertSame([18_000], array_values($this->dayCharges()));
+    $this->assertSame([3 * AgentBudget::REQUEST_LIMIT], array_values($this->dayCharges()));
 
     $this->status = 200;
     $this->usage = ['prompt_tokens' => 20, 'completion_tokens' => 3];
     $this->send($check);
-    $this->assertSame([18_023], array_values($this->dayCharges()));
+    $this->assertSame([3 * AgentBudget::REQUEST_LIMIT + 23], array_values($this->dayCharges()));
     $this->assertCount(4, $this->outgoing);
     $this->assertSame($shared, $this->database->select('markaspot_ai_token_usage', 't')->fields('t')->execute()->fetchAll(FetchAs::Associative));
   }
@@ -155,7 +155,7 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
    */
   public function testInconsistentUsageKeepsFullCharge(): void {
     $city = (int) $this->city->id();
-    $this->settings->setDayLimit($city, 50_000);
+    $this->settings->setDayLimit($city, 8 * AgentBudget::REQUEST_LIMIT);
     $this->settings->enterCombination($city, new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
     $check = $this->waitingCheck();
 
@@ -172,7 +172,7 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
     foreach ($invalid as $index => $usage) {
       $this->usage = $usage;
       $this->send($check);
-      $this->assertSame([($index + 1) * 6_000], array_values($this->dayCharges()));
+      $this->assertSame([($index + 1) * AgentBudget::REQUEST_LIMIT], array_values($this->dayCharges()));
     }
     $this->assertCount(count($invalid), $this->outgoing);
   }
@@ -186,10 +186,10 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
     $charged = $budget->reserve($city);
     $budget->settle($charged, 100);
     $reserved = $budget->reserve($city);
-    $this->assertRejectedLimit(fn () => $this->settings->setDayLimit($city, 6_099));
-    $this->assertTrue($this->settings->setDayLimit($city, 6_100));
+    $this->assertRejectedLimit(fn () => $this->settings->setDayLimit($city, AgentBudget::REQUEST_LIMIT + 99));
+    $this->assertTrue($this->settings->setDayLimit($city, AgentBudget::REQUEST_LIMIT + 100));
     $this->assertTrue($this->settings->disable($city));
-    $this->assertRejectedLimit(fn () => $this->settings->enable($city, 6_099));
+    $this->assertRejectedLimit(fn () => $this->settings->enable($city, AgentBudget::REQUEST_LIMIT + 99));
     $this->assertSame(CityState::Disabled, $this->settings->cityState($city)['state']);
     $budget->release($reserved);
     $this->assertTrue($this->settings->enable($city, 100));
