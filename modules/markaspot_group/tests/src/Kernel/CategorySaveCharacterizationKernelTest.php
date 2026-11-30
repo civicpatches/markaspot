@@ -46,19 +46,6 @@ final class CategorySaveCharacterizationKernelTest extends CategoryRoutingTestBa
   }
 
   /**
-   * Supplies both modes for each same-save override.
-   *
-   * @return iterable<string, array{bool, string}>
-   *   Assignment mode and the overriding field.
-   */
-  public static function overrideCases(): iterable {
-    yield 'single manual office' => [TRUE, 'field_organisation'];
-    yield 'multiple manual office' => [FALSE, 'field_organisation'];
-    yield 'single assignee' => [TRUE, 'field_assignee'];
-    yield 'multiple assignee' => [FALSE, 'field_assignee'];
-  }
-
-  /**
    * A manual assignment or new assignee takes precedence in the same save.
    */
   #[DataProvider('overrideCases')]

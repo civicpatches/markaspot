@@ -204,9 +204,25 @@ abstract class CategoryRoutingTestBase extends KernelTestBase {
         FALSE, $category, ['original', 'manual'], $stored, $office, [self::MATCHED, ...$logs],
       ];
     }
+    yield 'multiple keeps nonascending field order' => [
+      FALSE, 'same', ['manual', 'original'], ['manual', 'original'], 'original', [self::MATCHED, self::MATCHED],
+    ];
     yield 'multiple already contains destination' => [
       FALSE, 'local', ['original', 'local', 'manual'], ['local', 'manual'], 'local', [self::MATCHED, self::MATCHED],
     ];
+  }
+
+  /**
+   * Supplies both modes for each same-save override.
+   *
+   * @return iterable<string, array{bool, string}>
+   *   Assignment mode and the overriding field.
+   */
+  public static function overrideCases(): iterable {
+    yield 'single manual office' => [TRUE, 'field_organisation'];
+    yield 'multiple manual office' => [FALSE, 'field_organisation'];
+    yield 'single assignee' => [TRUE, 'field_assignee'];
+    yield 'multiple assignee' => [FALSE, 'field_assignee'];
   }
 
   /**
@@ -233,7 +249,7 @@ abstract class CategoryRoutingTestBase extends KernelTestBase {
   }
 
   /**
-   * Returns the persisted report, bypassing entity caches.
+   * Reloads the persisted report without any unsaved edits.
    */
   protected function reloadReport(Node $report): Node {
     $stored = $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($report->id());

@@ -13,9 +13,9 @@ use Psr\Log\NullLogger;
 final class RoutingLog {
 
   /**
-   * Whether an answer currently suppresses diagnostics.
+   * The number of active answers that suppress diagnostics.
    */
-  private static bool $silenced = FALSE;
+  private static int $silenceDepth = 0;
 
   /**
    * Runs the calculation with routing diagnostics silenced.
@@ -29,13 +29,12 @@ final class RoutingLog {
    * @template T
    */
   public static function whileSilenced(callable $calculate): mixed {
-    $previous = self::$silenced;
-    self::$silenced = TRUE;
+    self::$silenceDepth++;
     try {
       return $calculate();
     }
     finally {
-      self::$silenced = $previous;
+      self::$silenceDepth--;
     }
   }
 
@@ -43,7 +42,7 @@ final class RoutingLog {
    * Returns the usual logger outside a preview.
    */
   public static function channel(LoggerInterface $logger): LoggerInterface {
-    return self::$silenced ? new NullLogger() : $logger;
+    return self::$silenceDepth > 0 ? new NullLogger() : $logger;
   }
 
 }
