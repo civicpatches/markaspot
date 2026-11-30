@@ -9,6 +9,7 @@ use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Order\Order;
+use Drupal\markaspot_agent\Hook\AgentHooks;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\node\NodeInterface;
 use PHPUnit\Framework\Attributes\Group;
@@ -42,6 +43,16 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * The candidate that threw during cron.
    */
   private ?int $failedCandidate = NULL;
+
+  /**
+   * Revision whose reload will fail once, after the outer update.
+   */
+  private bool $failSaveReload = FALSE;
+
+  /**
+   * The revision selected by the reload fault fixture.
+   */
+  private ?int $failedReloadRevision = NULL;
 
   /**
    * {@inheritdoc}
@@ -82,23 +93,73 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * Later saves cannot claim the proposal or stand in for the deciding save.
+   * Later category-preserving saves leave the exact transition in history.
    */
-  public function testTwoLaterSavesRetainTheDecidingRevision(): void {
+  public function testLaterTextSaveRetainsTheDecidingRevision(): void {
     $revision = $this->saveWithFailedEventInsert();
     $this->withCookieAccount(function (): void {
       $this->report->setNewRevision(TRUE);
       $this->report->set('body', ['value' => 'A later text edit', 'format' => 'plain_text'])->save();
-      $this->report->setNewRevision(TRUE);
-      $this->report->set('field_category', $this->third->id())->save();
     });
-    $stored = $this->assertStoredCategory($this->third);
-    $this->assertGreaterThan($revision + 1, (int) $stored->getRevisionId());
+    $stored = $this->assertStoredCategory($this->target);
+    $this->assertGreaterThan($revision, (int) $stored->getRevisionId());
     $this->assertOpen();
 
     $this->runCron();
     $this->assertLateEnd($revision, (int) $this->target->id());
-    $this->assertSame($stored->getRevisionId(), $this->assertStoredCategory($this->third)->getRevisionId());
+  }
+
+  /**
+   * Several category transitions cannot be attributed to a single save.
+   */
+  public function testLaterCategoryChangeLeavesRevisionUnavailable(): void {
+    $this->saveWithFailedEventInsert();
+    $this->withCookieAccount(function (): void {
+      $this->report->set('field_category', $this->third->id())->save();
+    });
+    $this->assertStoredCategory($this->third);
+    $this->assertOpen();
+    $this->runCron();
+    $this->assertLateEnd(NULL, (int) $this->third->id());
+  }
+
+  /**
+   * A failed reload after a return to the source cannot reuse old evidence.
+   */
+  public function testFailedReloadAfterReturnToSourceLeavesRevisionUnavailable(): void {
+    $this->saveWithFailedEventInsert();
+    $this->withCookieAccount(function (): void {
+      $this->report->set('field_category', $this->source->id())->save();
+      $this->failSaveReload = TRUE;
+      $this->report->set('field_category', $this->third->id())->save();
+    });
+    $this->assertNotNull($this->failedReloadRevision);
+    $this->assertStoredCategory($this->third);
+    $this->assertOpen();
+    $this->runCron();
+    $this->assertLateEnd(NULL, (int) $this->third->id());
+  }
+
+  /**
+   * Two failed writes with the same predecessor cannot attribute the second.
+   */
+  public function testFailedSavesWithSamePredecessorFindFirstTransition(): void {
+    $original = clone $this->report;
+    $second = clone $original;
+    $second->setOriginal($original);
+    $this->dropEventKind();
+    $this->withCookieAccount(function () use ($second): void {
+      $this->report->set('field_category', $this->target->id())->save();
+      $second->set('field_category', $this->target->id())->save();
+    });
+    $this->restoreEventKind();
+    $logs = $this->database->select('watchdog', 'log')
+      ->condition('type', 'markaspot_agent')->countQuery()->execute()->fetchField();
+    $this->assertSame(2, (int) $logs);
+    $this->assertGreaterThan((int) $this->report->getRevisionId(), (int) $second->getRevisionId());
+    $this->assertOpen();
+    $this->runCron();
+    $this->assertLateEnd((int) $this->report->getRevisionId(), (int) $this->target->id());
   }
 
   /**
@@ -210,6 +271,31 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
+   * Fails the post-write reload after the third category has been saved.
+   *
+   * @param \Drupal\node\NodeInterface[] $nodes
+   *   The loaded nodes.
+   */
+  #[Hook('node_load')]
+  public function failOneSaveReload(array $nodes): void {
+    if (!$this->failSaveReload) {
+      return;
+    }
+    $stored = $nodes[$this->report->id()] ?? NULL;
+    if (!$stored instanceof NodeInterface || (int) $stored->get('field_category')->target_id !== (int) $this->third->id()) {
+      return;
+    }
+    // Group reloads the report before the final agent hook runs.
+    foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+      if (($frame['class'] ?? NULL) === AgentHooks::class && $frame['function'] === 'finish') {
+        $this->failSaveReload = FALSE;
+        $this->failedReloadRevision = (int) $stored->getRevisionId();
+        throw new \Error('Fictional reload failure.');
+      }
+    }
+  }
+
+  /**
    * Deleting the deciding revision leaves later snapshots without provenance.
    */
   public function testDeletedDecidingRevisionIsUnavailable(): void {
@@ -280,23 +366,37 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
    * Injects a failed event write and verifies the report and proposal state.
    */
   private function saveWithFailedEventInsert(): int {
-    $schema = $this->database->schema();
     $before = $this->proposalRow();
-    $this->assertTrue($schema->dropField('markaspot_agent_event', 'kind'));
+    $this->dropEventKind();
     $this->withCookieAccount(function (): void {
       $this->report->setNewRevision(TRUE);
       $this->report->set('body', ['value' => 'Fictional edited report text', 'format' => 'plain_text']);
       $this->report->set('field_category', $this->target->id())->save();
     });
-    $schema->addField('markaspot_agent_event', 'kind', ['type' => 'varchar_ascii', 'length' => 32, 'not null' => TRUE]);
+    $this->restoreEventKind();
     $this->assertStoredCategory($this->target);
-    $this->assertSame(
-      array_diff_key($before, array_flip(['recovery_from_revision', 'recovery_revision'])),
-      array_diff_key($this->proposalRow(), array_flip(['recovery_from_revision', 'recovery_revision'])),
-    );
+    $this->assertSame($before, $this->proposalRow());
     $this->assertOpen();
     $this->assertNotNull($this->outerRevision);
     return $this->outerRevision;
+  }
+
+  /**
+   * Makes an event insert fail without failing the report write.
+   */
+  private function dropEventKind(): void {
+    $this->assertTrue($this->database->schema()->dropField('markaspot_agent_event', 'kind'));
+  }
+
+  /**
+   * Restores event writes for cron after the injected save failure.
+   */
+  private function restoreEventKind(): void {
+    $this->database->schema()->addField('markaspot_agent_event', 'kind', [
+      'type' => 'varchar_ascii',
+      'length' => 32,
+      'not null' => TRUE,
+    ]);
   }
 
   /**

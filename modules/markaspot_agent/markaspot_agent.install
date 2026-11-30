@@ -23,9 +23,6 @@ function markaspot_agent_schema(): array {
         // The report's default category and revision when the proposal opened.
         'source_category' => $optional_id,
         'source_revision' => $optional_id,
-        // Observed default revisions before and after a failed decision step.
-        'recovery_from_revision' => $optional_id,
-        'recovery_revision' => $optional_id,
         'proposed_category' => $id,
         // Open rows have 1 in this slot. NULL frees it for the next proposal.
         'open_slot' => ['type' => 'int', 'size' => 'tiny', 'default' => 1],

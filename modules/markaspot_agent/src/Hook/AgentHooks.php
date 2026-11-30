@@ -24,7 +24,7 @@ final class AgentHooks {
   /**
    * Original values and revision for the outer update of each report object.
    *
-   * @var \WeakMap<\Drupal\node\NodeInterface, array{category: ?int, offices: list<int>, revision: ?int, from_revision: int, new_revision: bool, actor: int|string|null, proposal: array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int}}>
+   * @var \WeakMap<\Drupal\node\NodeInterface, array{category: ?int, offices: list<int>, revision: ?int, actor: int|string|null, proposal: array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int}}>
    */
   private \WeakMap $updates;
 
@@ -85,8 +85,6 @@ final class AgentHooks {
         'category' => $this->category($original),
         'offices' => $this->offices($original),
         'revision' => NULL,
-        'from_revision' => (int) $original->getRevisionId(),
-        'new_revision' => $node->isNewRevision(),
         'actor' => NULL,
         'proposal' => $proposal,
       ];
@@ -123,7 +121,6 @@ final class AgentHooks {
     $savepoint = NULL;
     $update = NULL;
     $failed = FALSE;
-    $changed = FALSE;
     try {
       // Group can re-save the same node object while changing a relationship.
       if (!isset($this->updates[$node]) || _markaspot_group_is_syncing()) {
@@ -148,19 +145,16 @@ final class AgentHooks {
         $storage->resetCache([$nid]);
       }
       $category = $stored instanceof NodeInterface ? $this->category($stored) : NULL;
-      if ($stored instanceof NodeInterface && $update['category'] !== $category) {
-        $changed = TRUE;
-        if ($update['actor'] !== NULL) {
-          $this->proposals->end(
-            $update['proposal'],
-            $update['revision'],
-            $update['actor'],
-            $update['category'],
-            $category,
-            $update['offices'],
-            $this->offices($stored),
-          );
-        }
+      if ($stored instanceof NodeInterface && $update['category'] !== $category && $update['actor'] !== NULL) {
+        $this->proposals->end(
+          $update['proposal'],
+          $update['revision'],
+          $update['actor'],
+          $update['category'],
+          $category,
+          $update['offices'],
+          $this->offices($stored),
+        );
       }
       $savepoint->commitOrRelease();
     }
@@ -186,33 +180,6 @@ final class AgentHooks {
       if ($failed) {
         $this->signalSaveFailure($node, $update['proposal']['id'] ?? NULL, $update['revision'] ?? NULL);
       }
-      if ($update !== NULL && $changed && ($failed || $update['actor'] === NULL)) {
-        // Revision IDs alone cannot establish the order of promotions.
-        $exact = $update['new_revision'] && $update['proposal']['source_revision'] !== NULL
-          && $update['revision'] > $update['from_revision']
-          && $update['revision'] > $update['proposal']['source_revision'];
-        $this->rememberRecoveryRevisions(
-          $update['proposal']['id'],
-          $exact ? $update['from_revision'] : NULL,
-          $exact ? $update['revision'] : NULL,
-        );
-      }
-    }
-  }
-
-  /**
-   * Records revision evidence separately from the failed decision write.
-   */
-  private function rememberRecoveryRevisions(int $proposal, ?int $before, ?int $after): void {
-    $savepoint = NULL;
-    try {
-      $savepoint = $this->database->startTransaction();
-      $this->proposals->rememberRecoveryRevisions($proposal, $before, $after);
-      $savepoint->commitOrRelease();
-      $savepoint = NULL;
-    }
-    catch (\Throwable) {
-      $this->rollBackRecovery($savepoint);
     }
   }
 
@@ -309,29 +276,67 @@ final class AgentHooks {
   }
 
   /**
-   * Loads the retained revisions observed during the missed category save.
+   * Finds one category transition in a contiguous default revision history.
    *
    * @param \Drupal\node\NodeStorageInterface $storage
    *   The report storage.
    * @param \Drupal\node\NodeInterface $stored
    *   The report's current default revision.
-   * @param array{source_category: ?int, recovery_from_revision: ?int, recovery_revision: ?int} $proposal
-   *   The proposal's category and observed revision IDs.
+   * @param array{source_category: ?int, source_revision: ?int} $proposal
+   *   The proposal's original category and revision.
    *
    * @return array{?\Drupal\node\NodeInterface, ?\Drupal\node\NodeInterface}
    *   The revisions immediately before and after the change, when known.
    */
   private function categoryChangeRevisions(NodeStorageInterface $storage, NodeInterface $stored, array $proposal): array {
-    if ($proposal['recovery_from_revision'] === NULL || $proposal['recovery_revision'] === NULL
-      || $proposal['recovery_revision'] > (int) $stored->getRevisionId()) {
+    $source = $proposal['source_revision'];
+    $current = (int) $stored->getRevisionId();
+    if ($source === NULL || $source >= $current) {
       return [NULL, NULL];
     }
 
-    $before = $storage->loadRevision($proposal['recovery_from_revision']);
-    $after = $storage->loadRevision($proposal['recovery_revision']);
-    if (!$before instanceof NodeInterface || !$after instanceof NodeInterface
-      || $before->id() !== $stored->id() || $after->id() !== $stored->id()
-      || $this->category($before) !== $proposal['source_category'] || $this->category($after) === $proposal['source_category']) {
+    $history = $this->database->select('node_revision', 'revision')
+      ->fields('revision', ['vid', 'revision_default'])
+      ->condition('nid', $stored->id())
+      ->orderBy('vid')
+      ->execute();
+    $expected = $source;
+    $previous = $before = $after = NULL;
+    foreach ($history as $row) {
+      $vid = (int) $row->vid;
+      if ($vid > $current) {
+        if ($row->revision_default) {
+          return [NULL, NULL];
+        }
+        continue;
+      }
+      // Drupal also marks promoted revisions as having been default. An older
+      // default with a different category could have been promoted later.
+      if ($vid < $source && !$row->revision_default) {
+        continue;
+      }
+      // A gap could hide a deleted revision. A pending revision in this range
+      // also prevents proving the order in which revisions became default.
+      if ($vid >= $source && ($vid !== $expected++ || !$row->revision_default)) {
+        return [NULL, NULL];
+      }
+      $revision = $vid === $current ? $stored : $storage->loadRevisionUnchanged($vid);
+      if (!$revision instanceof NodeInterface) {
+        return [NULL, NULL];
+      }
+      $category = $this->category($revision);
+      if ($vid <= $source && $category !== $proposal['source_category']) {
+        return [NULL, NULL];
+      }
+      if ($previous !== NULL && $this->category($previous) !== $category) {
+        if ($after !== NULL) {
+          return [NULL, NULL];
+        }
+        [$before, $after] = [$previous, $revision];
+      }
+      $previous = $revision;
+    }
+    if ($expected !== $current + 1) {
       return [NULL, NULL];
     }
     return [$before, $after];

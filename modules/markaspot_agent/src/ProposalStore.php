@@ -25,15 +25,12 @@ final class ProposalStore {
   /**
    * Finds the proposal open for this report at the time of capture.
    *
-   * @return array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int, recovery_from_revision: ?int, recovery_revision: ?int}|null
+   * @return array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int}|null
    *   The open proposal, if any.
    */
   public function findOpen(int $nid): ?array {
     $proposal = $this->database->select('markaspot_agent_proposal', 'proposal')
-      ->fields('proposal', [
-        'id', 'proposed_category', 'source_category', 'source_revision',
-        'recovery_from_revision', 'recovery_revision',
-      ])
+      ->fields('proposal', ['id', 'proposed_category', 'source_category', 'source_revision'])
       ->condition('nid', $nid)
       ->condition('open_slot', 1)
       ->execute()
@@ -43,20 +40,7 @@ final class ProposalStore {
       'proposed_category' => (int) $proposal['proposed_category'],
       'source_category' => isset($proposal['source_category']) ? (int) $proposal['source_category'] : NULL,
       'source_revision' => isset($proposal['source_revision']) ? (int) $proposal['source_revision'] : NULL,
-      'recovery_from_revision' => isset($proposal['recovery_from_revision']) ? (int) $proposal['recovery_from_revision'] : NULL,
-      'recovery_revision' => isset($proposal['recovery_revision']) ? (int) $proposal['recovery_revision'] : NULL,
     ];
-  }
-
-  /**
-   * Keeps evidence of a missed decision in the report's save transaction.
-   */
-  public function rememberRecoveryRevisions(int $id, ?int $before, ?int $after): void {
-    $this->database->update('markaspot_agent_proposal')
-      ->fields(['recovery_from_revision' => $before, 'recovery_revision' => $after])
-      ->condition('id', $id)
-      ->condition('open_slot', 1)
-      ->execute();
   }
 
   /**
