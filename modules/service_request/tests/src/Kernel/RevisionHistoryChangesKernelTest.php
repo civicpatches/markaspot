@@ -168,6 +168,66 @@ final class RevisionHistoryChangesKernelTest extends KernelTestBase {
   }
 
   /**
+   * Provider changes survive old empty log entries and respect field scope.
+   */
+  public function testProviderChangesFromStoredRevisions(): void {
+    Vocabulary::create(['vid' => 'service_provider', 'name' => 'Service providers'])->save();
+    if (!FieldConfig::loadByName('node', 'service_request', 'field_service_provider')) {
+      FieldConfig::create([
+        'field_name' => 'field_service_provider', 'entity_type' => 'node', 'bundle' => 'service_request',
+      ])->save();
+    }
+    FieldStorageConfig::create([
+      'field_name' => 'field_organisation', 'entity_type' => 'taxonomy_term',
+      'type' => 'entity_reference', 'settings' => ['target_type' => 'node'],
+    ])->save();
+    FieldConfig::create([
+      'field_name' => 'field_organisation', 'entity_type' => 'taxonomy_term', 'bundle' => 'service_provider',
+    ])->save();
+    $allowed = $this->createUser(['access content', 'view field_service_provider']);
+    $denied = $this->createUser(['access content']);
+    $this->enableModules(['markaspot_service_provider']);
+    $first = Term::create(['vid' => 'service_provider', 'name' => 'First provider']);
+    $first->save();
+    $second = Term::create(['vid' => 'service_provider', 'name' => 'Second provider']);
+    $second->save();
+    $node = Node::create(['type' => 'service_request', 'title' => 'First version']);
+    $node->save();
+    $node->setTitle('Provider fixture');
+    foreach ([$first->id(), $first->id(), $second->id(), NULL] as $id) {
+      $node->set('field_service_provider', $id)->save();
+    }
+    $history = $this->history($node, $allowed);
+    $first_ref = [['id' => (string) $first->id(), 'label' => 'First provider']];
+    $second_ref = [['id' => (string) $second->id(), 'label' => 'Second provider']];
+    $this->assertSame([], $history[0]['changes']);
+    $this->assertSame([['field' => 'service_provider', 'before' => [], 'after' => $first_ref]], $history[1]['changes']);
+    $this->assertSame([], $history[2]['changes']);
+    $this->assertSame([['field' => 'service_provider', 'before' => $first_ref, 'after' => $second_ref]], $history[3]['changes']);
+    $this->assertSame([['field' => 'service_provider', 'before' => $second_ref, 'after' => []]], $history[4]['changes']);
+    foreach ($this->history($node, $denied) as $item) {
+      $this->assertSame([], $item['changes']);
+    }
+
+    // Restrict the provider to another organisation. Only its ID survives.
+    $second->set('field_organisation', $node->id())->save();
+    $restricted = $this->history($node, $allowed);
+    $this->assertSame('#' . $second->id(), $restricted[3]['changes'][0]['after'][0]['label']);
+    $this->assertSame('#' . $second->id(), $restricted[4]['changes'][0]['before'][0]['label']);
+
+    // The first assignment becomes the oldest displayed row at the 50 cap.
+    for ($i = 0; $i < 46; $i++) {
+      $node->save();
+    }
+    $capped = $this->history($node, $allowed);
+    $this->assertCount(50, $capped);
+    $this->assertSame($history[1]['vid'], $capped[0]['vid']);
+    $this->assertSame($first_ref, $capped[0]['changes'][0]['after']);
+    $this->container->get('state')->set('history_test.hide_assignee_on_title', 'First version');
+    $this->assertSame([], $this->history($node, $allowed)[0]['changes']);
+  }
+
+  /**
    * Original concepts retain their exact before/after ID-only save format.
    */
   public function testExistingReferenceFieldsAreUnchanged(): void {
@@ -355,6 +415,11 @@ final class RevisionHistoryChangesKernelTest extends KernelTestBase {
    */
   #[Hook('entity_field_access')]
   public function fieldAccess(string $operation, FieldDefinitionInterface $definition, AccountInterface $account, ?FieldItemListInterface $items = NULL): AccessResult {
+    $hidden = $this->container->get('state')->get('history_test.hide_assignee_on_title');
+    if ($operation === 'view' && $definition->getName() === 'field_assignee'
+      && $hidden && $items?->getEntity()->label() === $hidden) {
+      return AccessResult::forbidden();
+    }
     $title = $this->container->get('state')->get('history_test.deny_title');
     if ($operation === 'view' && in_array($definition->getName(), ['body', 'status'], TRUE)
       && $title && $items?->getEntity()->label() === $title) {

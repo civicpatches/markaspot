@@ -24,7 +24,9 @@ use Drupal\jsonapi\ResourceResponse;
 use Drupal\jsonapi\ResourceType\ResourceType;
 use Drupal\jsonapi\ResourceType\ResourceTypeAttribute;
 use Drupal\jsonapi_resources\Resource\ResourceBase;
+use Drupal\markaspot_service_provider\ServiceProviderOrganisationScopeHelper;
 use Drupal\node\NodeInterface;
+use Drupal\taxonomy\TermInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\HttpFoundation\Request;
@@ -58,6 +60,8 @@ use Symfony\Component\Routing\Route;
  * foreign-tenant accounts.
  *
  * Change contract (civic.revision.v1): each change has field, before and after.
+ * service_provider compares the selected provider in adjacent field-visible
+ * revisions at read time. Its reference labels require organisation scope.
  * Existing responsibility, person, team and status entries are unchanged.
  * category (field_category) and photos (field_request_media) use before/after
  * lists of {id: string, label: string}. Photos contain the full media ID sets;
@@ -209,8 +213,7 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
    *   capped at MAX_REVISIONS.
    */
   protected function buildRevisionItems(NodeInterface $entity): array {
-    // Read metadata first, cap the candidate list, then batch-load only those
-    // revisions to apply historical field scope before exposing any log data.
+    // Load up to one preceding revision as the oldest row's comparison base.
     $rows = $this->database->select('node_revision', 'nr')
       ->fields('nr', ['vid', 'revision_uid', 'revision_timestamp', 'revision_log'])
       ->condition('nr.nid', $entity->id())
@@ -220,8 +223,10 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
 
     $total = count($rows);
     $truncated = FALSE;
+    $preceding_vid = NULL;
     if ($total > static::MAX_REVISIONS) {
       $truncated = TRUE;
+      $preceding_vid = (int) $rows[$total - static::MAX_REVISIONS - 1]->vid;
       // Keep the MAX_REVISIONS most-recent, preserving oldest->newest order.
       $rows = array_slice($rows, -static::MAX_REVISIONS);
       // No silent cap: surface it in the operator log so a request with an
@@ -240,12 +245,33 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
     if (!$storage instanceof RevisionableStorageInterface) {
       throw new AccessDeniedHttpException('Revision-aware report storage is required.');
     }
-    $revisions = $rows !== [] ? $storage->loadMultipleRevisions(array_map(static fn($row): int => (int) $row->vid, $rows)) : [];
-    $rows = array_values(array_filter($rows, function ($row) use ($revisions): bool {
-      $revision = $revisions[(int) $row->vid] ?? NULL;
-      return $revision instanceof NodeInterface && $revision->hasField('field_assignee')
-        && $revision->get('field_assignee')->access('view', $this->currentUser, TRUE)->isAllowed();
-    }));
+    $vids = array_map(static fn($row): int => (int) $row->vid, $rows);
+    if ($preceding_vid !== NULL) {
+      array_unshift($vids, $preceding_vid);
+    }
+    $revisions = $vids ? $storage->loadMultipleRevisions($vids) : [];
+    $visible = array_filter($revisions, fn($revision): bool => $revision instanceof NodeInterface
+      && $revision->hasField('field_assignee')
+      && $revision->get('field_assignee')->access('view', $this->currentUser, TRUE)->isAllowed());
+    $entries = [];
+    foreach ($rows as $row) {
+      $vid = (int) $row->vid;
+      $entry = RevisionLog::decode((string) ($row->revision_log ?? ''));
+      if ($entry !== NULL && isset($visible[$vid])) {
+        $entries[$vid] = $this->filterEntry($entry, $entity, $visible[$vid]);
+        // Compare consecutive stored versions, including those saved before
+        // the timeline supported providers. Never bridge a hidden revision.
+        $has_baseline = isset($visible[$preceding_vid]) || ($preceding_vid === NULL && $entry['action'] === 'created');
+        if ($has_baseline) {
+          $change = $this->providerChange($entity, $visible[$vid], $visible[$preceding_vid] ?? NULL);
+          if ($change !== NULL) {
+            $entries[$vid]['changes'][] = $change;
+          }
+        }
+      }
+      $preceding_vid = $vid;
+    }
+    $rows = array_filter($rows, static fn($row): bool => isset($visible[(int) $row->vid]));
 
     // Resolve author display labels in ONE batch load of the distinct revision
     // users (never the raw account entity, mirroring the revision_uid
@@ -262,14 +288,7 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
 
     $resource_type = $this->buildResourceType();
     $items = [];
-    $entries = [];
-    foreach ($rows as $row) {
-      $entry = RevisionLog::decode((string) ($row->revision_log ?? ''));
-      if ($entry !== NULL) {
-        $entries[(int) $row->vid] = $this->filterEntry($entry, $entity, $revisions[(int) $row->vid]);
-      }
-    }
-    $reference_labels = $this->referenceLabels($entries);
+    $reference_labels = $this->referenceLabels($entries, $entity);
     foreach ($rows as $row) {
       $vid = (int) $row->vid;
       $author_uid = (int) $row->revision_uid;
@@ -384,12 +403,35 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
   }
 
   /**
+   * Reads the single provider selection from two field-visible revisions.
+   */
+  private function providerChange(NodeInterface $current, NodeInterface $revision, ?NodeInterface $previous): ?array {
+    $field = 'field_service_provider';
+    foreach ([$current, $revision, $previous] as $node) {
+      if ($node !== NULL && (!$node->hasField($field) || !$node->get($field)->access('view', $this->currentUser, TRUE)->isAllowed())) {
+        return NULL;
+      }
+    }
+    $before = $previous?->get($field)->getValue()[0]['target_id'] ?? NULL;
+    $after = $revision->get($field)->getValue()[0]['target_id'] ?? NULL;
+    if ((string) $before === (string) $after) {
+      return NULL;
+    }
+    return [
+      'field' => 'service_provider',
+      'before' => $before === NULL ? [] : [['id' => (string) $before]],
+      'after' => $after === NULL ? [] : [['id' => (string) $after]],
+    ];
+  }
+
+  /**
    * Resolves accessible current labels in batches, never stores them in logs.
    */
-  private function referenceLabels(array $entries): array {
+  private function referenceLabels(array $entries, NodeInterface $request): array {
     $types = [
       'responsibility' => 'group', 'person' => 'user', 'team' => 'group',
       'status' => 'taxonomy_term', 'category' => 'taxonomy_term', 'photos' => 'media',
+      'service_provider' => 'taxonomy_term',
     ];
     $ids = [];
     foreach ($entries as $entry) {
@@ -410,6 +452,12 @@ class ServiceRequestVersionHistory extends ResourceBase implements ContainerInje
           $reference = $reference->getTranslation($langcode);
         }
         foreach ($types as $concept => $entity_type) {
+          if ($concept === 'service_provider' && (!$reference instanceof TermInterface
+            || $reference->bundle() !== 'service_provider'
+            || !class_exists(ServiceProviderOrganisationScopeHelper::class)
+            || !ServiceProviderOrganisationScopeHelper::providerMatchesRequest($reference, $request))) {
+            continue;
+          }
           if ($entity_type === $type) {
             $labels[$concept][(string) $reference->id()] = (string) $reference->label();
           }
