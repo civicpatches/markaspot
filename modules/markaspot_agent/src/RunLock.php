@@ -23,6 +23,11 @@ final class RunLock {
   private static ?int $attempt = NULL;
 
   /**
+   * The Fiber that entered the attempt, or NULL for the main context.
+   */
+  private static ?\Fiber $owner = NULL;
+
+  /**
    * The tool currently executing, if any.
    */
   private static ToolName $tool = ToolName::Unknown;
@@ -30,7 +35,7 @@ final class RunLock {
   /**
    * Refusals waiting for the rejected operation's transaction to unwind.
    *
-   * @var list<\Drupal\markaspot_agent\Enum\ToolName>
+   * @var array<int, list<\Drupal\markaspot_agent\Enum\ToolName>>
    */
   private static array $refusals = [];
 
@@ -45,8 +50,9 @@ final class RunLock {
   /**
    * Runs an active attempt and flushes its refusals before it can be ended.
    *
-   * The caller must start the attempt first and finish it after this returns
-   * or throws. Enter and exit with no open database transaction.
+   * Start the attempt first. Enter and exit with no open database
+   * transaction. If flushing fails, retry flushRefusals() before finishing
+   * the attempt.
    *
    * @param int $attempt
    *   The open work-log attempt ID.
@@ -63,16 +69,27 @@ final class RunLock {
       throw new \LogicException('The run lock requires an independent attempt.');
     }
     self::$attempt = $attempt;
+    self::$owner = \Fiber::getCurrent();
     try {
       return $run();
     }
     finally {
-      $refusals = self::$refusals;
       self::$attempt = NULL;
-      self::$refusals = [];
-      if ($refusals !== []) {
-        $this->records->recordRunLockRefusals($attempt, $refusals);
-      }
+      self::$owner = NULL;
+      $this->flushRefusals($attempt);
+    }
+  }
+
+  /**
+   * Flushes an attempt's refusals after its operation transactions unwind.
+   */
+  public function flushRefusals(int $attempt): void {
+    if (self::$attempt === $attempt) {
+      throw new \LogicException('Release the run lock before flushing refusals.');
+    }
+    if (isset(self::$refusals[$attempt])) {
+      $this->records->recordRunLockRefusals($attempt, self::$refusals[$attempt]);
+      unset(self::$refusals[$attempt]);
     }
   }
 
@@ -90,8 +107,8 @@ final class RunLock {
    * @template T
    */
   public function duringTool(ToolName $tool, callable $call): mixed {
-    if (self::$attempt === NULL) {
-      throw new \LogicException('No attempt holds the run lock.');
+    if (self::$attempt === NULL || self::$owner !== \Fiber::getCurrent()) {
+      throw new \LogicException('The current execution context does not hold the run lock.');
     }
     $previous = self::$tool;
     self::$tool = $tool;
@@ -110,7 +127,7 @@ final class RunLock {
     if (self::$attempt === NULL) {
       return FALSE;
     }
-    self::$refusals[] = self::$tool;
+    self::$refusals[self::$attempt][] = self::$tool;
     return TRUE;
   }
 

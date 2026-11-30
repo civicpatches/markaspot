@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Entity\EntityStorageException;
+use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Exception\RunLockRefusedException;
 use Drupal\markaspot_agent\RunLock;
 use Drupal\system\Entity\Action;
@@ -89,6 +90,87 @@ final class AgentGuardOrderingKernelTest extends AgentGuardTestBase {
     $this->assertSame('Ordinary save after refusal', $this->stored($report)->get('body')->value);
     $action->delete();
     $this->assertNull(Action::load('guard_fixture'));
+  }
+
+  /**
+   * A failed flush can be retried after the outer transaction rolls back.
+   */
+  public function testRefusalsSurviveFailedFlush(): void {
+    $report = $this->newReport();
+    $report->save();
+    $attempt = $this->startAttempt($report);
+    $runLock = $this->container->get(RunLock::class);
+    $transaction = NULL;
+    try {
+      $runLock->during($attempt, function () use ($report, &$transaction): void {
+        $transaction = $this->database->startTransaction();
+        try {
+          $report->set('body', ['value' => 'Refused save', 'format' => 'plain_text'])->save();
+          $this->fail('The guarded save should have thrown.');
+        }
+        catch (EntityStorageException $exception) {
+          $this->assertInstanceOf(RunLockRefusedException::class, $exception->getPrevious());
+        }
+      });
+      $this->fail('Flushing inside the open operation transaction should have thrown.');
+    }
+    catch (\LogicException $exception) {
+      $this->assertSame('Run lock refusals must be written outside the operation transaction.', $exception->getMessage());
+      $this->assertSame([], $this->toolRows($attempt));
+    }
+    finally {
+      $transaction?->rollBack();
+    }
+
+    $this->assertFalse($this->database->inTransaction());
+    $stored = $this->stored($report);
+    $stored->set('body', ['value' => 'Ordinary save after failed flush', 'format' => 'plain_text'])->save();
+    $this->assertSame('Ordinary save after failed flush', $this->stored($report)->get('body')->value);
+    $runLock->flushRefusals($attempt);
+    $runLock->flushRefusals($attempt);
+    $this->assertSame(['run_lock'], array_column($this->toolRows($attempt), 'refusal_code'));
+    $this->assertTrue($this->records->finishAttempt($attempt, 0, 0, 0));
+  }
+
+  /**
+   * Nested attempts and tool calls from another Fiber cannot enter the guard.
+   */
+  public function testOnlyTheOwnerMayEnterTools(): void {
+    $report = $this->newReport();
+    $report->save();
+    $attempt = $this->startAttempt($report);
+    $runLock = $this->container->get(RunLock::class);
+    $owner = new \Fiber(function () use ($attempt, $runLock): void {
+      $runLock->during($attempt, function () use ($attempt, $runLock): void {
+        $runLock->duringTool(ToolName::ReadReport, function () use ($attempt, $runLock): void {
+          try {
+            $runLock->during($attempt, fn () => $this->fail('The nested attempt should never run.'));
+            $this->fail('A nested attempt should have thrown.');
+          }
+          catch (\LogicException $exception) {
+            $this->assertSame('The run lock requires an independent attempt.', $exception->getMessage());
+          }
+          \Fiber::suspend();
+          $this->assertTrue($runLock->refuseIfHeld());
+        });
+      });
+    });
+    $owner->start();
+    $overlap = new \Fiber(function () use ($runLock): void {
+      try {
+        $runLock->duringTool(ToolName::ReadCategories, fn () => $this->fail('The overlapping tool should never run.'));
+        $this->fail('The overlapping tool entry should have thrown.');
+      }
+      catch (\LogicException $exception) {
+        $this->assertSame('The current execution context does not hold the run lock.', $exception->getMessage());
+      }
+    });
+    $overlap->start();
+    $this->assertTrue($overlap->isTerminated());
+    $owner->resume();
+    $this->assertTrue($owner->isTerminated());
+    $this->assertSame(['read_report'], array_column($this->toolRows($attempt), 'tool'));
+    $this->assertTrue($this->records->finishAttempt($attempt, 0, 0, 0));
   }
 
   /**
