@@ -254,6 +254,33 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
   }
 
   /**
+   * A valid general period continues to apply to categories with empty fields.
+   */
+  public function testLegacyRetentionMigrationPreservesGeneralPeriod(): void {
+    $category = $this->createCategory();
+    $node = $this->createRequest($category, 120);
+    $this->seedLegacyRetention($category, 30, 999);
+
+    self::assertSame(30, $this->archive->getArchiveRetention($node)['days']);
+    $result = (string) markaspot_archive_update_9004();
+    self::assertSame(30, $this->archive->getArchiveRetention($node)['days']);
+    self::assertTrue(Term::load($category->id())->get('field_archive_days')->isEmpty());
+    self::assertSame('Legacy archive periods not migrated: a general archive period of 30 days applies.', $result);
+  }
+
+  /**
+   * A general period stored as the string zero allows migration.
+   */
+  public function testLegacyRetentionMigrationWithZeroGeneralPeriod(): void {
+    $category = $this->createCategory();
+    $this->seedLegacyRetention($category, '0', 99);
+
+    markaspot_archive_update_9004();
+
+    self::assertSame(99, (int) Term::load($category->id())->get('field_archive_days')->value);
+  }
+
+  /**
    * The update migrates only valid legacy days for empty category fields.
    */
   public function testLegacyRetentionMigrationIsIdempotent(): void {
@@ -315,6 +342,19 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
 
     Vocabulary::load('service_category')->delete();
     self::assertStringContainsString('is missing', (string) markaspot_archive_update_9004());
+  }
+
+  /**
+   * Seeds stored config with a legacy map that no longer has a schema entry.
+   */
+  private function seedLegacyRetention(Term $category, int|string $default_days, int $legacy_days): void {
+    $storage = $this->container->get('config.storage');
+    $config = $storage->read('markaspot_archive.settings');
+    $config['default_days'] = $default_days;
+    $config['days'] = [$category->id() => $legacy_days];
+    $storage->write('markaspot_archive.settings', $config);
+    $this->container->get('config.factory')->reset('markaspot_archive.settings');
+    $this->container->get('module_handler')->loadInclude('markaspot_archive', 'install');
   }
 
   /**
