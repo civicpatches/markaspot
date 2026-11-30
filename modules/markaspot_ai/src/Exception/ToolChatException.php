@@ -14,6 +14,8 @@ namespace Drupal\markaspot_ai\Exception;
  *
  * Reasons:
  * - provider_unsupported: the resolved provider carries no tools here.
+ * - target_mismatch: the expected provider, model, host or API version is
+ *   missing or differs from the fresh resolution. No request was sent.
  * - sovereign_blocked: the sovereign-mode policy refused the model or address.
  * - key_missing: no key resolved; nothing was sent.
  * - key_invalid: the key holds a character outside printable ASCII.

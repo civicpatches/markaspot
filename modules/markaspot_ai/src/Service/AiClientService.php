@@ -247,6 +247,9 @@ class AiClientService {
    *     option is lower, so the limit sent can differ from the option.
    *   - 'temperature': Sent only when providers.<provider>.send_temperature
    *     allows it.
+   *   - 'expect_target': Expected provider, model, host and api_version from
+   *     toolChatTarget(). A difference throws 'target_mismatch' before
+   *     resolving credentials or sending a request.
    *
    * @return array
    *   - 'provider': The provider the request was sent to.
@@ -266,21 +269,22 @@ class AiClientService {
    */
   public function chatWithTools(array $messages, array $tools, array $options = []): array {
     $config = $this->getConfig();
-    $provider = SovereignPolicy::provider($config->get('default_provider') ?? 'openai');
-    if (!in_array($provider, ['openai', 'azure', 'ionos'], TRUE)) {
+    [$target, $endpoint] = $this->resolveToolChatTarget($config, $messages);
+    if (array_key_exists('expect_target', $options)) {
+      $expected = $options['expect_target'];
+      foreach (['provider', 'model', 'host', 'api_version'] as $field) {
+        if (!is_array($expected) || !array_key_exists($field, $expected) || $expected[$field] !== $target[$field]) {
+          throw new ToolChatException('target_mismatch');
+        }
+      }
+    }
+    if ($endpoint === NULL) {
       throw new ToolChatException('provider_unsupported');
     }
+    ['provider' => $provider, 'model' => $model, 'host' => $expected_host, 'api_version' => $api_version] = $target;
     $provider_config = $config->get("providers.{$provider}") ?? [];
-
-    try {
-      $model = $this->resolveChatModel(NULL, $provider, $messages);
-      if (SovereignPolicy::enforced()) {
-        $provider_config['auth_type'] = 'bearer';
-      }
-      $endpoint = $this->buildEndpoint($provider, $provider_config, $model, 'chat/completions');
-    }
-    catch (\RuntimeException) {
-      throw new ToolChatException('sovereign_blocked');
+    if (SovereignPolicy::enforced()) {
+      $provider_config['auth_type'] = 'bearer';
     }
 
     $key = $this->resolveApiKey($provider, $provider_config);
@@ -296,12 +300,9 @@ class AiClientService {
     }
     $headers = $this->buildAuthHeaders($provider_config['auth_type'] ?? 'bearer', $key);
 
-    $expected_host = strtolower((string) parse_url($endpoint, PHP_URL_HOST));
-    if ($expected_host === '') {
+    if ($expected_host === NULL) {
       throw new ToolChatException('host_mismatch');
     }
-    parse_str((string) parse_url($endpoint, PHP_URL_QUERY), $query);
-    $api_version = is_string($query['api-version'] ?? NULL) ? $query['api-version'] : NULL;
 
     $payload = [
       'model' => $model,
@@ -393,6 +394,72 @@ class AiClientService {
       'finish_reason' => is_string($decoded['choices'][0]['finish_reason'] ?? NULL) ? $decoded['choices'][0]['finish_reason'] : NULL,
       'usage' => $this->toolChatUsage($decoded['usage'] ?? NULL),
     ];
+  }
+
+  /**
+   * Resolves the current tool chat target without resolving credentials.
+   *
+   * @param array $messages
+   *   Messages for the planned call, including any images that affect model
+   *   selection in sovereign mode.
+   *
+   * @return array{provider: string, model: ?string, host: ?string,
+   *   api_version: ?string, supports_tools: bool}
+   *   The effective provider, model and lowercase endpoint host, the Azure
+   *   API version (otherwise NULL) and whether the provider carries tools.
+   *   An unsupported provider has no model, host or API version. An address
+   *   without a host returns NULL for the host.
+   *
+   * @throws \Drupal\markaspot_ai\Exception\ToolChatException
+   *   If sovereign policy blocks resolution.
+   */
+  public function toolChatTarget(array $messages = []): array {
+    [$target] = $this->resolveToolChatTarget($this->getConfig(), $messages);
+    return $target;
+  }
+
+  /**
+   * Resolves the target facts and the endpoint to use for the same request.
+   *
+   * @return array{array{provider: string, model: ?string, host: ?string,
+   *   api_version: ?string, supports_tools: bool}, ?string}
+   *   The public target facts and the internal endpoint, if supported.
+   */
+  private function resolveToolChatTarget(ImmutableConfig $config, array $messages): array {
+    $provider = SovereignPolicy::provider($config->get('default_provider') ?? 'openai');
+    $supports_tools = in_array($provider, ['openai', 'azure', 'ionos'], TRUE);
+    $model = $host = $api_version = $endpoint = NULL;
+    if ($supports_tools) {
+      try {
+        // In non-sovereign mode, use the same fallback as resolveChatModel()
+        // while reading only the model field from provider configuration.
+        $model = SovereignPolicy::enforced()
+          ? $this->resolveChatModel(NULL, $provider, $messages)
+          : ($config->get("providers.{$provider}.chat_model") ?: self::DEFAULT_CHAT_MODEL);
+        $endpoint = $this->buildEndpoint($provider, [
+          'api_url' => $config->get("providers.{$provider}.api_url"),
+          'api_version' => $config->get("providers.{$provider}.api_version"),
+        ], $model, 'chat/completions');
+      }
+      catch (\RuntimeException) {
+        throw new ToolChatException('sovereign_blocked');
+      }
+
+      $host = parse_url($endpoint, PHP_URL_HOST);
+      $host = is_string($host) && $host !== '' ? strtolower($host) : NULL;
+      if ($provider === 'azure') {
+        parse_str((string) parse_url($endpoint, PHP_URL_QUERY), $query);
+        $api_version = is_string($query['api-version'] ?? NULL) ? $query['api-version'] : NULL;
+      }
+    }
+
+    return [[
+      'provider' => $provider,
+      'model' => $model,
+      'host' => $host,
+      'api_version' => $api_version,
+      'supports_tools' => $supports_tools,
+    ], $endpoint];
   }
 
   /**
