@@ -66,10 +66,15 @@ final class ProposalStore {
   /**
    * Checks whether a retained decision blocks this target for the report.
    */
-  public function isTargetBlocked(int $nid, int $category): bool {
-    $block = $this->database->select('markaspot_agent_decision_block', 'decision')
-      ->fields('decision', ['category_id'])->condition('nid', $nid)->condition('category_id', $category)
-      ->range(0, 1)->execute()->fetchField();
+  public function isTargetBlocked(int $nid, int $category, string $capability = self::CATEGORY_CAPABILITY, bool $lock = FALSE): bool {
+    $blocks = $this->database->select('markaspot_agent_decision_block', 'decision');
+    $proposal = $blocks->innerJoin('markaspot_agent_proposal', 'proposal', 'proposal.id = decision.proposal_id');
+    $blocks->fields('decision', ['category_id'])->condition('decision.nid', $nid)
+      ->condition('decision.category_id', $category)->condition("$proposal.capability", $capability)->range(0, 1);
+    if ($lock) {
+      $blocks->forUpdate();
+    }
+    $block = $blocks->execute()->fetchField();
     if ($block !== FALSE) {
       return TRUE;
     }
@@ -80,14 +85,17 @@ final class ProposalStore {
       ->condition($query->andConditionGroup()->condition('end_kind', 'obsolete')->condition('end_cause', self::LATE_CATEGORY_CHANGE));
     $savedCategory = $query->orConditionGroup()->condition('source_category', $category)->condition('proposed_category', $category);
     $rejected = $query->andConditionGroup()->condition('end_kind', 'rejected')->condition('proposed_category', $category);
-    return (bool) $query->fields('proposal', ['id'])
+    $query->fields('proposal', ['id'])
       ->condition('nid', $nid)
+      ->condition('capability', $capability)
       ->isNull('end_actor')
       ->isNull('open_slot')
       ->condition($query->orConditionGroup()->condition($query->andConditionGroup()->condition($saved)->condition($savedCategory))->condition($rejected))
-      ->range(0, 1)
-      ->execute()
-      ->fetchField();
+      ->range(0, 1);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    return $query->execute()->fetchField() !== FALSE;
   }
 
   /**

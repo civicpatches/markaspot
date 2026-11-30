@@ -276,7 +276,7 @@ final class AgentHooks {
   }
 
   /**
-   * Finds one category transition in a contiguous default revision history.
+   * Attributes recovery only to a single newer, unambiguous default revision.
    *
    * @param \Drupal\node\NodeStorageInterface $storage
    *   The report storage.
@@ -286,7 +286,7 @@ final class AgentHooks {
    *   The proposal's original category and revision.
    *
    * @return array{?\Drupal\node\NodeInterface, ?\Drupal\node\NodeInterface}
-   *   The revisions immediately before and after the change, when known.
+   *   The source and saving revisions when they can be attributed.
    */
   private function categoryChangeRevisions(NodeStorageInterface $storage, NodeInterface $stored, array $proposal): array {
     $source = $proposal['source_revision'];
@@ -295,51 +295,31 @@ final class AgentHooks {
       return [NULL, NULL];
     }
 
-    $history = $this->database->select('node_revision', 'revision')
-      ->fields('revision', ['vid', 'revision_default'])
+    $history = $this->database->select('node_revision', 'revision');
+    $otherRevisions = $history->fields('revision', ['vid'])
       ->condition('nid', $stored->id())
-      ->orderBy('vid')
-      ->execute();
-    $expected = $source;
-    $previous = $before = $after = NULL;
-    foreach ($history as $row) {
-      $vid = (int) $row->vid;
-      if ($vid > $current) {
-        if ($row->revision_default) {
-          return [NULL, NULL];
-        }
-        continue;
-      }
-      // Drupal also marks promoted revisions as having been default. An older
-      // default with a different category could have been promoted later.
-      if ($vid < $source && !$row->revision_default) {
-        continue;
-      }
-      // A gap could hide a deleted revision. A pending revision in this range
-      // also prevents proving the order in which revisions became default.
-      if ($vid >= $source && ($vid !== $expected++ || !$row->revision_default)) {
-        return [NULL, NULL];
-      }
-      $revision = $vid === $current ? $stored : $storage->loadRevisionUnchanged($vid);
-      if (!$revision instanceof NodeInterface) {
-        return [NULL, NULL];
-      }
-      $category = $this->category($revision);
-      if ($vid <= $source && $category !== $proposal['source_category']) {
-        return [NULL, NULL];
-      }
-      if ($previous !== NULL && $this->category($previous) !== $category) {
-        if ($after !== NULL) {
-          return [NULL, NULL];
-        }
-        [$before, $after] = [$previous, $revision];
-      }
-      $previous = $revision;
-    }
-    if ($expected !== $current + 1) {
+      ->condition($history->orConditionGroup()->condition('vid', $source, '>')->condition('revision_default', 0))
+      ->range(0, 2)->execute()->fetchCol();
+    if (array_map('intval', $otherRevisions) !== [$current]) {
       return [NULL, NULL];
     }
-    return [$before, $after];
+
+    // A missing ID between the two revisions could be a deleted report
+    // revision. IDs of other reports do not count as newer revisions here.
+    if ($current > $source + 1) {
+      $intervening = $this->database->select('node_revision', 'revision')
+        ->condition('vid', [$source + 1, $current - 1], 'BETWEEN')
+        ->countQuery()->execute()->fetchField();
+      if ((int) $intervening !== $current - $source - 1) {
+        return [NULL, NULL];
+      }
+    }
+
+    $before = $storage->loadRevisionUnchanged($source);
+    if (!$before instanceof NodeInterface || $this->category($before) !== $proposal['source_category']) {
+      return [NULL, NULL];
+    }
+    return [$before, $stored];
   }
 
   /**

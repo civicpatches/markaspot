@@ -75,6 +75,12 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->assertFalse($store->isTargetBlocked($nid, (int) $this->target->id()));
     $stored = $this->assertStoredCategory($this->target);
     $this->assertSame('Fictional edited report text', $stored->get('body')->value);
+    $sourceRevision = (int) $this->proposalRow()['source_revision'];
+    $revisions = $this->database->select('node_revision', 'revision')
+      ->fields('revision', ['vid', 'revision_default'])->condition('nid', $nid)
+      ->orderBy('vid')->execute()->fetchAllKeyed();
+    $this->assertSame([$revision], array_map('intval', array_keys(array_filter($revisions, static fn ($vid): bool => $vid > $sourceRevision, ARRAY_FILTER_USE_KEY))));
+    $this->assertNotContains(0, array_map('intval', $revisions));
 
     $this->runCron();
     $this->assertLateEnd($revision, (int) $this->target->id());
@@ -93,9 +99,9 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * Later category-preserving saves leave the exact transition in history.
+   * Two newer revisions leave the saving revision unavailable.
    */
-  public function testLaterTextSaveRetainsTheDecidingRevision(): void {
+  public function testLaterTextSaveLeavesRevisionUnavailable(): void {
     $revision = $this->saveWithFailedEventInsert();
     $this->withCookieAccount(function (): void {
       $this->report->setNewRevision(TRUE);
@@ -106,7 +112,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->assertOpen();
 
     $this->runCron();
-    $this->assertLateEnd($revision, (int) $this->target->id());
+    $this->assertLateEnd(NULL, (int) $this->target->id());
   }
 
   /**
@@ -141,9 +147,9 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * Two failed writes with the same predecessor cannot attribute the second.
+   * Two failed writes with the same predecessor leave attribution unavailable.
    */
-  public function testFailedSavesWithSamePredecessorFindFirstTransition(): void {
+  public function testFailedSavesWithSamePredecessorLeaveRevisionUnavailable(): void {
     $original = clone $this->report;
     $second = clone $original;
     $second->setOriginal($original);
@@ -159,7 +165,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->assertGreaterThan((int) $this->report->getRevisionId(), (int) $second->getRevisionId());
     $this->assertOpen();
     $this->runCron();
-    $this->assertLateEnd((int) $this->report->getRevisionId(), (int) $this->target->id());
+    $this->assertLateEnd(NULL, (int) $this->target->id());
   }
 
   /**
@@ -192,7 +198,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * A text save after promotion cannot stand in for the older pending revision.
+   * Promoting an older revision in place leaves no newer saving revision.
    */
   public function testPromotedOlderPendingRevisionIsUnavailable(): void {
     $storage = $this->container->get('entity_type.manager')->getStorage('node');
@@ -217,10 +223,58 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->report->isDefaultRevision(TRUE);
     $this->assertSame($pendingRevision, $this->saveWithFailedEventInsert());
     $this->assertSame($pendingRevision, (int) $this->assertStoredCategory($this->target)->getRevisionId());
+    $this->runCron();
+    $this->assertLateEnd(NULL, (int) $this->target->id());
+  }
+
+  /**
+   * An outstanding pending revision makes even one newer save ambiguous.
+   */
+  public function testPendingRevisionMakesLaterSaveUnavailable(): void {
+    $pending = clone $this->report;
+    $pending->setNewRevision(TRUE);
+    $pending->isDefaultRevision(FALSE);
+    $pending->set('body', ['value' => 'Pending text', 'format' => 'plain_text'])->save();
+    $pendingRevision = (int) $pending->getRevisionId();
+    $this->report->setNewRevision(TRUE);
+    $this->report->save();
+    $sourceRevision = (int) $this->report->getRevisionId();
+    $this->assertGreaterThan($pendingRevision, $sourceRevision);
+    $this->database->update('markaspot_agent_proposal')->fields(['source_revision' => $sourceRevision])
+      ->condition('id', $this->proposal)->execute();
+
+    $this->saveWithFailedEventInsert();
+    $this->runCron();
+    $this->assertLateEnd(NULL, (int) $this->target->id());
+  }
+
+  /**
+   * A post-proposal pending revision can be promoted after the missed save.
+   */
+  public function testPromotionAfterFailedSaveAndTextEditLeaveRevisionUnavailable(): void {
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $sourceRevision = (int) $this->report->getRevisionId();
+    $pending = clone $this->report;
+    $pending->setNewRevision(TRUE);
+    $pending->isDefaultRevision(FALSE);
+    $pending->set('field_category', $this->target->id())->save();
+    $pendingRevision = (int) $pending->getRevisionId();
+    $this->assertFalse($pending->isDefaultRevision());
+    $this->assertGreaterThan($sourceRevision, $pendingRevision);
+
+    $savingRevision = $this->saveWithFailedEventInsert();
+    $this->assertGreaterThan($pendingRevision, $savingRevision);
+    $this->report = $storage->loadRevision($pendingRevision);
+    $this->overwriteRevision = TRUE;
+    $this->report->isDefaultRevision(TRUE);
+    $this->report->save();
+    $this->assertSame($pendingRevision, (int) $this->assertStoredCategory($this->target)->getRevisionId());
+
     $this->overwriteRevision = FALSE;
     $this->report->setNewRevision(TRUE);
     $this->report->set('body', ['value' => 'Text after promotion', 'format' => 'plain_text'])->save();
-    $this->assertGreaterThan($sourceRevision, (int) $this->report->getRevisionId());
+    $this->assertGreaterThan($savingRevision, (int) $this->report->getRevisionId());
+    $this->assertOpen();
 
     $this->runCron();
     $this->assertLateEnd(NULL, (int) $this->target->id());

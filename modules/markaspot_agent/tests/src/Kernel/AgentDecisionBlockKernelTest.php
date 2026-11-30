@@ -59,8 +59,12 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
       $report = 101 + $index;
       $check = $this->records->createCheck($this->input(report: $report));
       $proposal = $this->openProposal($check);
-      $oldCity = $cause === Cause::DifferentCity ? new ValueSnapshot((int) $this->city->id(), 'Old city at save') : NULL;
-      $this->assertTrue($this->records->decideProposal($proposal, $end, $actor, [8], $cause, $after, $revision, $offices, $oldCity));
+      $before = match ($cause) {
+        Cause::DifferentCity => new ValueSnapshot((int) $this->city->id(), 'Old city at save'),
+        Cause::LateCategoryChange, Cause::AutomaticCategoryChange => new ValueSnapshot($source, 'Paving at save'),
+        default => $actor === $person && $after !== NULL ? new ValueSnapshot($source, 'Paving at save') : NULL,
+      };
+      $this->assertTrue($this->records->decideProposal($proposal, $end, $actor, [8], $cause, $after, $revision, $offices, $before));
       $stored = $this->database->select('markaspot_agent_decision_block', 'block')
         ->fields('block', ['category_id'])->condition('proposal_id', $proposal)->orderBy('category_id')->execute()->fetchCol();
       $this->assertSame($expected, array_map('intval', $stored), $end->name);
@@ -89,16 +93,17 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
 
     $fixtureTime = $this->createStub(TimeInterface::class);
     $fixtureTime->method('getCurrentTime')->willReturn(1700000000);
-    $store = new AgentRecords($this->database, $fixtureTime, new EventStore($this->database, $fixtureTime));
+    $store = new AgentRecords($this->database, $fixtureTime, new EventStore($this->database, $fixtureTime), new ProposalStore($this->database, $fixtureTime));
     $check = $store->createCheck($this->input(report: $report, text: 'Original text', revision: $oldRevision));
     $proposal = $store->openProposal(
       $check, new ValueSnapshot((int) $this->source->id(), 'Paving at capture'),
-      new ValueSnapshot((int) $this->target->id(), 'Trees at capture'), 'Fictional reasoning.',
+      new ValueSnapshot((int) $this->target->id(), 'Trees at capture'), [8, 9], 'Fictional reasoning.',
     );
     $this->assertNotNull($proposal);
     $this->assertTrue($store->decideProposal(
       $proposal, ProposalEnd::SetManually, $this->person(), [8],
       after: new ValueSnapshot((int) $this->third->id(), 'Third category at save'), revision: $oldRevision + 1, officesAfter: [9],
+      before: new ValueSnapshot((int) $this->source->id(), 'Paving at save'),
     ));
     $this->report->set('field_category', $this->third->id())->save();
     $this->report->set('body', ['value' => 'New report text', 'format' => 'plain_text'])->save();

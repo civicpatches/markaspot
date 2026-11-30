@@ -66,7 +66,7 @@ abstract class AgentRecordTestBase extends AgentReportTestBase {
   protected function openProposal(int $check, ?string $reasoning = NULL): int {
     $proposal = $this->records->openProposal(
       $check, new ValueSnapshot((int) $this->source->id(), 'Paving at capture'),
-      new ValueSnapshot((int) $this->target->id(), 'Trees at capture'), $reasoning,
+      new ValueSnapshot((int) $this->target->id(), 'Trees at capture'), [8, 9], $reasoning,
     );
     $this->assertNotNull($proposal);
     return $proposal;

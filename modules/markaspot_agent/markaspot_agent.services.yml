@@ -16,7 +16,7 @@ services:
     arguments: ['@database', '@datetime.time']
 
   Drupal\markaspot_agent\AgentRecords:
-    arguments: ['@database', '@datetime.time', '@Drupal\markaspot_agent\EventStore']
+    arguments: ['@database', '@datetime.time', '@Drupal\markaspot_agent\EventStore', '@Drupal\markaspot_agent\ProposalStore']
 
   Drupal\markaspot_agent\Hook\AgentHooks:
     arguments: ['@entity_type.manager', '@database', '@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@logger.channel.markaspot_agent']

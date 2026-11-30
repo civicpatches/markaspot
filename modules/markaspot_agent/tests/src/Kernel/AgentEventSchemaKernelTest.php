@@ -32,6 +32,7 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
   public function testEveryEventKindStoresItsRequiredFacts(): void {
     $store = $this->container->get(EventStore::class);
     $person = $this->person();
+    $cityPerson = new EventActor(ActorKind::Person, 18, Affiliation::Editorial);
     $system = new EventActor(ActorKind::System, path: SystemPath::Cron);
     $operator = new EventActor(ActorKind::Operator);
     $old = new ValueSnapshot(21, 'Fixture source');
@@ -48,8 +49,8 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
       'seenRevision' => 101,
     ] + $report;
     $agent = ['actor' => new EventActor(ActorKind::Agent)] + $check;
-    $decision = ['proposal' => 3, 'before' => $old, 'after' => $old] + $report;
-    $save = ['savingRevision' => 102, 'officesAfter' => [9], 'after' => $new] + $decision;
+    $decision = ['proposal' => 3] + $report;
+    $save = ['savingRevision' => 102, 'officesAfter' => [9], 'before' => $old, 'after' => $new] + $decision;
     $fixtures = [
       'proposed' => ['proposal' => 3, 'before' => $old, 'after' => $new] + $agent,
       'matches' => $agent,
@@ -60,9 +61,9 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
       'rejected' => ['actor' => $person] + $decision,
       'rejection_undone' => ['actor' => $person] + $decision,
       'set_manually' => ['actor' => $person] + $save,
-      'started' => ['actor' => $person] + $down,
-      'stopped' => ['actor' => $person] + $up,
-      'resumed' => ['actor' => $person] + $down,
+      'started' => ['actor' => $cityPerson] + $down,
+      'stopped' => ['actor' => $cityPerson] + $up,
+      'resumed' => ['actor' => $cityPerson] + $down,
       'instruction_changed' => [
         'actor' => new EventActor(ActorKind::Person, 18, Affiliation::Editorial),
         'before' => new ValueSnapshot(6, '6'),
@@ -180,10 +181,10 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
     $schema = $this->database->schema();
     $this->assertTrue($schema->dropField('markaspot_agent_event', 'kind'));
     $writes = [
-      fn () => $this->records->recordCheckResult($check, CheckState::Matches),
+      fn () => $this->records->recordCheckResult($check, CheckState::Matches, [9]),
       fn () => $this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron),
       fn () => $this->records->openProposal(
-        $check, new ValueSnapshot((int) $this->source->id(), 'Paving'), new ValueSnapshot((int) $this->target->id(), 'Trees'),
+        $check, new ValueSnapshot((int) $this->source->id(), 'Paving'), new ValueSnapshot((int) $this->target->id(), 'Trees'), [9],
       ),
     ];
     foreach ($writes as $write) {
@@ -203,7 +204,7 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
       'length' => 48,
       'not null' => TRUE,
     ]);
-    $this->assertTrue($this->records->recordCheckResult($check, CheckState::Matches));
+    $this->assertTrue($this->records->recordCheckResult($check, CheckState::Matches, [9]));
     $this->assertTrue($this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron));
     $this->assertSame(['matches', 'superseded'], array_column($this->events(), 'kind'));
     $this->assertSame('matches', $this->stored('markaspot_agent_check', $check)['result']);
@@ -232,6 +233,91 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
   }
 
   /**
+   * Refuses otherwise complete events carrying facts for other kinds.
+   */
+  public function testInapplicableEventFieldsAreRefused(): void {
+    $store = $this->container->get(EventStore::class);
+    $report = [
+      'city' => 4, 'capability' => 'category', 'report' => 10,
+      'check' => 12, 'officesBefore' => [8], 'model' => $this->model(),
+    ];
+    $matches = [
+      'kind' => EventKind::Matches, 'actor' => new EventActor(ActorKind::Agent),
+      'trigger' => CheckTrigger::Published, 'seenRevision' => 20,
+    ] + $report;
+    $rejected = ['kind' => EventKind::Rejected, 'actor' => $this->person(), 'proposal' => 13] + $report;
+    $stopped = [
+      'kind' => EventKind::Stopped, 'actor' => new EventActor(ActorKind::Person, 18, Affiliation::Editorial),
+      'city' => 4, 'capability' => 'category', 'before' => new ValueSnapshot(0, 'aus'), 'after' => new ValueSnapshot(1, 'an'),
+    ];
+    $sentence = new ValueSnapshot(21, 'A fictional sentence copied from the report.');
+    foreach ([
+      ['after' => $sentence] + $matches,
+      ['before' => $sentence] + $matches,
+      ['proposal' => 13] + $matches,
+      ['savingRevision' => 21, 'officesAfter' => [9]] + $matches,
+      ['trigger' => CheckTrigger::Published] + $rejected,
+      ['after' => $sentence] + $rejected,
+      ['savingRevision' => 21, 'officesAfter' => [9]] + $rejected,
+      ['kind' => EventKind::Withdrawn, 'actor' => new EventActor(ActorKind::System, path: SystemPath::Cron),
+        'cause' => Cause::TargetUnavailable, 'savingRevision' => 21, 'officesAfter' => [9]] + $rejected,
+      ['model' => $this->model()] + $stopped,
+      ['actor' => $this->person()] + $stopped,
+    ] as $facts) {
+      try {
+        $store->append(...$facts);
+        $this->fail('Inapplicable event facts must not be written.');
+      }
+      catch (\InvalidArgumentException) {
+        $this->assertSame([], $this->events());
+      }
+    }
+  }
+
+  /**
+   * Result and decision events retain the facts at their own event times.
+   */
+  public function testEventTimeFactsDoNotRewriteOpeningSnapshots(): void {
+    $check = $this->records->createCheck($this->input());
+    $this->assertTrue($this->records->recordCheckResult($check, CheckState::Matches, [10]));
+    $this->assertSame('[8,9]', $this->stored('markaspot_agent_check', $check)['offices']);
+    $this->assertSame('[10]', $this->events()[0]['offices_before']);
+
+    $check = $this->records->createCheck($this->input());
+    $source = (int) $this->source->id();
+    $target = (int) $this->target->id();
+    $proposal = $this->records->openProposal(
+      $check, new ValueSnapshot($source, 'Paving at opening'), new ValueSnapshot($target, 'Trees at opening'), [11],
+    );
+    $this->assertNotNull($proposal);
+    $this->source->setName('Paving at decision')->save();
+    $this->target->setName('Trees at decision')->save();
+    $this->assertTrue($this->records->decideProposal(
+      $proposal, ProposalEnd::Accepted, $this->person(), [12],
+      after: new ValueSnapshot($target, $this->target->getName()), revision: 124, officesAfter: [13],
+      before: new ValueSnapshot($source, $this->source->getName()),
+    ));
+    $this->source->setName('Paving after decision')->save();
+    $this->target->setName('Trees after decision')->save();
+
+    $row = $this->stored('markaspot_agent_proposal', $proposal);
+    $this->assertSame('Paving at opening', $row['source_category_name']);
+    $this->assertSame('Trees at opening', $row['proposed_category_name']);
+    $this->assertSame('[8,9]', $row['offices']);
+    $this->assertSame('Trees at decision', $row['chosen_category_name']);
+    [, $opening, $decision] = $this->events();
+    $this->assertSame('[11]', $opening['offices_before']);
+    $this->assertSame('Paving at opening', $opening['value_before_name']);
+    $this->assertSame('Trees at opening', $opening['value_after_name']);
+    $this->assertSame($source, (int) $decision['category_before']);
+    $this->assertSame($target, (int) $decision['category_after']);
+    $this->assertSame('Paving at decision', $decision['value_before_name']);
+    $this->assertSame('Trees at decision', $decision['value_after_name']);
+    $this->assertSame('[12]', $decision['offices_before']);
+    $this->assertSame('[13]', $decision['offices_after']);
+  }
+
+  /**
    * Derived sentences stay outside events and the account can be erased alone.
    */
   public function testEventExcludesDerivedTextAndKeepsErasableAccountSeparate(): void {
@@ -242,7 +328,7 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
     $proposal = $this->openProposal($check, $reasoning);
     $this->assertTrue($this->records->decideProposal($proposal, ProposalEnd::Rejected, $this->person(), [8]));
     $next = $this->records->createCheck($this->input(text: $reportBody));
-    $this->assertTrue($this->records->recordCheckResult($next, CheckState::NoTarget, sentence: $sentence));
+    $this->assertTrue($this->records->recordCheckResult($next, CheckState::NoTarget, [9], sentence: $sentence));
     $events = $this->events();
     $this->assertCount(3, $events);
     $eventData = json_encode($events, JSON_THROW_ON_ERROR);

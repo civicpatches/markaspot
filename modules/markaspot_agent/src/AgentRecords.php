@@ -33,6 +33,7 @@ final class AgentRecords {
     private readonly Connection $database,
     private readonly TimeInterface $time,
     private readonly EventStore $events,
+    private readonly ProposalStore $proposals,
   ) {}
 
   /**
@@ -101,18 +102,29 @@ final class AgentRecords {
 
   /**
    * Stores one terminal result and its event. True means this write won.
+   *
+   * @param int $check
+   *   The check receiving the result.
+   * @param \Drupal\markaspot_agent\Enum\CheckState $result
+   *   The terminal result.
+   * @param list<int> $offices
+   *   The report offices at result time, in field order.
+   * @param \Drupal\markaspot_agent\Enum\Cause|null $reason
+   *   The result cause, where applicable.
+   * @param string|null $sentence
+   *   The result sentence kept on the check only.
    */
-  public function recordCheckResult(int $check, CheckState $result, ?Cause $reason = NULL, ?string $sentence = NULL): bool {
+  public function recordCheckResult(int $check, CheckState $result, array $offices, ?Cause $reason = NULL, ?string $sentence = NULL): bool {
     if ($result === CheckState::ProposalOpen || !$result->allowsReason($reason)
       || ($sentence !== NULL && !in_array($result, [CheckState::Matches, CheckState::NoTarget], TRUE))) {
       throw new \InvalidArgumentException('Invalid check result.');
     }
-    return $this->atomic(function () use ($check, $result, $reason, $sentence): bool {
+    return $this->atomic(function () use ($check, $result, $offices, $reason, $sentence): bool {
       $time = $this->time->getCurrentTime();
       if (!$this->writeResult($check, $result, $time, $reason, $sentence)) {
         return FALSE;
       }
-      $this->writeCheckEvent($this->loadRow('markaspot_agent_check', $check), EventKind::from($result->value), $time, $reason);
+      $this->writeCheckEvent($this->loadRow('markaspot_agent_check', $check), EventKind::from($result->value), $time, $reason, officesBefore: $offices);
       return TRUE;
     });
   }
@@ -223,18 +235,34 @@ final class AgentRecords {
    * Atomically opens one proposal and records the check result and event.
    *
    * Source and target are product snapshots and reasoning is already masked.
-   * A finished check returns NULL. An occupied proposal slot rejects the write.
+   * A finished check or blocked target returns NULL. An occupied proposal
+   * slot rejects the write.
+   *
+   * @param int $check
+   *   The check that produced the proposal.
+   * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $source
+   *   The category the check evaluated, when present.
+   * @param \Drupal\markaspot_agent\Record\ValueSnapshot $target
+   *   The proposed category.
+   * @param list<int> $offices
+   *   The report offices at result time, in field order.
+   * @param string|null $reasoning
+   *   The masked proposal reasoning.
    */
-  public function openProposal(int $check, ?ValueSnapshot $source, ValueSnapshot $target, ?string $reasoning = NULL): ?int {
+  public function openProposal(int $check, ?ValueSnapshot $source, ValueSnapshot $target, array $offices, ?string $reasoning = NULL): ?int {
     if ($target->id <= 0 || $source?->id === $target->id || ($reasoning !== NULL && mb_strlen($reasoning) > 200)) {
       throw new \InvalidArgumentException('Invalid proposal snapshot.');
     }
-    return $this->atomic(function () use ($check, $source, $target, $reasoning): ?int {
+    return $this->atomic(function () use ($check, $source, $target, $offices, $reasoning): ?int {
+      $row = $this->loadRow('markaspot_agent_check', $check);
+      $this->lockReport((int) $row['nid']);
+      if ($this->proposals->isTargetBlocked((int) $row['nid'], $target->id, $row['capability'], lock: TRUE)) {
+        return NULL;
+      }
       $time = $this->time->getCurrentTime();
       if (!$this->writeResult($check, CheckState::ProposalOpen, $time)) {
         return NULL;
       }
-      $row = $this->loadRow('markaspot_agent_check', $check);
       if ($source?->id !== (isset($row['seen_category']) ? (int) $row['seen_category'] : NULL)) {
         throw new \InvalidArgumentException('The source category differs from the check input.');
       }
@@ -253,7 +281,7 @@ final class AgentRecords {
         'reasoning' => $reasoning,
         'created_at' => $time,
       ] + $this->model($row)->fields())->execute();
-      $this->writeCheckEvent($row, EventKind::Proposed, $time, proposal: $proposal, before: $source, after: $target);
+      $this->writeCheckEvent($row, EventKind::Proposed, $time, proposal: $proposal, before: $source, after: $target, officesBefore: $offices);
       return $proposal;
     });
   }
@@ -278,7 +306,7 @@ final class AgentRecords {
    * @param list<int>|null $officesAfter
    *   The stored offices after a save, if applicable.
    * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $before
-   *   An old value for a non-category change, otherwise the stored source.
+   *   The old value at decision time, when a value changed.
    */
   public function decideProposal(
     int $proposal,
@@ -292,6 +320,7 @@ final class AgentRecords {
     ?ValueSnapshot $before = NULL,
   ): bool {
     return $this->atomic(function () use ($proposal, $end, $actor, $officesBefore, $cause, $after, $revision, $officesAfter, $before): bool {
+      $this->lockReport((int) $this->loadRow('markaspot_agent_proposal', $proposal)['nid']);
       $row = $this->loadRow('markaspot_agent_proposal', $proposal, lock: TRUE);
       if ($row['open_slot'] === NULL) {
         return FALSE;
@@ -300,10 +329,11 @@ final class AgentRecords {
         throw new \LogicException('A check snapshot is required to decide a proposal.');
       }
       $target = (int) $row['proposed_category'];
-      $source = $row['source_category'] === NULL ? NULL : new ValueSnapshot((int) $row['source_category'], $row['source_category_name']);
+      $source = isset($row['source_category']) ? (int) $row['source_category'] : NULL;
       $humanSave = $end === ProposalEnd::Accepted || $end === ProposalEnd::SetManually;
       $categoryChanged = $humanSave || in_array($cause, [Cause::AutomaticCategoryChange, Cause::LateCategoryChange], TRUE);
-      if (($categoryChanged && ($before !== NULL || $after?->id === 0 || $source?->id === $after?->id))
+      if (($categoryChanged && ($before?->id !== $source || $after?->id === 0 || $source === $after?->id))
+        || ($cause === Cause::DifferentCity && $before?->id !== (int) $row['root_jurisdiction'])
         || ($end === ProposalEnd::Accepted && $after?->id !== $target)
         || ($end === ProposalEnd::SetManually && $after?->id === $target)) {
         throw new \InvalidArgumentException('Invalid decided category.');
@@ -328,13 +358,12 @@ final class AgentRecords {
       $this->events->append(
         EventKind::from($end->value), $actor, (int) $row['root_jurisdiction'], $row['capability'],
         report: (int) $row['nid'], check: (int) $row['check_id'], proposal: $proposal,
-        savingRevision: $revision, before: $before ?? $source,
-        after: $categoryChanged ? $after : ($after ?? $before ?? $source), cause: $cause,
+        savingRevision: $revision, before: $before, after: $after, cause: $cause,
         officesBefore: $officesBefore, officesAfter: $officesAfter, model: $this->model($row), recordedAt: $time,
       );
 
       $blocked = match (TRUE) {
-        $humanSave, $cause === Cause::LateCategoryChange => array_unique([$target, $source?->id]),
+        $humanSave, $cause === Cause::LateCategoryChange => array_unique([$target, $source]),
         $end === ProposalEnd::Rejected => [$target],
         default => [],
       };
@@ -421,6 +450,8 @@ final class AgentRecords {
    *   The saving revision for a supersession triggered by a save.
    * @param list<int>|null $officesAfter
    *   The offices after the save, if applicable.
+   * @param list<int>|null $officesBefore
+   *   The offices at the time of the check result.
    */
   private function writeCheckEvent(
     array $row,
@@ -433,6 +464,7 @@ final class AgentRecords {
     ?ValueSnapshot $after = NULL,
     ?int $revision = NULL,
     ?array $officesAfter = NULL,
+    ?array $officesBefore = NULL,
   ): void {
     $this->events->append(
       $kind, new EventActor($path === NULL ? ActorKind::Agent : ActorKind::System, path: $path),
@@ -440,9 +472,17 @@ final class AgentRecords {
       proposal: $proposal, savingRevision: $revision, before: $before, after: $after, cause: $cause,
       trigger: CheckTrigger::from($row['trigger_code']), seenCategory: isset($row['seen_category']) ? (int) $row['seen_category'] : NULL,
       seenStatus: isset($row['seen_status']) ? (int) $row['seen_status'] : NULL, seenRevision: (int) $row['seen_revision'],
-      officesBefore: json_decode($row['offices'], TRUE, flags: JSON_THROW_ON_ERROR), officesAfter: $officesAfter,
+      officesBefore: $officesBefore ?? json_decode($row['offices'], TRUE, flags: JSON_THROW_ON_ERROR), officesAfter: $officesAfter,
       model: $this->model($row), recordedAt: $time,
     );
+  }
+
+  /**
+   * Serializes opens and decisions with each other and with report saves.
+   */
+  private function lockReport(int $report): void {
+    $this->database->select('node', 'report')->fields('report', ['nid'])
+      ->condition('nid', $report)->forUpdate()->execute()->fetchField();
   }
 
   /**

@@ -142,6 +142,10 @@ abstract class AgentReportTestBase extends KernelTestBase {
       'field_jurisdiction' => $this->city->id(),
     ]);
     $this->report->save();
+    // Group can create an additional revision while reconciling the insert.
+    $stored = $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($this->report->id());
+    $this->assertInstanceOf(NodeInterface::class, $stored);
+    $this->report = $stored;
     $this->proposal = (int) $this->database->insert('markaspot_agent_proposal')->fields([
       'nid' => $this->report->id(),
       'source_category' => $this->report->get('field_category')->target_id,

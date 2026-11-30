@@ -15,6 +15,7 @@ use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
 use Drupal\markaspot_agent\EventStore;
+use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -40,7 +41,7 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $connection = Database::getConnection('default', 'agent_record_other');
     $this->assertNotSame($this->database->getClientConnection(), $connection->getClientConnection());
     $time = $this->container->get('datetime.time');
-    $this->other = new AgentRecords($connection, $time, new EventStore($connection, $time));
+    $this->other = new AgentRecords($connection, $time, new EventStore($connection, $time), new ProposalStore($connection, $time));
   }
 
   /**
@@ -65,7 +66,7 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     }
     $this->assertGreaterThan($check, $this->other->createCheck($this->input(capability: 'another_capability')));
     $this->assertGreaterThan($check, $this->other->createCheck($this->input(report: 102)));
-    $this->assertTrue($this->records->recordCheckResult($check, CheckState::Matches));
+    $this->assertTrue($this->records->recordCheckResult($check, CheckState::Matches, [8]));
     $this->assertGreaterThan($check, $this->other->createCheck($this->input()));
   }
 
@@ -76,8 +77,8 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $input = $this->input();
     $check = $this->records->createCheck($input);
     $this->assertTrue($this->records->setCheckProgress($check, CheckState::Deferred, 2000000000, Cause::Retry));
-    $this->assertTrue($this->other->recordCheckResult($check, CheckState::NoTarget, sentence: 'Fictional result sentence.'));
-    $this->assertFalse($this->records->recordCheckResult($check, CheckState::Matches));
+    $this->assertTrue($this->other->recordCheckResult($check, CheckState::NoTarget, [8], sentence: 'Fictional result sentence.'));
+    $this->assertFalse($this->records->recordCheckResult($check, CheckState::Matches, [8]));
     $this->assertTrue($this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::Cron));
     $this->assertFalse($this->other->supersedeCheck($check, Cause::ReportClosed, SystemPath::Cron));
     $this->assertFalse($this->other->setCheckProgress($check, CheckState::Working));
@@ -109,7 +110,7 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $this->assertNull($old['pending_slot']);
     $this->assertNull($old['result']);
     $this->assertSame('text_changed', $old['superseded_cause']);
-    $this->assertFalse($this->records->recordCheckResult($first, CheckState::Matches));
+    $this->assertFalse($this->records->recordCheckResult($first, CheckState::Matches, [8]));
     $this->assertSame('waiting', $this->stored('markaspot_agent_check', $next)['state']);
     $this->assertCount(1, $this->events());
     $this->assertSame(125, (int) $this->events()[0]['revision_id']);
@@ -177,17 +178,22 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $first = $this->openProposal($this->records->createCheck($this->input()));
     $check = $this->other->createCheck($this->input());
     try {
-      $this->other->openProposal($check, new ValueSnapshot((int) $this->source->id(), 'Source'), new ValueSnapshot((int) $this->third->id(), 'Third'));
+      $this->other->openProposal($check, new ValueSnapshot((int) $this->source->id(), 'Source'), new ValueSnapshot((int) $this->third->id(), 'Third'), [8]);
       $this->fail('The second open proposal must be refused by the database.');
     }
     catch (IntegrityConstraintViolationException) {
       $this->assertNull($this->stored('markaspot_agent_check', $check)['result']);
       $this->assertCount(1, $this->events());
     }
+    $this->assertTrue($this->other->decideProposal($first, ProposalEnd::Rejected, $this->person(), [8]));
+    $source = new ValueSnapshot((int) $this->source->id(), 'Source');
+    $blocked = new ValueSnapshot((int) $this->target->id(), 'Blocked target');
+    $this->assertNull($this->other->openProposal($check, $source, $blocked, [8]));
+    $this->assertNull($this->stored('markaspot_agent_check', $check)['result']);
+    $this->assertSame(['proposed', 'rejected'], array_column($this->events(), 'kind'));
     $otherCapability = $this->other->createCheck($this->input(capability: 'another_capability'));
     $this->assertGreaterThan($first, $this->openProposal($otherCapability));
-    $this->assertTrue($this->other->decideProposal($first, ProposalEnd::Rejected, $this->person(), [8]));
-    $this->assertGreaterThan($first, $this->openProposal($check));
+    $this->assertGreaterThan($first, $this->records->openProposal($check, $source, new ValueSnapshot((int) $this->third->id(), 'Third'), [8]));
   }
 
   /**
@@ -201,6 +207,7 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $this->assertTrue($this->other->decideProposal(
       $proposal, ProposalEnd::Accepted, $this->person(12), [8],
       after: new ValueSnapshot((int) $this->target->id(), 'Trees at save'), revision: 135, officesAfter: [9],
+      before: new ValueSnapshot((int) $this->source->id(), 'Paving at save'),
     ));
     $this->assertFalse($this->records->decideProposal($proposal, ProposalEnd::Rejected, $this->person(), [8]));
     $row = $this->stored('markaspot_agent_proposal', $proposal);

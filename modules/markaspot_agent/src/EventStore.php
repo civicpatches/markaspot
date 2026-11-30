@@ -107,7 +107,7 @@ final class EventStore {
     $end = ProposalEnd::tryFrom($kind->value);
     if ($kind->isCityEvent()) {
       if ($report !== NULL || $check !== NULL || $proposal !== NULL || $officesBefore !== NULL
-        || $officesAfter !== NULL || $savingRevision !== NULL) {
+        || $officesAfter !== NULL || $savingRevision !== NULL || $actor->office !== NULL) {
         throw new \InvalidArgumentException('City events have no report facts.');
       }
       $this->validateCityEvent($kind, $before, $after, $model, $cause);
@@ -132,12 +132,19 @@ final class EventStore {
     }
     $categorySave = $end === ProposalEnd::Accepted || $end === ProposalEnd::SetManually
       || $cause === Cause::AutomaticCategoryChange || $cause === Cause::LateCategoryChange;
-    if (($categorySave && ($before?->id === $after?->id || $officesAfter === NULL || ($savingRevision === NULL && $cause !== Cause::LateCategoryChange)))
+    $cityMove = $end === ProposalEnd::Obsolete && $cause === Cause::DifferentCity;
+    if (!$kind->isCityEvent() && $kind !== EventKind::Proposed && !$categorySave && !$cityMove
+      && ($before !== NULL || $after !== NULL)) {
+      throw new \InvalidArgumentException('This event has no value transition.');
+    }
+    if (($categorySave && ($before?->id === $after?->id || $before?->id === 0 || $after?->id === 0
+      || $officesAfter === NULL || ($savingRevision === NULL && $cause !== Cause::LateCategoryChange)))
+      || ($cityMove && ($before?->id !== $city || $after === NULL || $after->id === 0 || $after->id === $city))
       || ($end === ProposalEnd::Accepted && ($after === NULL || $after->id <= 0))
       || ($savingRevision !== NULL && $officesAfter === NULL)
       || ($officesAfter !== NULL && $savingRevision === NULL && $cause !== Cause::LateCategoryChange)
       || ($end === NULL && $state !== CheckState::Superseded && ($savingRevision !== NULL || $officesAfter !== NULL))
-      || ($end === ProposalEnd::Rejected && ($savingRevision !== NULL || $officesAfter !== NULL))
+      || (in_array($end, [ProposalEnd::Rejected, ProposalEnd::Withdrawn], TRUE) && ($savingRevision !== NULL || $officesAfter !== NULL))
       || ($kind === EventKind::RejectionUndone && $cause !== NULL)) {
       throw new \InvalidArgumentException('Invalid saving revision or offices.');
     }
@@ -194,10 +201,11 @@ final class EventStore {
     if ($cause !== ($kind === EventKind::DailyLimitReached ? Cause::DailyLimit : NULL)) {
       throw new \InvalidArgumentException('Unexpected city event cause.');
     }
-    if ($model === NULL && in_array($kind, [
-      EventKind::DisruptionStarted, EventKind::DisruptionEnded, EventKind::Paused, EventKind::PauseEnded,
-    ], TRUE)) {
-      throw new \InvalidArgumentException('The affected model combination is required.');
+    $hasModel = in_array($kind, [
+      EventKind::DisruptionStarted, EventKind::DisruptionEnded, EventKind::Paused, EventKind::PauseEnded, EventKind::CombinationEntered,
+    ], TRUE);
+    if ($hasModel !== ($model !== NULL)) {
+      throw new \InvalidArgumentException('Missing or unexpected model combination.');
     }
     $flag = match ($kind) {
       EventKind::Stopped, EventKind::CityAiOn, EventKind::Enabled, EventKind::DailyLimitReached,
