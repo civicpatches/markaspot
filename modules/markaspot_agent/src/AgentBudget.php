@@ -8,6 +8,7 @@ use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Database\Database;
+use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
@@ -87,7 +88,7 @@ final class AgentBudget {
         return new AgentRequestException(AttemptError::Stopped);
       }
       $now = $this->time->getCurrentTime();
-      $local = self::localTime($this->config, $now);
+      $local = UncachedReads::run(fn () => self::localTime($this->config, $now));
       $day = $local->format('Y-m-d');
       $tomorrow = $local->modify('tomorrow')->getTimestamp();
       $key = ['gid' => $city, 'day' => $day];

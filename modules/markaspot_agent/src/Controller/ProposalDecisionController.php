@@ -12,7 +12,6 @@ use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\DecisionRefusal;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
-use Drupal\markaspot_agent\ProposalRevisionHistory;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\ReportProposalEligibility;
@@ -41,7 +40,6 @@ final class ProposalDecisionController implements EventSubscriberInterface {
     private readonly AgentSettings $settings,
     private readonly ProposalValidityInterface $validity,
     private readonly AgentAffiliation $affiliation,
-    private readonly ProposalRevisionHistory $history,
   ) {}
 
   /**
@@ -88,25 +86,25 @@ final class ProposalDecisionController implements EventSubscriberInterface {
         return new JsonResponse(['error' => 'forbidden'], 403);
       }
 
+      $saveState = $this->proposals->reportSaveState($nid);
       if ($undo) {
         $refusal = match (TRUE) {
           $input['end'] !== ProposalEnd::Rejected->value => DecisionRefusal::NotRejected,
           $input['actor'] !== (int) $account->id() => DecisionRefusal::NotRejectingActor,
-          $input['changed'] => DecisionRefusal::ReportChanged,
+          $input['changed'] || $saveState === NULL || $input['rejection'] !== $saveState => DecisionRefusal::ReportChanged,
           !$enabled => DecisionRefusal::CityDisabled,
           default => $this->validityRefusal($this->validity->invalidCause($report, $root, $input, $current['reason'], undo: TRUE)),
         };
-        if ($refusal === NULL) {
-          $refusal = match (TRUE) {
-            !$this->history->retainsRejectionBasis($report, $input['rejection'], $input['ended_at']) => DecisionRefusal::ReportChanged,
-            $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY) !== NULL => DecisionRefusal::AnotherProposalOpen,
-            default => NULL,
-          };
+        if ($refusal === NULL && $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY) !== NULL) {
+          $refusal = DecisionRefusal::AnotherProposalOpen;
         }
       }
       else {
-        $refusal = !$input['open'] ? DecisionRefusal::NotOpen
-          : $this->validityRefusal($this->validity->invalidCause($report, $root, $input, $current['reason']));
+        $refusal = match (TRUE) {
+          !$input['open'] => DecisionRefusal::NotOpen,
+          $saveState === NULL => DecisionRefusal::ReportChanged,
+          default => $this->validityRefusal($this->validity->invalidCause($report, $root, $input, $current['reason'])),
+        };
       }
 
       if ($refusal !== NULL) {
@@ -116,7 +114,7 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       $actor = $this->affiliation->capture($account, $report, $root, $offices);
       $changed = $undo
         ? $this->records->undoRejection($id, $actor, $offices)
-        : $this->records->decideProposal($id, ProposalEnd::Rejected, $actor, $offices, rejection: ProposalRevisionHistory::rejectionBasis($report));
+        : $this->records->decideProposal($id, ProposalEnd::Rejected, $actor, $offices, rejection: $saveState);
       if (!$changed) {
         return $this->conflict($undo ? DecisionRefusal::NotRejected : DecisionRefusal::NotOpen);
       }

@@ -13,6 +13,7 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountSwitcherInterface;
 use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\group\Entity\GroupInterface;
+use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_group\Service\WorkspaceVisibilityInterface;
@@ -53,8 +54,11 @@ final class AgentReportVisibility {
    * Resolves the root of a Drupal jurisdiction from its current parent chain.
    */
   public function rootOfArea(int $area): ?int {
-    $groups = $this->loadAreaChains([$area]);
-    return isset($groups[$area]) ? $this->hierarchy->getRootJurisdictionId($area) : NULL;
+    return UncachedReads::run(function () use ($area): ?int {
+      $this->hierarchy->resetCache();
+      $groups = $this->loadAreaChains([$area]);
+      return isset($groups[$area]) ? $this->hierarchy->getRootJurisdictionId($area) : NULL;
+    });
   }
 
   /**
@@ -96,12 +100,7 @@ final class AgentReportVisibility {
    * Checks the city's current product setting before text can be sent.
    */
   public function allowsTextProcessing(int $city): bool {
-    $this->hierarchy->resetCache();
-    $this->publicHierarchy->resetCache();
-    $groups = $this->loadAreaChains([$city]);
-    return isset($groups[$city])
-      && $this->hierarchy->getRootJurisdictionId($city) === $city
-      && $this->features->isEnabledEffective('aiProcessing', $groups[$city], FALSE);
+    return $this->areaAllowsTextProcessing($city, $city);
   }
 
   /**
@@ -109,11 +108,20 @@ final class AgentReportVisibility {
    */
   public function allowsReportTextProcessing(NodeInterface $report, int $city): bool {
     $area = $report->hasField('field_jurisdiction') ? (int) $report->get('field_jurisdiction')->target_id : 0;
-    $this->hierarchy->resetCache();
-    $this->publicHierarchy->resetCache();
-    $groups = $this->loadAreaChains([$area]);
-    return isset($groups[$area]) && $this->hierarchy->getRootJurisdictionId($area) === $city
-      && $this->features->isEnabledEffective('aiProcessing', $groups[$area], FALSE);
+    return $this->areaAllowsTextProcessing($area, $city);
+  }
+
+  /**
+   * Reads current hierarchy and feature fields for the addressed area.
+   */
+  private function areaAllowsTextProcessing(int $area, int $city): bool {
+    return UncachedReads::run(function () use ($area, $city): bool {
+      $this->hierarchy->resetCache();
+      $this->publicHierarchy->resetCache();
+      $groups = $this->loadAreaChains([$area]);
+      return isset($groups[$area]) && $this->hierarchy->getRootJurisdictionId($area) === $city
+        && $this->features->isEnabledEffective('aiProcessing', $groups[$area], FALSE);
+    });
   }
 
   /**
@@ -260,12 +268,31 @@ final class AgentReportVisibility {
    *   The visibility decision and current untranslated report for each ID.
    */
   private function inspect(array $ids, ?int $expectedCity, ?NodeInterface $saved = NULL, bool $currentProposal = FALSE): array {
+    return UncachedReads::run(fn () => $this->inspectCurrent($ids, $expectedCity, $saved, $currentProposal));
+  }
+
+  /**
+   * Evaluates the product's public projection using current report fields.
+   *
+   * @param list<int> $ids
+   *   The candidate report IDs.
+   * @param int|null $expectedCity
+   *   The required root, or NULL to establish the root.
+   * @param \Drupal\node\NodeInterface|null $saved
+   *   The current default report on the save path, if already loaded.
+   * @param bool $currentProposal
+   *   Whether to include edits made after the request began.
+   *
+   * @return array<int, array{city: ?int, root: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, report: ?\Drupal\node\NodeInterface}>
+   *   The visibility decision and current untranslated report for each ID.
+   */
+  private function inspectCurrent(array $ids, ?int $expectedCity, ?NodeInterface $saved, bool $currentProposal): array {
     if ($ids === []) {
       return [];
     }
+    $this->hierarchy->resetCache();
     if ($saved === NULL) {
       $storage = $this->entityTypeManager->getStorage('node');
-      $storage->resetCache($ids);
       $reports = $storage->loadMultiple($ids);
     }
     else {
@@ -400,8 +427,6 @@ final class AgentReportVisibility {
     $ids = array_values(array_unique($ids));
     while ($ids !== []) {
       $seen += array_fill_keys($ids, TRUE);
-      // loadUnchanged() can still read the persistent entity cache.
-      $storage->resetCache($ids);
       $level = $storage->loadMultiple($ids);
       $ids = [];
       foreach ($level as $id => $group) {
@@ -456,8 +481,7 @@ final class AgentReportVisibility {
     if ($status === 0) {
       return FALSE;
     }
-    $this->entityTypeManager->getStorage('taxonomy_term')->resetCache([$status]);
-    return $this->statuses->isClosed($status);
+    return UncachedReads::run(fn () => $this->statuses->isClosed($status));
   }
 
   /**

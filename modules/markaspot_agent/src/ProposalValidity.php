@@ -23,7 +23,7 @@ final class ProposalValidity implements ProposalValidityInterface {
     private readonly AgentCategoryCatalog $catalog,
     private readonly AgentReportVisibility $visibility,
     private readonly EntityTypeManagerInterface $entities,
-    private readonly ProposalRevisionHistory $history,
+    private readonly ProposalCategoryRecovery $recovery,
   ) {}
 
   /**
@@ -32,8 +32,10 @@ final class ProposalValidity implements ProposalValidityInterface {
   public function invalidCause(NodeInterface $report, int $city, array $proposal, ?Cause $visibility, bool $undo = FALSE): ?Cause {
     /** @var \Drupal\node\NodeStorageInterface $storage */
     $storage = $this->entities->getStorage('node');
+    // Rejection has already validated the open proposal's history. Undo
+    // separately requires the persisted report save state to be unchanged.
     if ($proposal['source_category'] !== AgentCategoryCatalog::current($report)
-      || $this->hasCategoryDeparture($storage, $report, $proposal)) {
+      || (!$undo && $this->hasCategoryDeparture($storage, $report, $proposal))) {
       return Cause::LateCategoryChange;
     }
     if ($visibility !== NULL && $visibility !== Cause::ReportClosed) {
@@ -71,7 +73,7 @@ final class ProposalValidity implements ProposalValidityInterface {
     if ($proposal['source_revision'] === NULL) {
       return FALSE;
     }
-    [, $after] = $this->history->retainedCategoryChange($storage, $report, $proposal);
+    [, $after] = $this->recovery->retainedCategoryChange($storage, $report, $proposal);
     return $after !== NULL;
   }
 

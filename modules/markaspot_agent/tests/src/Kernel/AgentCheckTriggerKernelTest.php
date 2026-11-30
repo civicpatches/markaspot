@@ -222,6 +222,8 @@ final class AgentCheckTriggerKernelTest extends AgentSaveTriggerTestBase {
     $aiOff->save();
     $this->assertSame([], $this->checks());
 
+    // Restore the SQL-edited fixture against its actual stored original.
+    $this->container->get('entity_type.manager')->getStorage('group')->resetCache([$city]);
     $this->setCityAi(TRUE);
     $this->config('markaspot_ai.settings')->set('default_provider', 'anthropic')->save();
     $unsupported = $this->newReport();

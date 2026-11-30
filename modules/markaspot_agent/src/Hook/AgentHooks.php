@@ -16,13 +16,14 @@ use Drupal\markaspot_agent\AgentCheckSave;
 use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentReportVisibility;
 use Drupal\markaspot_agent\AgentSettings;
+use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
-use Drupal\markaspot_agent\ProposalRevisionHistory;
+use Drupal\markaspot_agent\ProposalCategoryRecovery;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\Record\EventActor;
@@ -60,7 +61,7 @@ final class AgentHooks {
     private readonly AgentReportVisibility $visibility,
     private readonly AgentSettings $settings,
     private readonly ProposalValidityInterface $validity,
-    private readonly ProposalRevisionHistory $history,
+    private readonly ProposalCategoryRecovery $recovery,
   ) {
     $this->updates = new \WeakMap();
   }
@@ -84,71 +85,73 @@ final class AgentHooks {
       if ($node->bundle() !== 'service_request' || !$node->isDefaultRevision()) {
         return;
       }
-      $original = NULL;
-      $decision = $before = NULL;
-      $visible = FALSE;
-      $enabledCity = $this->settings->enabledWorkCity();
-      $workCities = [$enabledCity];
-      $check = NULL;
-      if (!$node->isNew()) {
-        // Acquire the node row before sampling the state used for decisions.
-        $nid = (int) $node->id();
-        $this->records->lockReport($nid);
-        $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
-        $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
-        $workCities[] = $proposal['city'] ?? NULL;
-        $workCities[] = $check['city'] ?? NULL;
-      }
-      // Take every city lock before any agent entity or jurisdiction reload.
-      // Only the enabled city sampled here can receive new work in this save.
-      $enablement = $this->settings->lockWorkCities(...array_values(array_filter($workCities)));
-      $enabledCity = $enabledCity !== NULL && $enablement[$enabledCity] ? $enabledCity : NULL;
-      if (!$node->isNew()) {
-        $original = $node->getOriginal();
-        // During promotion, Drupal's original can be the pending revision.
-        if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
-          $original = $this->entityTypeManager->getStorage('node')->loadUnchanged($node->id());
+      UncachedReads::run(function () use ($node, &$proposal): void {
+        $original = NULL;
+        $decision = $before = NULL;
+        $visible = FALSE;
+        $enabledCity = $this->settings->enabledWorkCity();
+        $workCities = [$enabledCity];
+        $check = NULL;
+        if (!$node->isNew()) {
+          // Acquire the node row before sampling the state used for decisions.
+          $nid = (int) $node->id();
+          $this->records->lockReport($nid);
+          $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
+          $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
+          $workCities[] = $proposal['city'] ?? NULL;
+          $workCities[] = $check['city'] ?? NULL;
         }
-        if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
-          return;
-        }
-        $original = $original->getUntranslated();
-        $submitted = $node->getUntranslated();
-        $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason((int) $node->id());
-        $category = $this->category($original);
-        $categoryChanged = $category !== $this->category($submitted);
-        if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
-          $before = $this->categorySnapshot($category, $proposal['source_category_name']);
-          $decision = $this->categoryActor($original, $proposal['city'], AgentAffiliation::offices($original));
-        }
-        $marked = !$hasPrior && $this->checkSave->publicationCity((int) $node->id()) !== NULL;
-        if (!$hasPrior) {
-          $unpublication = $marked && !$submitted->isPublished();
-          $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
-          if (!$unpublication && (!$mayTrigger || $enabledCity === NULL)) {
+        // Take every city lock before any agent entity or jurisdiction reload.
+        // Only the enabled city sampled here can receive new work in this save.
+        $enablement = $this->settings->lockWorkCities(...array_values(array_filter($workCities)));
+        $enabledCity = $enabledCity !== NULL && $enablement[$enabledCity] ? $enabledCity : NULL;
+        if (!$node->isNew()) {
+          $original = $node->getOriginal();
+          // During promotion, Drupal's original can be the pending revision.
+          if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
+            $original = $this->entityTypeManager->getStorage('node')->load($node->id());
+          }
+          if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
             return;
           }
-        }
-        if (($hasPrior || $marked) && !$categoryChanged && $original->isPublished()) {
-          try {
-            // Check the original while its stored relationships and grants
-            // still apply. The post-save anonymous query sees the new report.
-            $visible = $this->visibility->assessSavedReport($original)['reason'] === NULL;
+          $original = $original->getUntranslated();
+          $submitted = $node->getUntranslated();
+          $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason((int) $node->id());
+          $category = $this->category($original);
+          $categoryChanged = $category !== $this->category($submitted);
+          if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
+            $before = $this->categorySnapshot($category, $proposal['source_category_name']);
+            $decision = $this->categoryActor($original, $proposal['city'], AgentAffiliation::offices($original));
           }
-          catch (\Throwable) {
-            // The save can still verify sentence fingerprints afterwards.
+          $marked = !$hasPrior && $this->checkSave->publicationCity((int) $node->id()) !== NULL;
+          if (!$hasPrior) {
+            $unpublication = $marked && !$submitted->isPublished();
+            $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
+            if (!$unpublication && (!$mayTrigger || $enabledCity === NULL)) {
+              return;
+            }
+          }
+          if (($hasPrior || $marked) && !$categoryChanged && $original->isPublished()) {
+            try {
+              // Check the original while its stored relationships and grants
+              // still apply. The post-save anonymous query sees the new report.
+              $visible = $this->visibility->assessSavedReport($original)['reason'] === NULL;
+            }
+            catch (\Throwable) {
+              // The save can still verify sentence fingerprints afterwards.
+            }
           }
         }
-      }
-      $this->updates[$node] = [
-        'original' => $original,
-        'revision' => NULL,
-        'proposal' => $proposal['id'] ?? NULL,
-        'decision' => $decision,
-        'before' => $before,
-        'visible' => $visible,
-        'enabled_city' => $enabledCity,
-      ];
+        $this->updates[$node] = [
+          'original' => $original,
+          'revision' => NULL,
+          'proposal' => $proposal['id'] ?? NULL,
+          'decision' => $decision,
+          'before' => $before,
+          'visible' => $visible,
+          'enabled_city' => $enabledCity,
+        ];
+      });
     }
     catch (\Throwable) {
       // A failed capture leaves the proposal open without affecting the save.
@@ -198,17 +201,13 @@ final class AgentHooks {
       $savepoint = $this->database->startTransaction();
       $storage = $this->entityTypeManager->getStorage('node');
       $nid = (int) $node->id();
-      $storage->resetCache([$nid]);
-      try {
-        $stored = $storage->load($nid);
-      }
-      finally {
+      UncachedReads::run(function () use ($storage, $nid, $update): void {
         // A later product hook may still roll the report transaction back.
-        $storage->resetCache([$nid]);
-      }
-      if ($stored instanceof NodeInterface) {
-        $this->applySave($stored->getUntranslated(), $update, $update['revision']);
-      }
+        $stored = $storage->load($nid);
+        if ($stored instanceof NodeInterface) {
+          $this->applySave($stored->getUntranslated(), $update, $update['revision']);
+        }
+      });
       $savepoint->commitOrRelease();
     }
     catch (\Throwable) {
@@ -247,13 +246,25 @@ final class AgentHooks {
     try {
       // The product save already holds the node row. Rejected rows are only
       // changed by a writer holding that row, so no city lock is required.
-      $report = $node->getUntranslated();
-      $this->records->markRejectionsChanged(
-        (int) $report->id(), $this->category($report), hash('sha256', AgentReportVisibility::bodyText($report)),
-      );
+      $this->records->markRejectionsChanged((int) $node->id());
     }
     catch (\Throwable) {
       $this->signalSaveFailure($node, revision: (int) $node->getRevisionId());
+    }
+  }
+
+  /**
+   * Retains lost revision evidence for cron recovery of an open proposal.
+   */
+  #[Hook('node_revision_delete')]
+  public function trackRevisionDeletion(NodeInterface $node): void {
+    if ($node->bundle() === 'service_request') {
+      try {
+        $this->proposals->recordRevisionDeletion((int) $node->id(), (int) $node->getRevisionId());
+      }
+      catch (\Throwable) {
+        $this->signalSaveFailure($node, revision: (int) $node->getRevisionId());
+      }
     }
   }
 
@@ -481,7 +492,7 @@ final class AgentHooks {
         $transaction = NULL;
         try {
           $transaction = $this->database->startTransaction();
-          $this->recoverReport($nid, $storage);
+          UncachedReads::run(fn () => $this->recoverReport($nid, $storage));
           $transaction->commitOrRelease();
           $transaction = NULL;
         }
@@ -536,13 +547,13 @@ final class AgentHooks {
       );
       return;
     }
-    [$before, $after] = $this->history->retainedCategoryChange($storage, $stored, $proposal);
+    [$before, $after] = $this->recovery->retainedCategoryChange($storage, $stored, $proposal);
     if ($after === NULL) {
       return;
     }
     $attributed = $before === NULL || $after !== $stored
       ? NULL
-      : $this->history->categoryChangeRevision($stored, $proposal['source_revision']);
+      : $this->recovery->categoryChangeRevision($stored, $proposal['source_revision']);
     $this->records->decideProposal(
       $proposal['id'], ProposalEnd::Obsolete, $actor,
       $before === NULL ? NULL : AgentAffiliation::offices($before),

@@ -10,6 +10,7 @@ use Drupal\Core\Database\Connection;
 use Drupal\Core\Datetime\DateFormatterInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountInterface;
+use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\AttemptError;
@@ -678,7 +679,7 @@ final class AgentSettings {
   private function atomic(callable $write): mixed {
     $transaction = $this->database->startTransaction();
     try {
-      $result = $write();
+      $result = UncachedReads::run($write);
     }
     catch (\Throwable $exception) {
       $transaction->rollBack();

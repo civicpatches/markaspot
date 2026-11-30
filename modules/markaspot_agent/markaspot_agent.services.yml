@@ -1,4 +1,14 @@
 services:
+  markaspot_agent.cache_factory:
+    class: Drupal\markaspot_agent\Cache\AgentCacheBackendFactory
+    decorates: cache_factory
+    arguments: ['@markaspot_agent.cache_factory.inner']
+
+  markaspot_agent.entity_memory_cache:
+    class: Drupal\markaspot_agent\Cache\AgentCacheBackend
+    decorates: entity.memory_cache
+    arguments: ['@markaspot_agent.entity_memory_cache.inner']
+
   logger.channel.markaspot_agent:
     parent: logger.channel_base
     arguments: ['markaspot_agent']
@@ -100,17 +110,17 @@ services:
       - '@Drupal\markaspot_agent\AgentReportVisibility'
       - '@Drupal\markaspot_agent\AgentSettings'
       - '@Drupal\markaspot_agent\ProposalValidityInterface'
-      - '@Drupal\markaspot_agent\ProposalRevisionHistory'
+      - '@Drupal\markaspot_agent\ProposalCategoryRecovery'
 
-  Drupal\markaspot_agent\ProposalRevisionHistory:
-    arguments: ['@database', '@entity_type.manager']
+  Drupal\markaspot_agent\ProposalCategoryRecovery:
+    arguments: ['@database']
 
   Drupal\markaspot_agent\ProposalValidityInterface:
     class: Drupal\markaspot_agent\ProposalValidity
-    arguments: ['@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentReportVisibility', '@entity_type.manager', '@Drupal\markaspot_agent\ProposalRevisionHistory']
+    arguments: ['@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentReportVisibility', '@entity_type.manager', '@Drupal\markaspot_agent\ProposalCategoryRecovery']
 
   Drupal\markaspot_agent\Controller\ProposalDecisionController:
-    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation', '@Drupal\markaspot_agent\ProposalRevisionHistory']
+    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation']
     tags:
       - { name: event_subscriber }
 

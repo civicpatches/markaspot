@@ -107,7 +107,7 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
   }
 
   /**
-   * A new revision with the same basis leaves delivery and undo available.
+   * A new revision preserves an open proposal but invalidates a rejection.
    */
   public function testUnchangedBasisSurvivesNewRevision(): void {
     $this->seedProposal();
@@ -123,8 +123,8 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
       $this->report->setNewRevision(TRUE);
       $this->report->setTitle('Another title')->save();
     });
-    $this->assertDecisionState('undo', 'open');
-    $this->assertDelivered(TRUE);
+    $this->assertRefusal('report_changed');
+    $this->assertDelivered(FALSE);
   }
 
   /**

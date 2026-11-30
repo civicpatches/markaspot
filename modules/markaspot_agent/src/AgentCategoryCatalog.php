@@ -6,6 +6,7 @@ namespace Drupal\markaspot_agent;
 
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\group\Entity\GroupInterface;
+use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_group\Service\CategoryRouting;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\node\NodeInterface;
@@ -35,17 +36,26 @@ final class AgentCategoryCatalog {
    *   Catalog entries indexed by term ID.
    */
   public function entries(NodeInterface $report, int $city, ?int $target = NULL): array {
+    return UncachedReads::run(fn () => $this->readEntries($report, $city, $target));
+  }
+
+  /**
+   * Builds the catalog from the current term and group fields.
+   *
+   * @return array<int, Entry>
+   *   Catalog entries indexed by term ID.
+   */
+  private function readEntries(NodeInterface $report, int $city, ?int $target): array {
     $storage = $this->entities->getStorage('taxonomy_term');
-    // Match loadByProperties() scope with explicit publication and ownership
-    // filters, then discard term objects cached during earlier tool calls.
+    // Match loadByProperties() scope with publication and ownership filters.
     $ids = array_values($storage->getQuery()->accessCheck(FALSE)
       ->condition('vid', 'service_category')->condition('status', 1)
       ->condition('field_jurisdiction', $city)->execute());
     if ($ids === []) {
       return [];
     }
-    $storage->resetCache($ids);
     $terms = $storage->loadMultiple($ids);
+    $this->hierarchy->resetCache();
     $allowed = $this->hierarchy->getAllowedCategoryIds($city);
     ksort($terms, SORT_NUMERIC);
 
@@ -70,7 +80,7 @@ final class AgentCategoryCatalog {
         continue;
       }
       $officeId = $this->routing->forCategory($report, (int) $id)['category_organisation'];
-      $office = $officeId === NULL ? NULL : ($offices[$officeId] ??= $groups->loadUnchanged($officeId));
+      $office = $officeId === NULL ? NULL : ($offices[$officeId] ??= $groups->load($officeId));
       $entries[(int) $id] = [
         'parents' => array_map('intval', array_column($term->get('parent')->getValue(), 'target_id')),
         'weight' => $term->getWeight(),

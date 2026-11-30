@@ -292,6 +292,8 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
    */
   private function configureCity(bool $enabled): void {
     $this->withFixtureRequest(function () use ($enabled): void {
+      // Some tests deliberately change storage without invalidating the cache.
+      $this->container->get('entity_type.manager')->getStorage('group')->resetCache([$this->city->id()]);
       $this->city = Group::load($this->city->id());
       $this->city->set('field_nuxt_config', json_encode(['features' => ['aiProcessing' => $enabled]], JSON_THROW_ON_ERROR))->save();
     });

@@ -8,6 +8,7 @@ use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Database\Statement\FetchAs;
+use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
@@ -254,10 +255,10 @@ final class AgentRecords {
    * @template T
    */
   public function withReportLock(int $report, callable $write): mixed {
-    return $this->atomic(function () use ($report, $write) {
+    return UncachedReads::run(fn () => $this->atomic(function () use ($report, $write) {
       $this->lockReport($report);
       return $write();
-    });
+    }));
   }
 
   /**
@@ -898,8 +899,7 @@ final class AgentRecords {
         'end_revision' => $revision,
         'rejection_changed' => $rejection === NULL ? NULL : 0,
         'rejection_revision' => $rejection['revision'] ?? NULL,
-        'rejection_category' => $rejection['category'] ?? NULL,
-        'rejection_fingerprint' => $rejection['fingerprint'] ?? NULL,
+        'rejection_latest_revision' => $rejection['latest_revision'] ?? NULL,
         'rejection_report_changed' => $rejection['changed'] ?? NULL,
       ] + $actor->affiliationFields())->condition('id', $proposal)->condition('open_slot', 1)->execute();
       if ($ended !== 1) {
@@ -932,23 +932,16 @@ final class AgentRecords {
   }
 
   /**
-   * Marks rejected proposals whose recorded basis differs from the saved one.
+   * Invalidates undo after a default report save, including in-place saves.
    */
-  public function markRejectionsChanged(int $report, ?int $category, string $fingerprint): void {
+  public function markRejectionsChanged(int $report): void {
     // An UPDATE sees the newest rejection even when presave established an
     // older read snapshot before it could acquire the report lock.
-    $this->atomic(function () use ($report, $category, $fingerprint): void {
-      $update = $this->database->update('markaspot_agent_proposal')->fields(['rejection_changed' => 1]);
-      $changed = $update->orConditionGroup()->isNull('rejection_fingerprint')->condition('rejection_fingerprint', $fingerprint, '<>');
-      if ($category === NULL) {
-        $changed->isNotNull('rejection_category');
-      }
-      else {
-        $changed->isNull('rejection_category')->condition('rejection_category', $category, '<>');
-      }
-      $update->condition('nid', $report)->condition('capability', ProposalStore::CATEGORY_CAPABILITY)
+    $this->atomic(function () use ($report): void {
+      $this->database->update('markaspot_agent_proposal')->fields(['rejection_changed' => 1])
+        ->condition('nid', $report)->condition('capability', ProposalStore::CATEGORY_CAPABILITY)
         ->condition('end_kind', ProposalEnd::Rejected->value)->condition('rejection_changed', 0)
-        ->condition($changed)->execute();
+        ->execute();
     });
   }
 
@@ -976,8 +969,7 @@ final class AgentRecords {
         'end_revision' => NULL,
         'rejection_changed' => NULL,
         'rejection_revision' => NULL,
-        'rejection_category' => NULL,
-        'rejection_fingerprint' => NULL,
+        'rejection_latest_revision' => NULL,
         'rejection_report_changed' => NULL,
         'affiliation' => NULL,
         'affiliation_office_id' => NULL,

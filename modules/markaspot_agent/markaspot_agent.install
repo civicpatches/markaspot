@@ -203,6 +203,7 @@ function markaspot_agent_schema(): array {
         'source_category' => $optional_id,
         'source_category_name' => $label,
         'source_revision' => $optional_id,
+        'recovery_revision_deleted' => ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE, 'default' => 0],
         'text_fingerprint' => $fingerprint,
         'offices' => ['type' => 'text'],
         'proposed_category' => $id,
@@ -223,8 +224,7 @@ function markaspot_agent_schema(): array {
         // NULL means no edit tracking was active when the row was rejected.
         'rejection_changed' => ['type' => 'int', 'size' => 'tiny'],
         'rejection_revision' => $optional_id,
-        'rejection_category' => $optional_id,
-        'rejection_fingerprint' => $fingerprint,
+        'rejection_latest_revision' => $optional_id,
         'rejection_report_changed' => $optional_id,
       ] + $affiliation + $provider,
       'primary key' => ['id'],

@@ -10,7 +10,7 @@ use Drupal\Core\Database\Connection;
  * Reads proposals and retained decision blocks.
  *
  * @phpstan-type Basis array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string}
- * @phpstan-type RejectionBasis array{revision: int, category: ?int, fingerprint: string, changed: int}
+ * @phpstan-type RejectionBasis array{revision: int, latest_revision: int, changed: int}
  */
 final class ProposalStore {
 
@@ -123,7 +123,7 @@ final class ProposalStore {
   /**
    * Reads the immutable binding and current end of a decision target.
    *
-   * @return (Basis&array{report: int, city: int, open: bool, end: ?string, actor: ?int, changed: bool, ended_at: ?int, rejection: ?RejectionBasis})|null
+   * @return (Basis&array{report: int, city: int, open: bool, end: ?string, actor: ?int, changed: bool, rejection: ?RejectionBasis})|null
    *   The bound proposal, if found.
    */
   public function decisionInput(int $id, bool $lock = FALSE): ?array {
@@ -131,8 +131,8 @@ final class ProposalStore {
       ->fields('proposal', [
         'nid', 'root_jurisdiction', 'id', 'proposed_category', 'source_category',
         'source_revision', 'text_fingerprint', 'open_slot', 'end_kind',
-        'end_actor_id', 'ended_at', 'rejection_changed', 'rejection_revision',
-        'rejection_category', 'rejection_fingerprint', 'rejection_report_changed',
+        'end_actor_id', 'rejection_changed', 'rejection_revision',
+        'rejection_latest_revision', 'rejection_report_changed',
       ])
       ->condition('id', $id)->condition('capability', self::CATEGORY_CAPABILITY);
     if ($lock) {
@@ -146,14 +146,48 @@ final class ProposalStore {
       'end' => $row['end_kind'],
       'actor' => isset($row['end_actor_id']) ? (int) $row['end_actor_id'] : NULL,
       'changed' => (bool) ($row['rejection_changed'] ?? 1),
-      'ended_at' => isset($row['ended_at']) ? (int) $row['ended_at'] : NULL,
-      'rejection' => isset($row['rejection_revision'], $row['rejection_fingerprint'], $row['rejection_report_changed']) ? [
+      'rejection' => isset($row['rejection_revision'], $row['rejection_latest_revision'], $row['rejection_report_changed']) ? [
         'revision' => (int) $row['rejection_revision'],
-        'category' => isset($row['rejection_category']) ? (int) $row['rejection_category'] : NULL,
-        'fingerprint' => $row['rejection_fingerprint'],
+        'latest_revision' => (int) $row['rejection_latest_revision'],
         'changed' => (int) $row['rejection_report_changed'],
       ] : NULL,
     ] + self::basis($row);
+  }
+
+  /**
+   * Reads the default save and newest revision under the report row lock.
+   *
+   * @return RejectionBasis|null
+   *   The persisted save state, or NULL if the default is missing.
+   */
+  public function reportSaveState(int $report): ?array {
+    $current = $this->database->select('node_field_data', 'report')
+      ->fields('report', ['vid', 'changed'])
+      ->condition('nid', $report)->condition('default_langcode', 1)
+      ->execute()->fetchAssoc();
+    if ($current === FALSE) {
+      return NULL;
+    }
+
+    // A pending draft saved and deleted after rejection would escape this
+    // check. Pending drafts require content moderation, which is not shipped.
+    $latest = $this->database->select('node_revision', 'revision');
+    $latest->addExpression('MAX(revision.vid)');
+    $vid = (int) $latest->condition('nid', $report)->execute()->fetchField();
+    return [
+      'revision' => (int) $current['vid'],
+      'latest_revision' => $vid,
+      'changed' => (int) $current['changed'],
+    ];
+  }
+
+  /**
+   * Invalidates exact cron attribution when a report loses a retained revision.
+   */
+  public function recordRevisionDeletion(int $report, int $revision): void {
+    $this->database->update('markaspot_agent_proposal')->fields(['recovery_revision_deleted' => 1])
+      ->condition('nid', $report)->condition('open_slot', 1)
+      ->condition('source_revision', $revision, '<=')->execute();
   }
 
   /**

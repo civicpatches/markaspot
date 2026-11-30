@@ -98,8 +98,7 @@ final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
     $this->assertSame((int) $this->moderatorA->id(), (int) $rejected['end_actor_id']);
     $this->assertGreaterThan(0, (int) $rejected['ended_at']);
     $this->assertSame((int) $revision, (int) $rejected['rejection_revision']);
-    $this->assertSame((int) $this->source->id(), (int) $rejected['rejection_category']);
-    $this->assertSame(hash('sha256', (string) $this->report->get('body')->value), $rejected['rejection_fingerprint']);
+    $this->assertSame((int) $revision, (int) $rejected['rejection_latest_revision']);
     $this->assertTrue($store->isTargetBlocked($nid, (int) $this->target->id(), 'category'));
     $this->assertDelivered(FALSE);
     $this->assertDelivered(FALSE, $this->operator);
@@ -167,24 +166,24 @@ final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
         $this->report->setNewRevision(TRUE);
         $this->report->set('body', ['value' => 'Intervening edit', 'format' => 'plain_text'])->save();
       });
+      $edited = $this->assertStoredCategory($this->source);
+      $this->assertSame('Intervening edit', $edited->get('body')->value);
+      $this->assertGreaterThan((int) $this->proposalRow()['rejection_revision'], (int) $edited->getRevisionId());
+      $this->withCookieAccount(function () use ($original): void {
+        $this->report->setNewRevision(TRUE);
+        $this->report->set('body', $original)->save();
+      });
     }
     finally {
       $this->database->query('ALTER TABLE {markaspot_agent_proposal} DROP CONSTRAINT fixture_rejection_marker');
     }
-    $edited = $this->assertStoredCategory($this->source);
-    $this->assertSame('Intervening edit', $edited->get('body')->value);
-    $this->assertGreaterThan((int) $this->proposalRow()['rejection_revision'], (int) $edited->getRevisionId());
-    $this->withCookieAccount(function () use ($original): void {
-      $this->report->setNewRevision(TRUE);
-      $this->report->set('body', $original)->save();
-    });
     $this->assertSame($original, $this->assertStoredCategory($this->source)->get('body')->getValue());
     $this->assertSame(0, (int) $this->proposalRow()['rejection_changed']);
     $this->assertRefusal('report_changed');
   }
 
   /**
-   * Undo requires a revision after a save, even when the basis is unchanged.
+   * A status-only save blocks undo with or without a new revision.
    */
   #[DataProvider('statusRevisionModes')]
   public function testStatusSaveAfterRejection(bool $newRevision): void {
@@ -205,16 +204,55 @@ final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
     });
     $saved = $this->assertStoredCategory($this->source);
     $this->assertSame($status->id(), $saved->get('field_status')->target_id);
-    $this->assertSame(0, (int) $this->proposalRow()['rejection_changed']);
+    $this->assertSame(1, (int) $this->proposalRow()['rejection_changed']);
     if ($newRevision) {
       $this->assertGreaterThan((int) $rejected['rejection_revision'], (int) $saved->getRevisionId());
-      $this->assertDecisionState('undo', 'open');
     }
     else {
       $this->assertSame((int) $rejected['rejection_revision'], (int) $saved->getRevisionId());
       $this->assertGreaterThan((int) $rejected['rejection_report_changed'], (int) $saved->getChangedTime());
-      $this->assertRefusal('report_changed');
     }
+    $this->assertRefusal('report_changed');
+  }
+
+  /**
+   * A deleted revision of another report has no bearing on immediate undo.
+   */
+  public function testUnrelatedRevisionDeletionDoesNotBlockUndo(): void {
+    $this->seedProposal();
+    $other = $this->report('Unrelated report', $this->officeA);
+    $oldRevision = $other->getRevisionId();
+    $other->setNewRevision(TRUE);
+    $other->save();
+    $pending = clone $this->report;
+    $pending->setNewRevision(TRUE);
+    $pending->isDefaultRevision(FALSE);
+    $pending->save();
+    $this->assertDecisionState('reject', 'rejected');
+    $this->container->get('entity_type.manager')->getStorage('node')->deleteRevision($oldRevision);
+    $this->assertDecisionState('undo', 'open');
+  }
+
+  /**
+   * Only a pending revision saved after rejection changes the snapshot.
+   */
+  public function testPendingRevisionsAreBoundedByRejection(): void {
+    $this->seedProposal();
+    $draft = clone $this->report;
+    $draft->setNewRevision(TRUE);
+    $draft->isDefaultRevision(FALSE);
+    $draft->set('body', ['value' => 'A pending change', 'format' => 'plain_text'])->save();
+    $this->assertDecisionState('reject', 'rejected');
+    $rejected = $this->proposalRow();
+    $this->assertSame((int) $this->report->getRevisionId(), (int) $rejected['rejection_revision']);
+    $this->assertSame((int) $draft->getRevisionId(), (int) $rejected['rejection_latest_revision']);
+    $this->assertDecisionState('undo', 'open');
+    $this->assertDecisionState('reject', 'rejected');
+    $draft->setNewRevision(TRUE);
+    $draft->save();
+    $this->assertGreaterThan((int) $rejected['rejection_latest_revision'], (int) $draft->getRevisionId());
+    $this->assertSame(0, (int) $this->proposalRow()['rejection_changed']);
+    $this->assertRefusal('report_changed');
   }
 
   /**

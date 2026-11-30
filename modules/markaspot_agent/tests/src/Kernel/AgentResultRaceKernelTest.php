@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Access\AccessResult;
+use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountInterface;
+use Drupal\markaspot_agent\AgentTools;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
@@ -25,6 +27,16 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentResultRaceKernelTest extends AgentSessionTestBase {
+
+  use AgentDatabaseCacheTestTrait;
+
+  /**
+   * {@inheritdoc}
+   */
+  public function register(ContainerBuilder $container): void {
+    parent::register($container);
+    $this->useDatabaseCacheBins($container);
+  }
 
   /**
    * Whether the fixture revokes city consent during the final body read.
@@ -207,6 +219,24 @@ final class AgentResultRaceKernelTest extends AgentSessionTestBase {
     $this->assertNull($this->runSession($check));
     $this->assertSame(1, $this->claims);
     $this->assertCount(1, $this->outgoing);
+  }
+
+  /**
+   * Commits a proposal with cold entity rows and preserves every cache bin.
+   */
+  public function testAttemptResultCommitLeavesCacheTablesUntouched(): void {
+    $check = $this->waitingCheck();
+    $attempt = $this->records->beginAttempt($check);
+    $this->assertNotNull($attempt);
+    $storage = $this->container->get('entity_type.manager')->getStorage('taxonomy_term');
+    $storage->resetCache([$this->source->id(), $this->target->id()]);
+    $arguments = $this->terminalCall(TRUE)['function']['arguments'];
+    $execute = $this->container->get(AgentTools::class)->bind($check, $attempt);
+    $before = $this->cacheTableChecksums();
+    $this->assertSame(['recorded' => TRUE], $execute('propose_category', $arguments));
+    $this->assertSame($before, $this->cacheTableChecksums());
+    $this->assertSame('proposal_open', $this->checks()[0]['result']);
+    $this->assertCount(1, $this->agentRows('proposal'));
   }
 
   /**
