@@ -268,7 +268,7 @@ class AiClientService {
    *   the key or any provider response text.
    */
   public function chatWithTools(array $messages, array $tools, array $options = []): array {
-    $config = $this->getConfig();
+    $config = $this->getFreshToolChatConfig();
     [$target, $endpoint] = $this->resolveToolChatTarget($config, $messages);
     if (array_key_exists('expect_target', $options)) {
       $expected = $options['expect_target'];
@@ -282,6 +282,9 @@ class AiClientService {
       throw new ToolChatException('provider_unsupported');
     }
     ['provider' => $provider, 'model' => $model, 'host' => $expected_host, 'api_version' => $api_version] = $target;
+    if ($expected_host === NULL) {
+      throw new ToolChatException('host_mismatch');
+    }
     $provider_config = $config->get("providers.{$provider}") ?? [];
     if (SovereignPolicy::enforced()) {
       $provider_config['auth_type'] = 'bearer';
@@ -299,10 +302,6 @@ class AiClientService {
       throw new ToolChatException('key_invalid');
     }
     $headers = $this->buildAuthHeaders($provider_config['auth_type'] ?? 'bearer', $key);
-
-    if ($expected_host === NULL) {
-      throw new ToolChatException('host_mismatch');
-    }
 
     $payload = [
       'model' => $model,
@@ -414,8 +413,17 @@ class AiClientService {
    *   If sovereign policy blocks resolution.
    */
   public function toolChatTarget(array $messages = []): array {
-    [$target] = $this->resolveToolChatTarget($this->getConfig(), $messages);
+    [$target] = $this->resolveToolChatTarget($this->getFreshToolChatConfig(), $messages);
     return $target;
+  }
+
+  /**
+   * Refreshes the target configuration in case another process changed it.
+   */
+  private function getFreshToolChatConfig(): ImmutableConfig {
+    $this->configFactory->reset('markaspot_ai.settings');
+    $this->configFactory->reset('markaspot_ai.sovereign');
+    return $this->getConfig();
   }
 
   /**

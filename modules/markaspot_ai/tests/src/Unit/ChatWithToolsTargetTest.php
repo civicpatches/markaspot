@@ -70,7 +70,7 @@ class ChatWithToolsTargetTest extends UnitTestCase {
   private array $saved = [];
 
   /**
-   * The configured provider and model, which can change after preview.
+   * The target configuration in storage, which can change after preview.
    */
   private array $targetConfig = [];
 
@@ -202,31 +202,80 @@ class ChatWithToolsTargetTest extends UnitTestCase {
   }
 
   /**
+   * A send refreshes the cached preview before reading credentials.
+   */
+  #[DataProvider('cachedTargetChanges')]
+  public function testRejectsChangedCachedTarget(bool $sovereign, string $configKey, string $freshValue): void {
+    if ($sovereign) {
+      new Settings(['markaspot_ai_sovereign' => 'ionos']);
+    }
+    $service = $this->service('openai');
+    $target = $service->toolChatTarget();
+    $original = $this->targetConfig;
+    $this->targetConfig[$configKey] = $freshValue;
+
+    try {
+      $service->chatWithTools(self::MESSAGES, self::TOOLS, ['expect_target' => $target]);
+      $this->fail('The cached target was accepted.');
+    }
+    catch (ToolChatException $e) {
+      $this->assertSame('target_mismatch', $e->reason);
+    }
+    $this->assertSame([], $this->history);
+
+    $this->targetConfig = $original;
+    $this->assertSame($target, $service->toolChatTarget());
+  }
+
+  /**
+   * Changes can be saved in either of the two cached configurations.
+   */
+  public static function cachedTargetChanges(): array {
+    return [
+      'settings host' => [FALSE, 'address', 'https://changed.example.test/v1'],
+      'sovereign model' => [TRUE, 'sovereign_model', 'changed-sovereign-model'],
+    ];
+  }
+
+  /**
+   * A hostless endpoint is rejected before the credential config is read.
+   */
+  public function testRejectsHostlessEndpointWithMatchingPreview(): void {
+    $service = $this->service('openai');
+    $this->targetConfig['address'] = '/relative';
+    $target = $service->toolChatTarget();
+    $this->assertTrue($target['supports_tools']);
+    $this->assertNull($target['api_version']);
+    $this->assertNull($target['host']);
+
+    try {
+      $service->chatWithTools(self::MESSAGES, self::TOOLS, ['expect_target' => $target]);
+      $this->fail('The hostless endpoint was accepted.');
+    }
+    catch (ToolChatException $e) {
+      $this->assertSame('host_mismatch', $e->reason);
+    }
+    $this->assertSame([], $this->history);
+  }
+
+  /**
    * Creates a client with an offline transport and guarded credential access.
    */
   private function service(string $provider): AiClientService {
-    $this->targetConfig = ['provider' => $provider, 'model' => "$provider-model"];
-    $settings = $this->createMock(ImmutableConfig::class);
-    $settings->method('get')->willReturnCallback(function (string $path) {
-      $provider = $this->targetConfig['provider'];
-      return match ($path) {
-        'default_provider' => $provider,
-        "providers.$provider.chat_model" => $this->targetConfig['model'],
-        'providers.ionos.api_url' => SovereignPolicy::API_URL,
-        "providers.$provider.api_url" => "https://$provider-config.example.test/v1",
-        'providers.azure.api_version' => '2024-12-01-preview',
-        "providers.$provider.api_version", 'providers.ionos.api_version' => NULL,
-        "providers.$provider", 'providers.ionos', 'providers.ionos.api_key' => $this->credentialConfig($path),
-        default => $this->fail('Unexpected configuration access: ' . $path),
-      };
-    });
+    $this->targetConfig = [
+      'provider' => $provider,
+      'model' => "$provider-model",
+      'sovereign_model' => 'sovereign-chat',
+    ];
+    $snapshots = [];
     $factory = $this->createMock(ConfigFactoryInterface::class);
-    $sovereign = $this->createMock(ImmutableConfig::class);
-    $sovereign->method('get')->willReturnMap([['chat_model', 'sovereign-chat'], ['vision_model', 'sovereign-vision']]);
-    $factory->method('get')->willReturnMap([
-      ['markaspot_ai.settings', $settings],
-      ['markaspot_ai.sovereign', $sovereign],
-    ]);
+    $factory->method('get')->willReturnCallback(function (string $name) use (&$snapshots): ImmutableConfig {
+      return $snapshots[$name] ??= $this->configSnapshot($name);
+    });
+    $factory->method('reset')->willReturnCallback(function (string $name) use (&$snapshots, $factory): ConfigFactoryInterface {
+      unset($snapshots[$name]);
+      return $factory;
+    });
     $stack = HandlerStack::create(function (RequestInterface $request, array $options) {
       $this->assertTrue($this->sending);
       $response = new Response(200, [], '{"choices":[{"message":{"content":"OK"}}]}');
@@ -259,6 +308,34 @@ class ChatWithToolsTargetTest extends UnitTestCase {
       }
 
     };
+  }
+
+  /**
+   * Captures configuration as it was when the factory loaded it.
+   */
+  private function configSnapshot(string $name): ImmutableConfig {
+    $snapshot = $this->targetConfig;
+    $config = $this->createMock(ImmutableConfig::class);
+    if ($name === 'markaspot_ai.sovereign') {
+      $config->method('get')->willReturnMap([
+        ['chat_model', $snapshot['sovereign_model']],
+        ['vision_model', 'sovereign-vision'],
+      ]);
+      return $config;
+    }
+    $this->assertSame('markaspot_ai.settings', $name);
+    $provider = $snapshot['provider'];
+    $config->method('get')->willReturnCallback(fn (string $path) => match ($path) {
+      'default_provider' => $provider,
+      "providers.$provider.chat_model" => $snapshot['model'],
+      'providers.ionos.api_url' => SovereignPolicy::API_URL,
+      "providers.$provider.api_url" => $snapshot['address'] ?? "https://$provider-config.example.test/v1",
+      'providers.azure.api_version' => '2024-12-01-preview',
+      "providers.$provider.api_version", 'providers.ionos.api_version' => NULL,
+      "providers.$provider", 'providers.ionos', 'providers.ionos.api_key' => $this->credentialConfig($path),
+      default => $this->fail('Unexpected configuration access: ' . $path),
+    });
+    return $config;
   }
 
   /**
