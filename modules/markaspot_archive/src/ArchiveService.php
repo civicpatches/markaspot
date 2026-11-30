@@ -461,14 +461,17 @@ class ArchiveService implements ArchiveServiceInterface {
         return self::ARCHIVE_NOT_ARCHIVABLE;
       }
 
-      // A queued request can outlive its category's retention period setting.
+      // The site's default or the category's period can change while queued.
+      $this->configFactory->reset('markaspot_archive.settings');
       $days = $this->getArchiveRetention($node)['days'];
       if ($days <= 0) {
         return self::ARCHIVE_NOT_ARCHIVABLE;
       }
 
       $cutoff = strtotime('-' . $days . ' days');
-      $changed = $node->getChangedTime();
+      $changed = method_exists($node, 'getChangedTimeAcrossTranslations')
+        ? $node->getChangedTimeAcrossTranslations()
+        : $node->getChangedTime();
       if ($cutoff === FALSE || $changed === NULL || $changed > $cutoff) {
         $this->logger->notice('Queued request did not meet the current @days-day archive cutoff.', ['@days' => $days]);
         return self::ARCHIVE_NOT_ARCHIVABLE;

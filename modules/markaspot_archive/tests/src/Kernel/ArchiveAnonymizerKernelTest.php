@@ -21,6 +21,7 @@ use Drupal\Core\Queue\SuspendQueueException;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\language\Entity\ConfigurableLanguage;
 use Drupal\markaspot_archive\Drush\Commands\ArchiveCommands;
 use Drupal\markaspot_archive\ArchiveService;
 use Drupal\markaspot_archive\ArchiveServiceInterface;
@@ -49,6 +50,7 @@ final class ArchiveAnonymizerKernelTest extends KernelTestBase {
     'field',
     'text',
     'node',
+    'language',
     'taxonomy',
     'telephone',
     'markaspot_archive',
@@ -944,6 +946,44 @@ final class ArchiveAnonymizerKernelTest extends KernelTestBase {
     self::assertSame($revisions, $this->nodeRevisionIds((int) $node->id()));
     self::assertSame('citizen@example.org', $this->reloadNode((int) $node->id())->get('field_e_mail')->value);
     self::assertSame(ArchiveServiceInterface::ARCHIVE_MISSING, $service->archiveRequest(999999));
+  }
+
+  /**
+   * A recent edit in another translation keeps a queued request active.
+   */
+  public function testArchiveRequestRechecksTheLatestTranslationChange(): void {
+    ConfigurableLanguage::createFromLangcode('de')->save();
+    $node = $this->createQueueRequest();
+    $old = $node->getChangedTime();
+    $recent = strtotime('-1 day');
+    $node->addTranslation('de', ['title' => 'Defekte Straßenlaterne', 'changed' => $recent]);
+    $node->save();
+
+    $nid = (int) $node->id();
+    $stored = $this->reloadNode($nid);
+    self::assertSame($old, $stored->getChangedTime());
+    self::assertSame($recent, $stored->getTranslation('de')->getChangedTime());
+    $revisions = $this->nodeRevisionIds($nid);
+
+    self::assertSame(ArchiveServiceInterface::ARCHIVE_NOT_ARCHIVABLE, $this->archiveService->archiveRequest($nid));
+    $this->assertRequestUntouched($nid, $revisions);
+  }
+
+  /**
+   * The worker uses the current default period even with cached settings.
+   */
+  public function testArchiveRequestRechecksTheDefaultRetentionPeriod(): void {
+    $node = $this->createQueueRequest();
+    self::assertSame(30, $this->archiveService->getArchiveRetention($node)['days']);
+    $storage = $this->container->get('config.storage');
+    $settings = $storage->read('markaspot_archive.settings');
+    $settings['default_days'] = 60;
+    self::assertTrue($storage->write('markaspot_archive.settings', $settings));
+
+    $nid = (int) $node->id();
+    $revisions = $this->nodeRevisionIds($nid);
+    self::assertSame(ArchiveServiceInterface::ARCHIVE_NOT_ARCHIVABLE, $this->archiveService->archiveRequest($nid));
+    $this->assertRequestUntouched($nid, $revisions);
   }
 
   /**
