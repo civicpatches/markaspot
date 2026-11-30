@@ -12,14 +12,19 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
+use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Enum\EventKind;
+use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\Event\AgentInstallationSignal;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
+use Drupal\markaspot_ai\Exception\ToolChatException;
 use Drupal\markaspot_ai\Service\AiClientService;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 /**
  * Reads current city participation and writes the agent's private settings.
@@ -45,6 +50,7 @@ final class AgentSettings {
     private readonly AgentAffiliation $affiliation,
     private readonly AgentRecords $records,
     private readonly EventStore $events,
+    private readonly EventDispatcherInterface $dispatcher,
   ) {}
 
   /**
@@ -88,7 +94,7 @@ final class AgentSettings {
     }
     $target = $status['target'];
     if ($target === NULL || $target['model'] === NULL || $target['host'] === NULL) {
-      throw new \UnexpectedValueException('The participating provider has no resolved identity.');
+      return $this->registeredModel($this->installation());
     }
     return new ModelIdentity($target['provider'], $target['model'], $target['host'], $target['api_version']);
   }
@@ -96,12 +102,12 @@ final class AgentSettings {
   /**
    * Checks fresh permission to send. Budget is reserved separately.
    */
-  public function mayWork(int $city, bool $lock = FALSE): bool {
+  public function mayWork(int $city, bool $lock = FALSE, bool $probe = FALSE): bool {
     $status = $this->evaluate($city, $lock ? $this->city($city, lock: TRUE) : NULL);
     return $status['state']->participates()
       && $status['tested']
       && !$status['paused']
-      && $status['disturbed_since'] === NULL;
+      && ($probe || $status['disturbed_since'] === NULL);
   }
 
   /**
@@ -115,7 +121,7 @@ final class AgentSettings {
     $state = $status['state'];
     $row = $status['city'];
     $date = match ($state) {
-      CityState::DailyLimit => $this->dates->format((int) $row['limit_until'], 'custom', 'd.m.Y'),
+      CityState::DailyLimit => $this->dates->format((int) $row['limit_until'], 'custom', 'd.m.Y', AgentBudget::timezone($this->config)),
       CityState::Disrupted => $this->dates->format($status['disturbed_since'] ?? 0, 'custom', 'd.m.Y, H:i'),
       default => '',
     };
@@ -130,7 +136,7 @@ final class AgentSettings {
   /**
    * Enables a single root through the operator command.
    */
-  public function enable(int $city, int $dayLimit): bool {
+  public function enable(int $city, int $dayLimit = AgentBudget::DEFAULT_DAY_LIMIT): bool {
     $this->validateLimit($dayLimit);
     $this->requireRoot($city);
     if ($this->features->isSelfServicePlatform()) {
@@ -154,7 +160,7 @@ final class AgentSettings {
         'stop_uid' => NULL,
         'stop_changed' => $now,
         'started_at' => NULL,
-        'limit_until' => NULL,
+        'limit_until' => $existing['limit_until'] ?? NULL,
       ])->execute();
       $this->flagEvent(EventKind::Enabled, $this->operator(), $city, TRUE, $now);
       $previous = isset($existing['day_limit']) ? (int) $existing['day_limit'] : NULL;
@@ -224,7 +230,106 @@ final class AgentSettings {
         before: isset($previous['model']) ? new ValueSnapshot(0, $previous['model']) : NULL,
         after: new ValueSnapshot(0, $model->model), model: $model, recordedAt: $now,
       );
+      if (isset($previous['paused_since'])) {
+        try {
+          $matches = $model->matches($this->client->toolChatTarget());
+        }
+        catch (ToolChatException | \TypeError) {
+          $matches = FALSE;
+        }
+        if ($matches) {
+          $this->database->update('markaspot_agent_install')->fields(['paused_since' => NULL])
+            ->condition('id', self::INSTALLATION)->execute();
+          $this->operationalEvent(EventKind::PauseEnded, $city, $model, SystemPath::CommandLine, FALSE, $now);
+        }
+      }
     });
+  }
+
+  /**
+   * Reads city allowability independently of the installation and budget.
+   */
+  public function localRequestError(int $city): ?AttemptError {
+    $row = $this->city($city);
+    return match (TRUE) {
+      empty($row['enabled']) => AttemptError::OperatorDisabled,
+      $this->features->isSelfServicePlatform() || !$this->visibility->allowsTextProcessing($city) => AttemptError::CityAiOff,
+      (bool) $row['stopped'] => AttemptError::Stopped,
+      default => NULL,
+    };
+  }
+
+  /**
+   * Reads the installation's registered target and persisted send blockers.
+   *
+   * @return array{model: ?\Drupal\markaspot_agent\Record\ModelIdentity, paused: bool, disruption: ?\Drupal\markaspot_agent\Enum\AttemptError}
+   *   A fresh snapshot of the operator and provider state.
+   */
+  public function requestInstallation(): array {
+    $install = $this->installation();
+    return [
+      'model' => $this->registeredModel($install),
+      'paused' => isset($install['paused_since']),
+      'disruption' => isset($install['disturbed_since'])
+        ? (AttemptError::tryFrom($install['disturbed_code'] ?? '') ?? AttemptError::HostMismatch)
+        : NULL,
+    ];
+  }
+
+  /**
+   * Persists a target mismatch if the registration has not been replaced.
+   */
+  public function pause(int $city, ?ModelIdentity $registered, ModelIdentity $observed, SystemPath $path): void {
+    $changed = $this->atomic(function () use ($city, $registered, $observed, $path): bool {
+      $this->lockInstallation();
+      $install = $this->installation();
+      if (isset($install['paused_since']) || $this->registeredModel($install) != $registered) {
+        return FALSE;
+      }
+      $now = $this->time->getCurrentTime();
+      $this->database->update('markaspot_agent_install')->fields(['paused_since' => $now])
+        ->condition('id', self::INSTALLATION)->execute();
+      $this->operationalEvent(EventKind::Paused, $city, $observed, $path, TRUE, $now);
+      return TRUE;
+    });
+    if ($changed) {
+      $this->dispatcher->dispatch(new AgentInstallationSignal($city, EventKind::Paused, AttemptError::Paused));
+    }
+  }
+
+  /**
+   * Starts a disruption on a provider fault or ends it after success.
+   */
+  public function recordProviderHealth(int $city, ModelIdentity $model, ?AttemptError $error, SystemPath $path): void {
+    $changed = $this->atomic(function () use ($city, $model, $error, $path): bool {
+      $this->lockInstallation();
+      $install = $this->installation();
+      if ($this->registeredModel($install) != $model || isset($install['disturbed_since']) === ($error !== NULL)) {
+        return FALSE;
+      }
+      $now = $this->time->getCurrentTime();
+      $this->database->update('markaspot_agent_install')->fields([
+        'disturbed_since' => $error === NULL ? NULL : $now,
+        'disturbed_code' => $error?->value,
+      ])->condition('id', self::INSTALLATION)->execute();
+      $kind = $error === NULL ? EventKind::DisruptionEnded : EventKind::DisruptionStarted;
+      $this->operationalEvent($kind, $city, $model, $path, $error !== NULL, $now);
+      return TRUE;
+    });
+    if ($changed && $error !== NULL) {
+      $this->dispatcher->dispatch(new AgentInstallationSignal($city, EventKind::DisruptionStarted, $error));
+    }
+  }
+
+  /**
+   * Appends an operational transition in the installation update transaction.
+   */
+  private function operationalEvent(EventKind $kind, int $city, ModelIdentity $model, SystemPath $path, bool $on, int $now): void {
+    $this->events->append(
+      $kind, new EventActor(ActorKind::System, path: $path), $city, self::CAPABILITY,
+      before: new ValueSnapshot($on ? 0 : 1, $on ? 'aus' : 'an'),
+      after: new ValueSnapshot($on ? 1 : 0, $on ? 'an' : 'aus'), model: $model, recordedAt: $now,
+    );
   }
 
   /**
@@ -316,22 +421,23 @@ final class AgentSettings {
         $target = $this->client->toolChatTarget();
       }
       catch (\RuntimeException | \TypeError) {
-        $target = NULL;
+        // Keep creating checks through a resolution disturbance when the
+        // last registered identity is available for their audit snapshot.
+        $registered = $this->registeredModel($this->installation());
+        $target = $registered === NULL ? NULL : $registered->fields() + ['supports_tools' => TRUE];
+        $resolutionFailed = TRUE;
       }
       $install = $this->installation();
-      $tested = $target !== NULL && isset($install['entered_at'])
-        && $target['provider'] === $install['provider']
-        && $target['model'] === $install['model']
-        && $target['host'] === $install['host']
-        && $target['api_version'] === $install['api_version'];
+      $tested = $target !== NULL && empty($resolutionFailed) && $this->registeredModel($install)?->matches($target);
       $paused = isset($install['paused_since']);
       $disturbed = isset($install['disturbed_since']) ? (int) $install['disturbed_since'] : NULL;
       $state = match (TRUE) {
         empty($target['supports_tools']) => CityState::ProviderWithoutTools,
         (bool) $row['stopped'] => CityState::Stopped,
         (int) $row['limit_until'] > $this->time->getCurrentTime() => CityState::DailyLimit,
-        !$tested || $paused => CityState::Paused,
+        $paused || (!$tested && empty($resolutionFailed)) => CityState::Paused,
         $disturbed !== NULL => CityState::Disrupted,
+        !$tested => CityState::Paused,
         default => CityState::Working,
       };
     }
@@ -451,6 +557,15 @@ final class AgentSettings {
   private function installation(): array {
     return $this->database->select('markaspot_agent_install', 'i')
       ->fields('i')->condition('id', self::INSTALLATION)->execute()->fetchAssoc() ?: [];
+  }
+
+  /**
+   * Reads the registered identity from an installation row.
+   */
+  private function registeredModel(array $row): ?ModelIdentity {
+    return isset($row['entered_at'])
+      ? new ModelIdentity($row['provider'], $row['model'], $row['host'], $row['api_version'])
+      : NULL;
   }
 
   /**

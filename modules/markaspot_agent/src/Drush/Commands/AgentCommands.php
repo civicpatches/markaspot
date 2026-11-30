@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_agent\Drush\Commands;
 
+use Drupal\markaspot_agent\AgentBudget;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drush\Attributes as CLI;
@@ -35,7 +36,7 @@ final class AgentCommands extends DrushCommands {
   #[CLI\Command(name: 'mas:agent:enable')]
   #[CLI\Argument(name: 'city', description: 'Root jurisdiction ID.')]
   #[CLI\Argument(name: 'dayLimit', description: 'Positive daily budget.')]
-  public function enable(int $city, int $dayLimit): int {
+  public function enable(int $city, int $dayLimit = AgentBudget::DEFAULT_DAY_LIMIT): int {
     return $this->run(fn (): bool => $this->settings->enable($city, $dayLimit), 'City enabled and stopped.', 'City already enabled.');
   }
 

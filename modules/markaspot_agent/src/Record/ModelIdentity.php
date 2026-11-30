@@ -42,4 +42,16 @@ final readonly class ModelIdentity {
     ];
   }
 
+  /**
+   * Compares all registered facts with a freshly resolved Stage 1 target.
+   */
+  public function matches(array $target): bool {
+    foreach ($this->fields() as $field => $expected) {
+      if (!array_key_exists($field, $target) || $target[$field] !== $expected) {
+        return FALSE;
+      }
+    }
+    return TRUE;
+  }
+
 }

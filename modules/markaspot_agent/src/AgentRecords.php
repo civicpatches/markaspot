@@ -205,6 +205,14 @@ final class AgentRecords {
   }
 
   /**
+   * Records the freshly selected model on the unfinished check.
+   */
+  public function recordRequestModel(int $check, ModelIdentity $model): void {
+    $this->database->update('markaspot_agent_check')->fields($model->fields())
+      ->condition('id', $check)->condition('pending_slot', 1)->execute();
+  }
+
+  /**
    * Stores one terminal result and its event. True means this write won.
    *
    * @param int $check

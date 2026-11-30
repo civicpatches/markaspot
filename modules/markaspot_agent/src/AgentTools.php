@@ -43,6 +43,8 @@ final class AgentTools {
    *   The pending check.
    * @param list<array{tool: ToolName, result: array<mixed>}> $earlierReads
    *   The original masked results of read tools that will be reused.
+   * @param bool $probe
+   *   Whether this one request is probing a provider disruption.
    *
    * @return array{instruction: ?string}|null
    *   The masked work instruction when a request may proceed.
@@ -50,14 +52,14 @@ final class AgentTools {
    * @throws \UnexpectedValueException
    *   The fixed refusal code when an earlier result cannot be reused.
    */
-  public function prepare(int $check, array $earlierReads = []): ?array {
+  public function prepare(int $check, array $earlierReads = [], bool $probe = FALSE): ?array {
     $binding = $this->records->pendingToolCheck($check);
     if ($binding === NULL) {
       return NULL;
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $earlierReads): ?array {
+    return $this->records->withReportLock($binding['report'], function () use ($check, $earlierReads, $probe): ?array {
       $binding = $this->records->pendingToolCheck($check);
-      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE)) {
+      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
         return NULL;
       }
       $read = $this->visibility->readReport($binding['report'], $binding['city']);
@@ -92,6 +94,26 @@ final class AgentTools {
       }
       $this->records->recordCheckResult($check, CheckState::NotChecked, self::offices($report), Cause::NoEligibleCategory);
       return NULL;
+    });
+  }
+
+  /**
+   * Records a request's terminal failure while the check is current.
+   */
+  public function recordRequestFailure(int $check, Cause $cause, bool $probe): void {
+    $binding = $this->records->pendingToolCheck($check);
+    if ($binding === NULL) {
+      return;
+    }
+    $this->records->withReportLock($binding['report'], function () use ($check, $binding, $cause, $probe): void {
+      if (!$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
+        return;
+      }
+      $read = $this->visibility->readReport($binding['report'], $binding['city']);
+      if ($read['report'] !== NULL && $this->matches($binding, $read['report'], $read['text'])) {
+        $state = $cause === Cause::ReportTooLong ? CheckState::NotChecked : CheckState::Failed;
+        $this->records->recordCheckResult($check, $state, self::offices($read['report']), $cause);
+      }
     });
   }
 

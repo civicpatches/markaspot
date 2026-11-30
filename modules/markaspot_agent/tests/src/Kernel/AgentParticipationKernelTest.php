@@ -160,7 +160,7 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
       $this->container->get('entity_type.manager'), $this->container->get(AgentReportVisibility::class),
       $this->container->get('markaspot_nuxt.feature_scope_resolver'), $this->container->get('markaspot_ai.client'),
       $this->container->get('markaspot_group.organisation_hierarchy_resolver'), $this->container->get(AgentAffiliation::class),
-      new AgentRecords($connection, $time, $events, new ProposalStore($connection)), $events,
+      new AgentRecords($connection, $time, $events, new ProposalStore($connection)), $events, $this->container->get('event_dispatcher'),
     );
     try {
       if ($connection->driver() === 'mysql') {

@@ -76,6 +76,27 @@ function markaspot_agent_schema(): array {
       'primary key' => ['gid'],
       'indexes' => ['enabled' => ['enabled']],
     ],
+    'markaspot_agent_budget_day' => [
+      'description' => 'Charged and reserved agent tokens per city and local day.',
+      'fields' => [
+        'gid' => $id,
+        'day' => ['type' => 'varchar_ascii', 'length' => 10, 'not null' => TRUE],
+        'tokens' => $id + ['default' => 0],
+        'limit_reached' => $flag + ['default' => 0],
+      ],
+      'primary key' => ['gid', 'day'],
+    ],
+    'markaspot_agent_reservation' => [
+      'description' => 'Unsettled reservations bound to their original city and day.',
+      'fields' => [
+        'id' => $sequence,
+        'gid' => $id,
+        'day' => ['type' => 'varchar_ascii', 'length' => 10, 'not null' => TRUE],
+        'tokens' => $id,
+      ],
+      'primary key' => ['id'],
+      'indexes' => ['budget_day' => ['gid', 'day']],
+    ],
     'markaspot_agent_instruction' => [
       'description' => 'Immutable work instruction versions for each city and capability.',
       'fields' => [
