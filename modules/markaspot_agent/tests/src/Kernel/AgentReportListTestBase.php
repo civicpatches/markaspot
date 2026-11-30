@@ -29,6 +29,7 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
 
   protected const COLLECTION = '/jsonapi/node/service_request';
   protected const START_AGENT = TRUE;
+  protected const ALLOW_JSONAPI_WRITES = FALSE;
 
   /**
    * {@inheritdoc}
@@ -100,6 +101,9 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
       'markaspot_request_index', 'markaspot_request_index_jur', 'markaspot_request_index_org',
     ]);
     $this->installConfig(['jsonapi', 'jsonapi_extras']);
+    if (static::ALLOW_JSONAPI_WRITES) {
+      $this->config('jsonapi.settings')->set('read_only', FALSE)->save();
+    }
     $this->config('jsonapi_extras.settings')->set('include_count', TRUE)->save();
     $this->config('services_api_key_auth.settings')->set('api_key_request_header_name', 'api_key')->save();
 

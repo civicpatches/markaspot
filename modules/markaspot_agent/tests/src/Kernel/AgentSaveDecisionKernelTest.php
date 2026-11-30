@@ -328,10 +328,11 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * Without a proposal, only Group reloads the newly saved report.
+   * Without agent work, only Group reloads the newly saved report.
    */
-  public function testCategoryChangeWithoutProposalSkipsAgentReload(): void {
+  public function testCategoryChangeWithoutAgentWorkSkipsAgentReload(): void {
     $this->database->delete('markaspot_agent_proposal')->condition('id', $this->proposal)->execute();
+    $this->database->delete('markaspot_agent_check')->condition('nid', $this->report->id())->execute();
     $this->withCookieAccount(function (): void {
       $provider = $this->createMock(AuthenticationProviderInterface::class);
       $provider->expects($this->never())->method('applies');
@@ -388,14 +389,15 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * An ordinary text edit leaves the proposal open in this proof.
+   * A title-only edit leaves the proposal open.
    */
-  public function testUnchangedCategoryLeavesProposalOpen(): void {
+  public function testTitleChangeLeavesProposalOpen(): void {
+    $this->source->setName('Renamed paving')->save();
     $this->withCookieAccount(function (): void {
-      $this->report->set('body', ['value' => 'Changed text', 'format' => 'plain_text'])->save();
+      $this->report->save();
     });
     $stored = $this->assertStoredCategory($this->source);
-    $this->assertSame('Changed text', $stored->get('body')->value);
+    $this->assertSame('#2026-001 Renamed paving', $stored->label());
     $this->assertOpen();
   }
 

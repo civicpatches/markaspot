@@ -69,6 +69,22 @@ final class AgentReportVisibility {
   }
 
   /**
+   * Resolves visibility for the default report just written by the outer save.
+   *
+   * @return array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause}
+   *   The final root and any visibility failure, including body field access.
+   */
+  public function assessSavedReport(NodeInterface $node): array {
+    $result = $this->inspect([(int) $node->id()], NULL, $node)[(int) $node->id()];
+    $reason = $result['reason'];
+    if ($reason === NULL && !$this->asAnonymous(static fn (AnonymousUserSession $anonymous): bool =>
+      $node->hasField('body') && $node->getUntranslated()->get('body')->access('view', $anonymous))) {
+      $reason = Cause::NotPublic;
+    }
+    return ['city' => $result['city'], 'reason' => $reason];
+  }
+
+  /**
    * Checks the city's current product setting before text can be sent.
    */
   public function allowsTextProcessing(int $city): bool {
@@ -104,8 +120,7 @@ final class AgentReportVisibility {
           if (!$body->access('view', $anonymous)) {
             return NULL;
           }
-          $value = (string) $body->value;
-          return $body->format === 'plain_text' ? $value : trim(Html::decodeEntities(strip_tags($value)));
+          return self::bodyText($node);
         });
         if ($text === NULL) {
           $reason = Cause::NotPublic;
@@ -113,6 +128,21 @@ final class AgentReportVisibility {
       }
     }
     return ['city' => $result['city'], 'reason' => $reason, 'text' => $text];
+  }
+
+  /**
+   * Normalizes the original body for access-checked reads and save comparison.
+   *
+   * Callers must establish anonymous visibility before using it as check input.
+   */
+  public static function bodyText(NodeInterface $node): string {
+    $node = $node->getUntranslated();
+    if (!$node->hasField('body')) {
+      return '';
+    }
+    $body = $node->get('body');
+    $value = (string) $body->value;
+    return $body->format === 'plain_text' ? $value : trim(Html::decodeEntities(strip_tags($value)));
   }
 
   /**
@@ -156,17 +186,24 @@ final class AgentReportVisibility {
    *   The candidate report IDs.
    * @param int|null $expectedCity
    *   The Drupal-recorded city to require, or NULL to establish the city.
+   * @param \Drupal\node\NodeInterface|null $saved
+   *   The current default report on the save path, if already loaded.
    *
    * @return array<int, array{city: ?int, root: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, report: ?\Drupal\node\NodeInterface}>
    *   The visibility decision and current untranslated report for each ID.
    */
-  private function inspect(array $ids, ?int $expectedCity): array {
+  private function inspect(array $ids, ?int $expectedCity, ?NodeInterface $saved = NULL): array {
     if ($ids === []) {
       return [];
     }
-    $storage = $this->entityTypeManager->getStorage('node');
-    $storage->resetCache($ids);
-    $reports = $storage->loadMultiple($ids);
+    if ($saved === NULL) {
+      $storage = $this->entityTypeManager->getStorage('node');
+      $storage->resetCache($ids);
+      $reports = $storage->loadMultiple($ids);
+    }
+    else {
+      $reports = [(int) $saved->id() => $saved];
+    }
     $relatedAreas = $this->relatedAreas($ids);
 
     $areasByReport = [];
@@ -221,17 +258,22 @@ final class AgentReportVisibility {
 
     if ($queryIds !== []) {
       $this->publicHierarchy->resetCache();
-      $visible = $this->asAnonymous(function (AnonymousUserSession $anonymous) use ($queryIds): array {
+      // GeoReport's exclusive cutoff represents the start of a list request.
+      // The save path uses the cutoff of a list request just after this save.
+      $cutoff = $this->time->getRequestTime();
+      if ($saved !== NULL) {
+        $cutoff = max($cutoff, $this->time->getCurrentTime() + 1);
+      }
+      $visible = $this->asAnonymous(function (AnonymousUserSession $anonymous) use ($queryIds, $cutoff): array {
         if (!$this->access->checkNamedRoute(self::PUBLIC_LIST_ROUTE, [], $anonymous)) {
           return [];
         }
         $bundle = $this->configFactory->get('markaspot_open311.settings')->get('bundle') ?? 'service_request';
-        $requestTime = $this->time->getRequestTime();
         $matches = [];
         foreach ($queryIds as $city => $candidates) {
           $found = $this->georeport->createNodeQuery(['jurisdiction_id' => $city], $anonymous)
             ->condition('type', $bundle)
-            ->condition('changed', $requestTime, '<')
+            ->condition('changed', $cutoff, '<')
             ->condition('nid', $candidates, 'IN')->execute();
           // Entity queries can key results by revision ID.
           $matches += array_fill_keys((array) $found, TRUE);
@@ -342,7 +384,7 @@ final class AgentReportVisibility {
   /**
    * Applies the product's closed status rule to a freshly loaded term.
    */
-  private function isClosedStatus(int $status): bool {
+  public function isClosedStatus(int $status): bool {
     if ($status === 0) {
       return FALSE;
     }

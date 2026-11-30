@@ -24,16 +24,18 @@ final class ProposalStore {
    * @return array{id: int, city: int, proposed_category: int, source_category: ?int, source_category_name: ?string, source_revision: ?int, offices: list<int>}|null
    *   The open proposal, if any.
    */
-  public function findOpen(int $nid, string $capability): ?array {
-    $proposal = $this->database->select('markaspot_agent_proposal', 'proposal')
+  public function findOpen(int $nid, string $capability, bool $lock = FALSE): ?array {
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', [
         'id', 'root_jurisdiction', 'proposed_category', 'source_category', 'source_category_name', 'source_revision', 'offices',
       ])
       ->condition('nid', $nid)
       ->condition('capability', $capability)
-      ->condition('open_slot', 1)
-      ->execute()
-      ->fetchAssoc();
+      ->condition('open_slot', 1);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    $proposal = $query->execute()->fetchAssoc();
     return $proposal === FALSE ? NULL : [
       'id' => (int) $proposal['id'],
       'city' => (int) $proposal['root_jurisdiction'],

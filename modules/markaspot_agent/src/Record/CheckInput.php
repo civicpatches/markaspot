@@ -40,6 +40,8 @@ final readonly class CheckInput {
    *   The resolved model combination.
    * @param list<int> $offices
    *   The report's office IDs at capture.
+   * @param bool $instructionBound
+   *   Whether the instruction was already bound during the triggering save.
    */
   public function __construct(
     public int $report,
@@ -55,6 +57,7 @@ final readonly class CheckInput {
     public string $catalogVersion,
     public ModelIdentity $model,
     public array $offices,
+    public bool $instructionBound = FALSE,
   ) {
     if ($report <= 0 || $city <= 0 || $revision <= 0 || $instructionVersion < 0
       || ($category !== NULL && $category <= 0) || ($status !== NULL && $status <= 0)

@@ -7,11 +7,20 @@
 
 declare(strict_types=1);
 
+use Drupal\markaspot_agent\AgentCheckSave;
+
 /**
  * Implements hook_install().
  */
 function markaspot_agent_install(): void {
   \Drupal::database()->insert('markaspot_agent_install')->fields(['id' => 1])->execute();
+}
+
+/**
+ * Implements hook_uninstall().
+ */
+function markaspot_agent_uninstall(): void {
+  \Drupal::service('keyvalue.database')->get(AgentCheckSave::PUBLICATION_COLLECTION)->deleteAll();
 }
 
 /**

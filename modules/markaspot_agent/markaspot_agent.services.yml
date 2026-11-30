@@ -21,6 +21,9 @@ services:
   Drupal\markaspot_agent\AgentRecords:
     arguments: ['@database', '@datetime.time', '@Drupal\markaspot_agent\EventStore', '@Drupal\markaspot_agent\ProposalStore']
 
+  Drupal\markaspot_agent\AgentCheckSave:
+    arguments: ['@keyvalue.database', '@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@Drupal\markaspot_agent\AgentRecords']
+
   Drupal\markaspot_agent\AgentSettings:
     arguments:
       - '@database'
@@ -37,7 +40,17 @@ services:
       - '@Drupal\markaspot_agent\EventStore'
 
   Drupal\markaspot_agent\Hook\AgentHooks:
-    arguments: ['@entity_type.manager', '@database', '@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentAffiliation', '@logger.channel.markaspot_agent']
+    arguments:
+      - '@entity_type.manager'
+      - '@database'
+      - '@Drupal\markaspot_agent\SaveActor'
+      - '@Drupal\markaspot_agent\ProposalStore'
+      - '@Drupal\markaspot_agent\AgentRecords'
+      - '@Drupal\markaspot_agent\AgentAffiliation'
+      - '@logger.channel.markaspot_agent'
+      - '@Drupal\markaspot_agent\AgentCheckSave'
+      - '@Drupal\markaspot_agent\AgentReportVisibility'
+      - '@Drupal\markaspot_agent\AgentSettings'
 
   Drupal\markaspot_agent\ProposalValidityInterface:
     class: Drupal\markaspot_agent\ProposalValidity

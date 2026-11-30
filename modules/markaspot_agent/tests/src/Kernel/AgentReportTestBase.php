@@ -15,6 +15,7 @@ use Drupal\KernelTests\KernelTestBase;
 use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
@@ -192,8 +193,16 @@ abstract class AgentReportTestBase extends KernelTestBase {
       : [];
     $status = $report->get('field_status')->target_id;
     $sourceValue = $source instanceof Term ? new ValueSnapshot((int) $source->id(), $source->getName()) : NULL;
-    $check = $this->records->createCheck(new CheckInput(
-      (int) $report->id(), (int) ($root ?? $this->city)->id(), $capability, CheckTrigger::Published,
+    $nid = (int) $report->id();
+    $city = (int) ($root ?? $this->city)->id();
+    $latest = $this->records->latestCheckForSave($nid, $capability);
+    if ($latest !== NULL && $latest['pending'] && $latest['city'] !== $city) {
+      // Some visibility fixtures deliberately seed a different recorded city.
+      $this->records->recordCheckResult($latest['id'], CheckState::NotChecked, $offices, Cause::AmbiguousArea);
+      $latest = NULL;
+    }
+    $check = $latest !== NULL && $latest['pending'] ? $latest['id'] : $this->records->createCheck(new CheckInput(
+      $nid, $city, $capability, CheckTrigger::Published,
       $sourceValue?->id, $status === NULL ? NULL : (int) $status, (int) $report->getRevisionId(),
       hash('sha256', (string) $report->get('body')->value), 'prompt.3', 17,
       hash('sha256', 'Catalog snapshot'), $this->model(), $offices,

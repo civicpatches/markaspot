@@ -61,6 +61,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     parent::setUp();
     $this->enableModules(['dblog']);
     $this->installSchema('dblog', ['watchdog']);
+    $this->container->get('router.builder')->rebuild();
     $this->createReport(openProposal: FALSE);
   }
 
@@ -202,7 +203,7 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   public function testNoInterveningChangeLeavesProposalOpenAndUnblocked(): void {
     $this->proposal = $this->propose($this->report);
     $this->report->setNewRevision(TRUE);
-    $this->report->set('body', ['value' => 'Edited text', 'format' => 'plain_text'])->save();
+    $this->report->setTitle('Edited title')->save();
 
     $this->runCron();
     $this->assertOpen();

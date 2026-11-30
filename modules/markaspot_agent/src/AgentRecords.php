@@ -54,11 +54,44 @@ final class AgentRecords {
       'text_fingerprint' => $input->textFingerprint,
       'prompt_version' => $input->promptVersion,
       'instruction_version' => $input->instructionVersion,
+      'instruction_bound' => (int) $input->instructionBound,
       'catalog_version' => $input->catalogVersion,
       'offices' => EventStore::encodeOffices($input->offices),
       'state' => CheckState::Waiting->value,
       'created_at' => $this->time->getCurrentTime(),
     ] + $input->model->fields())->execute();
+  }
+
+  /**
+   * Reads the most recent check for the save path, including a set result.
+   *
+   * @return array{id: int, city: int, pending: bool, superseded: bool}|null
+   *   The check's identity and whether its basis is still current.
+   */
+  public function latestCheckForSave(int $report, string $capability): ?array {
+    $row = $this->database->select('markaspot_agent_check', 'c')
+      ->fields('c', ['id', 'root_jurisdiction', 'pending_slot', 'superseded_at'])
+      ->condition('nid', $report)->condition('capability', $capability)
+      ->orderBy('id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
+    return $row === FALSE ? NULL : [
+      'id' => (int) $row['id'],
+      'city' => (int) $row['root_jurisdiction'],
+      'pending' => $row['pending_slot'] !== NULL,
+      'superseded' => $row['superseded_at'] !== NULL,
+    ];
+  }
+
+  /**
+   * Returns the latest work instruction version, or zero if none was saved.
+   */
+  public function latestInstructionVersion(int $city, string $capability, bool $lock = FALSE): int {
+    $query = $this->database->select('markaspot_agent_instruction', 'instruction')
+      ->fields('instruction', ['version'])->condition('gid', $city)
+      ->condition('capability', $capability)->orderBy('version', 'DESC')->range(0, 1);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    return (int) $query->execute()->fetchField();
   }
 
   /**
@@ -82,7 +115,7 @@ final class AgentRecords {
         if (!$textChanged && $category === $input->category) {
           return (int) $current['id'];
         }
-        $cause = $textChanged ? Cause::TextChanged : Cause::CategoryChanged;
+        $cause = $category !== $input->category ? Cause::CategoryChanged : Cause::TextChanged;
         if (!$this->writeSupersession($current, $cause, new EventActor(ActorKind::System, path: $path), $officesBefore, $input->revision, $input->offices)) {
           throw new \LogicException('The unfinished check changed during replacement.');
         }
@@ -187,11 +220,10 @@ final class AgentRecords {
       }
       $fields = ['state' => CheckState::Working->value, 'defer_code' => NULL, 'due_at' => NULL];
       if (!(bool) $row['instruction_bound']) {
-        $version = $this->database->select('markaspot_agent_instruction', 'instruction')
-          ->fields('instruction', ['version'])->condition('gid', $row['root_jurisdiction'])
-          ->condition('capability', $row['capability'])->orderBy('version', 'DESC')
-          ->range(0, 1)->forUpdate()->execute()->fetchField();
-        $fields += ['instruction_version' => (int) $version, 'instruction_bound' => 1];
+        $fields += [
+          'instruction_version' => $this->latestInstructionVersion((int) $row['root_jurisdiction'], $row['capability'], lock: TRUE),
+          'instruction_bound' => 1,
+        ];
       }
       $reserved = $this->database->update('markaspot_agent_check')
         ->fields($fields)
@@ -397,7 +429,11 @@ final class AgentRecords {
     ?ValueSnapshot $before = NULL,
   ): bool {
     return $this->atomic(function () use ($proposal, $end, $actor, $officesBefore, $cause, $after, $revision, $officesAfter, $before): bool {
-      $this->lockReport((int) $this->loadRow('markaspot_agent_proposal', $proposal)['nid']);
+      // Disablement already holds the city lock. The conditional proposal
+      // update arbitrates the end without taking the report lock in reverse.
+      if ($actor->kind !== ActorKind::Operator) {
+        $this->lockReport((int) $this->loadRow('markaspot_agent_proposal', $proposal)['nid']);
+      }
       $row = $this->loadRow('markaspot_agent_proposal', $proposal, lock: TRUE);
       if ($row['open_slot'] === NULL) {
         return FALSE;

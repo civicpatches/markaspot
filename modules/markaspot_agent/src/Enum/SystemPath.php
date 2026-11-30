@@ -12,6 +12,7 @@ enum SystemPath: string {
   case Cron = 'cron';
   case QueueWorker = 'queue_worker';
   case Import = 'import';
+  case ReportSave = 'report_save';
   case CommandLine = 'drush';
   case NoWebRequest = 'no_web_request';
   case ApiKeyAuth = 'api_key_auth';

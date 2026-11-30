@@ -119,7 +119,8 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
     $this->assertSame(1, $this->database->delete('markaspot_agent_check')->condition('finished_at', $cutoff, '<')->execute());
     $checkRow = $this->stored('markaspot_agent_check', $newCheck);
     $this->assertNotSame(hash('sha256', 'Original text'), $checkRow['text_fingerprint']);
-    $this->assertSame([], $this->events());
+    $this->assertSame(['superseded'], array_column($this->events(), 'kind'));
+    $this->assertSame(Cause::CategoryChanged->value, $this->events()[0]['cause']);
 
     $reader = $this->container->get(ProposalStore::class);
     $this->assertTrue($reader->isTargetBlocked($report, (int) $this->source->id(), ProposalStore::CATEGORY_CAPABILITY));

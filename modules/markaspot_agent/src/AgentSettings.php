@@ -59,10 +59,38 @@ final class AgentSettings {
   }
 
   /**
+   * Checks whether any city can have work on a newly inserted report.
+   */
+  public function hasEnabledCity(): bool {
+    return $this->enabledCity(lock: FALSE) !== NULL;
+  }
+
+  /**
    * Checks fresh participation without requiring a tested target.
    */
   public function participates(int $city): bool {
     return $this->evaluate($city)['state']->participates();
+  }
+
+  /**
+   * Locks and reads participation and the resolved identity for a new check.
+   *
+   * The caller holds the report save transaction. Start, stop and disablement
+   * use the same city lock, so none can cross the check creation decision.
+   */
+  public function checkCreationModel(int $city): ?ModelIdentity {
+    if (!$this->database->inTransaction()) {
+      throw new \LogicException('Check creation requires a report save transaction.');
+    }
+    $status = $this->evaluate($city, $this->city($city, lock: TRUE));
+    if (!$status['state']->participates()) {
+      return NULL;
+    }
+    $target = $status['target'];
+    if ($target === NULL || $target['model'] === NULL || $target['host'] === NULL) {
+      throw new \UnexpectedValueException('The participating provider has no resolved identity.');
+    }
+    return new ModelIdentity($target['provider'], $target['model'], $target['host'], $target['api_version']);
   }
 
   /**
@@ -264,13 +292,18 @@ final class AgentSettings {
   /**
    * Evaluates both permission predicates from current settings.
    *
-   * @return array{state: \Drupal\markaspot_agent\Enum\CityState, city: array<string, mixed>, tested: bool, paused: bool, disturbed_since: ?int}
+   * @param int $city
+   *   The city ID.
+   * @param array<string, mixed>|null $row
+   *   The locked city row for check creation, if already read.
+   *
+   * @return array{state: \Drupal\markaspot_agent\Enum\CityState, city: array<string, mixed>, tested: bool, paused: bool, disturbed_since: ?int, target: ?array{provider: string, model: ?string, host: ?string, api_version: ?string, supports_tools: bool}}
    *   The state and independent gates for sending.
    */
-  private function evaluate(int $city): array {
-    $row = $this->city($city);
+  private function evaluate(int $city, ?array $row = NULL): array {
+    $row ??= $this->city($city);
     $tested = $paused = FALSE;
-    $disturbed = NULL;
+    $disturbed = $target = NULL;
     if (empty($row['enabled'])) {
       $state = CityState::Disabled;
     }
@@ -308,6 +341,7 @@ final class AgentSettings {
       'tested' => $tested,
       'paused' => $paused,
       'disturbed_since' => $disturbed,
+      'target' => $target,
     ];
   }
 
@@ -396,11 +430,15 @@ final class AgentSettings {
   }
 
   /**
-   * Reads the enabled city as a current read after locking the installation.
+   * Reads the enabled city, optionally locking it for an operator change.
    */
-  private function enabledCity(): ?int {
-    $city = $this->database->select('markaspot_agent_city', 'c')->fields('c', ['gid'])
-      ->condition('enabled', 1)->range(0, 1)->forUpdate()->execute()->fetchField();
+  private function enabledCity(bool $lock = TRUE): ?int {
+    $query = $this->database->select('markaspot_agent_city', 'c')->fields('c', ['gid'])
+      ->condition('enabled', 1)->range(0, 1);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    $city = $query->execute()->fetchField();
     return $city === FALSE ? NULL : (int) $city;
   }
 

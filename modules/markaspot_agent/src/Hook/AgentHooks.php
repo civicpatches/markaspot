@@ -10,10 +10,15 @@ use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Order\Order;
+use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_agent\AgentAffiliation;
+use Drupal\markaspot_agent\AgentCheckSave;
 use Drupal\markaspot_agent\AgentRecords;
+use Drupal\markaspot_agent\AgentReportVisibility;
+use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\ProposalStore;
@@ -26,14 +31,14 @@ use Drupal\taxonomy\TermInterface;
 use Psr\Log\LoggerInterface;
 
 /**
- * Records one category decision after Group reconciles the report.
+ * Records the check and proposal transitions of the outer report save.
  */
 final class AgentHooks {
 
   /**
-   * Original values and revision for the outer update of each report object.
+   * Original values and revision for the outer save of each report object.
    *
-   * @var \WeakMap<\Drupal\node\NodeInterface, array{before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, offices: list<int>, revision: ?int, actor: \Drupal\markaspot_agent\Record\EventActor, proposal: int, target: int}>
+   * @var \WeakMap<\Drupal\node\NodeInterface, array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool}>
    */
   private \WeakMap $updates;
 
@@ -48,6 +53,9 @@ final class AgentHooks {
     private readonly AgentRecords $records,
     private readonly AgentAffiliation $affiliation,
     private readonly LoggerInterface $logger,
+    private readonly AgentCheckSave $checkSave,
+    private readonly AgentReportVisibility $visibility,
+    private readonly AgentSettings $settings,
   ) {
     $this->updates = new \WeakMap();
   }
@@ -68,41 +76,54 @@ final class AgentHooks {
       }
       // Replace a snapshot left by an earlier save that failed in another hook.
       unset($this->updates[$node]);
-      if ($node->bundle() !== 'service_request' || $node->isNew() || !$node->isDefaultRevision()) {
+      if ($node->bundle() !== 'service_request' || !$node->isDefaultRevision()) {
         return;
       }
-      $original = $node->getOriginal();
-      $category = $this->category($node);
-      if ($original instanceof NodeInterface && $original->isDefaultRevision() && $this->category($original) === $category) {
-        return;
+      $original = NULL;
+      $decision = $before = NULL;
+      $visible = FALSE;
+      if (!$node->isNew()) {
+        $original = $node->getOriginal();
+        // During promotion, Drupal's original can be the pending revision.
+        if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
+          $original = $this->entityTypeManager->getStorage('node')->loadUnchanged($node->id());
+        }
+        if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
+          return;
+        }
+        $original = $original->getUntranslated();
+        $submitted = $node->getUntranslated();
+        $nid = (int) $node->id();
+        $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
+        $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
+        $hasWork = $proposal !== NULL || ($check !== NULL && !$check['superseded']);
+        $category = $this->category($original);
+        $categoryChanged = $category !== $this->category($submitted);
+        if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
+          $before = $this->categorySnapshot($category, $proposal['source_category_name']);
+          $decision = $this->categoryActor($original, $proposal['city'], $this->offices($original));
+        }
+        if (!$hasWork) {
+          $participating = $this->checkSave->hasParticipatingPublication($nid);
+          $publication = !$original->isPublished() && $submitted->isPublished();
+          $unpublication = $participating && $original->isPublished() && !$submitted->isPublished();
+          $textEdit = $participating && $submitted->isPublished()
+            && AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($submitted);
+          if (!$publication && !$unpublication && !$textEdit) {
+            return;
+          }
+        }
+        if ($hasWork && !$categoryChanged && $original->isPublished()) {
+          $visible = $this->visibility->assessSavedReport($original)['reason'] === NULL;
+        }
       }
-      $proposal = $this->proposals->findOpen((int) $node->id(), ProposalStore::CATEGORY_CAPABILITY);
-      if ($proposal === NULL) {
-        return;
-      }
-      // During promotion, Drupal's original can be the pending revision.
-      if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
-        $original = $this->entityTypeManager->getStorage('node')->loadUnchanged($node->id());
-      }
-      if (!$original instanceof NodeInterface || !$original->isDefaultRevision() || $this->category($original) === $category) {
-        return;
-      }
-      // Once the stored category differs from the proposal's origin, only
-      // cron can recover the missed save. A later save has a different actor.
-      if (($proposal['source_revision'] !== NULL || $proposal['source_category'] !== NULL) && $proposal['source_category'] !== $this->category($original)) {
-        return;
-      }
-      $offices = $this->offices($original);
-      $actor = $this->actor->identify();
       $this->updates[$node] = [
-        'before' => $this->categorySnapshot($this->category($original), $proposal['source_category_name']),
-        'offices' => $offices,
+        'original' => $original,
         'revision' => NULL,
-        'actor' => $actor instanceof SystemPath
-          ? new EventActor(ActorKind::System, path: $actor)
-          : $this->affiliation->capture($actor, $original, $proposal['city'], $offices),
-        'proposal' => $proposal['id'],
-        'target' => $proposal['proposed_category'],
+        'proposal' => $proposal['id'] ?? NULL,
+        'decision' => $decision,
+        'before' => $before,
+        'visible' => $visible,
       ];
     }
     catch (\Throwable) {
@@ -114,6 +135,7 @@ final class AgentHooks {
   /**
    * Records the outer revision once SQL has assigned it.
    */
+  #[Hook('node_insert', order: Order::First)]
   #[Hook('node_update', order: Order::First)]
   public function captureRevision(NodeInterface $node): void {
     try {
@@ -129,8 +151,9 @@ final class AgentHooks {
   }
 
   /**
-   * Ends the proposal using the stored category and offices after Group saves.
+   * Applies agent transitions using the final default report after Group saves.
    */
+  #[Hook('node_insert', order: Order::Last)]
   #[Hook('node_update', order: Order::Last)]
   public function finish(NodeInterface $node): void {
     $savepoint = NULL;
@@ -159,20 +182,8 @@ final class AgentHooks {
         // A later product hook may still roll the report transaction back.
         $storage->resetCache([$nid]);
       }
-      $category = $stored instanceof NodeInterface ? $this->category($stored) : NULL;
-      if ($stored instanceof NodeInterface && $update['before']?->id !== $category) {
-        $person = $update['actor']->kind === ActorKind::Person;
-        $end = match (TRUE) {
-          !$person => ProposalEnd::Obsolete,
-          $category === $update['target'] => ProposalEnd::Accepted,
-          default => ProposalEnd::SetManually,
-        };
-        $this->records->decideProposal(
-          $update['proposal'], $end, $update['actor'], $update['offices'],
-          cause: $person ? NULL : Cause::AutomaticCategoryChange,
-          after: $this->categorySnapshot($category), revision: $update['revision'],
-          officesAfter: $this->offices($stored), before: $update['before'],
-        );
+      if ($stored instanceof NodeInterface) {
+        $this->applySave($stored->getUntranslated(), $update, $update['revision']);
       }
       $savepoint->commitOrRelease();
     }
@@ -197,6 +208,171 @@ final class AgentHooks {
       }
       if ($failed) {
         $this->signalSaveFailure($node, $update['proposal'] ?? NULL, $update['revision'] ?? NULL);
+      }
+    }
+  }
+
+  /**
+   * Applies both sets of transitions under the report savepoint.
+   *
+   * @param \Drupal\node\NodeInterface $report
+   *   The untranslated stored report after Group reconciles it.
+   * @param array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool} $update
+   *   The captured outer save.
+   * @param int $revision
+   *   The outer revision responsible for the transition.
+   */
+  private function applySave(NodeInterface $report, array $update, int $revision): void {
+    $nid = (int) $report->id();
+    $original = $update['original'];
+    $published = $report->isPublished();
+    $wasPublished = $original?->isPublished() ?? FALSE;
+    $participatingPublication = $wasPublished && $this->checkSave->hasParticipatingPublication($nid);
+    if (!$published && $wasPublished) {
+      $this->checkSave->forgetPublication($nid);
+    }
+    if ($original === NULL && (!$published || !$this->settings->hasEnabledCity())) {
+      return;
+    }
+    $category = $this->category($report);
+    $previousCategory = $original === NULL ? NULL : $this->category($original);
+    $categoryChanged = $original !== NULL && $previousCategory !== $category;
+    $textChanged = $original !== NULL && AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($report);
+    $trigger = match (TRUE) {
+      !$published => NULL,
+      !$wasPublished => CheckTrigger::Published,
+      $textChanged && $participatingPublication => CheckTrigger::TextChanged,
+      default => NULL,
+    };
+
+    // A category change already determines both ends unless this save can
+    // also create a check, in which case the new input needs a fresh scope.
+    $scope = $categoryChanged && $trigger === NULL
+      ? ['city' => NULL, 'reason' => NULL]
+      : $this->visibility->assessSavedReport($report);
+    $city = $scope['city'];
+    $status = $report->hasField('field_status') ? (int) $report->get('field_status')->target_id : 0;
+    $closed = $this->visibility->isClosedStatus($status);
+    $lostVisibility = ($participatingPublication || $update['visible']) && $scope['reason'] !== NULL;
+    $model = $trigger !== NULL && $city !== NULL ? $this->settings->checkCreationModel($city) : NULL;
+    if ($trigger === CheckTrigger::Published) {
+      if ($model !== NULL) {
+        $this->checkSave->rememberPublication($nid);
+      }
+      else {
+        $this->checkSave->forgetPublication($nid);
+      }
+    }
+    $officesBefore = $original === NULL ? [] : $this->offices($original);
+    $officesAfter = $this->offices($report);
+    $input = $model !== NULL && $city !== NULL && $trigger !== NULL && !$closed && $scope['reason'] === NULL
+      ? $this->checkSave->input($report, $city, $trigger, $model, $category, $status, $officesAfter)
+      : NULL;
+
+    $capability = ProposalStore::CATEGORY_CAPABILITY;
+    $check = $this->records->latestCheckForSave($nid, $capability);
+    $path = $update['decision']?->path ?? SystemPath::ReportSave;
+    if ($check !== NULL && !$check['superseded']
+      && !($input !== NULL && $check['pending'] && $check['city'] === $city)) {
+      $cause = $categoryChanged ? Cause::CategoryChanged
+        : $this->staleCause($check['city'], $city, $published, $lostVisibility, $closed, $textChanged);
+      if ($cause !== NULL) {
+        $this->records->supersedeCheck($check['id'], $cause, $path, $officesBefore, $revision, $officesAfter);
+      }
+    }
+    if ($input !== NULL) {
+      $this->records->createOrReplaceCheck($input, $path, $officesBefore);
+    }
+
+    // A result may have opened a proposal between presave and the report write.
+    // Read it under the current transaction, after taking any check locks.
+    $proposal = $this->proposals->findOpen($nid, $capability, lock: TRUE);
+    if ($proposal === NULL || $original === NULL || $proposal['source_category'] !== $previousCategory) {
+      // A missed category decision belongs to recovery, with its own actor.
+      return;
+    }
+    if ($categoryChanged) {
+      $captured = $update['proposal'] === $proposal['id'] && $update['decision'] !== NULL;
+      $actor = $captured ? $update['decision'] : $this->categoryActor($original, $proposal['city'], $officesBefore);
+      $before = $captured ? $update['before'] : $this->categorySnapshot($previousCategory, $proposal['source_category_name']);
+      $person = $actor->kind === ActorKind::Person;
+      $end = match (TRUE) {
+        !$person => ProposalEnd::Obsolete,
+        $category === $proposal['proposed_category'] => ProposalEnd::Accepted,
+        default => ProposalEnd::SetManually,
+      };
+      $this->records->decideProposal(
+        $proposal['id'], $end, $actor, $officesBefore,
+        cause: $person ? NULL : Cause::AutomaticCategoryChange,
+        after: $this->categorySnapshot($category), revision: $revision,
+        officesAfter: $officesAfter, before: $before,
+      );
+      return;
+    }
+    $cause = $this->staleCause($proposal['city'], $city, $published, $lostVisibility, $closed, $textChanged);
+    if ($cause !== NULL) {
+      $cityMove = $cause === Cause::DifferentCity && $city !== NULL;
+      $this->records->decideProposal(
+        $proposal['id'], ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: $path), $officesBefore,
+        cause: $cause, after: $cityMove ? $this->citySnapshot($city) : NULL, revision: $revision,
+        officesAfter: $officesAfter, before: $cityMove ? $this->citySnapshot($proposal['city']) : NULL,
+      );
+    }
+  }
+
+  /**
+   * Attributes a category change using the report's pre-save affiliation.
+   *
+   * @param \Drupal\node\NodeInterface $original
+   *   The default report before the save.
+   * @param int $city
+   *   The proposal's recorded city.
+   * @param list<int> $offices
+   *   The report offices in their pre-save order.
+   */
+  private function categoryActor(NodeInterface $original, int $city, array $offices): EventActor {
+    $actor = $this->actor->identify();
+    return $actor instanceof SystemPath
+      ? new EventActor(ActorKind::System, path: $actor)
+      : $this->affiliation->capture($actor, $original, $city, $offices);
+  }
+
+  /**
+   * Applies the contracted order after the category decision has priority.
+   */
+  private function staleCause(int $recordedCity, ?int $city, bool $published, bool $lostVisibility, bool $closed, bool $textChanged): ?Cause {
+    return match (TRUE) {
+      $city !== NULL && $recordedCity !== $city => Cause::DifferentCity,
+      !$published => Cause::Unpublished,
+      $lostVisibility => Cause::NoLongerVisible,
+      $closed => Cause::ReportClosed,
+      $textChanged => Cause::TextChanged,
+      default => NULL,
+    };
+  }
+
+  /**
+   * Snapshots the named city before recording a city move.
+   */
+  private function citySnapshot(int $city): ValueSnapshot {
+    $group = $this->entityTypeManager->getStorage('group')->load($city);
+    if (!$group instanceof GroupInterface) {
+      throw new \UnexpectedValueException('The city snapshot is unavailable.');
+    }
+    return new ValueSnapshot($city, (string) $group->label());
+  }
+
+  /**
+   * Removes participation bookkeeping when the product deletes the report.
+   */
+  #[Hook('node_delete')]
+  public function forgetDeletedPublication(NodeInterface $node): void {
+    if ($node->bundle() === 'service_request') {
+      try {
+        $this->checkSave->forgetPublication((int) $node->id());
+      }
+      catch (\Throwable) {
+        $this->signalSaveFailure($node);
       }
     }
   }

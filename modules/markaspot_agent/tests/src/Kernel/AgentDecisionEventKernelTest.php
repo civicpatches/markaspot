@@ -165,8 +165,12 @@ final class AgentDecisionEventKernelTest extends AgentReportTestBase {
    */
   private function assertCompleteDecision(ProposalEnd $end, EventActor $actor, ValueSnapshot $before, ValueSnapshot $after, ?int $revision, ?Cause $cause = NULL, array $officesBefore = [], array $officesAfter = []): void {
     $events = $this->events();
-    $this->assertSame(['proposed', $end->value], array_column($events, 'kind'));
-    [$opening, $event] = $events;
+    $expectedKinds = $cause === Cause::LateCategoryChange
+      ? ['proposed', $end->value]
+      : ['proposed', 'superseded', $end->value];
+    $this->assertSame($expectedKinds, array_column($events, 'kind'));
+    $opening = $events[0];
+    $event = $events[array_key_last($events)];
     $proposal = $this->proposalRow();
     $report = (int) $this->report->id();
     $city = (int) $this->city->id();
