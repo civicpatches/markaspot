@@ -144,6 +144,30 @@ final class AgentSavePrecedenceKernelTest extends AgentSaveTriggerTestBase {
   }
 
   /**
+   * A city that starts after the move cannot inherit the publication trigger.
+   */
+  public function testPublicationDoesNotTransferToAnotherCity(): void {
+    $this->startCity();
+    $report = $this->newReport();
+    $report->save();
+    $this->stored($report)->set('field_jurisdiction', $this->otherCity->id())->save();
+    $this->assertTrue($this->settings->disable((int) $this->city->id()));
+    $this->otherCity->set('field_nuxt_config', '{"features":{"aiProcessing":true}}')->save();
+    $destination = (int) $this->otherCity->id();
+    $this->assertTrue($this->settings->enable($destination, 12345));
+    $this->assertTrue($this->settings->start($destination, $this->operator));
+    $this->assertTrue($this->settings->participates($destination));
+
+    $checks = $this->checks($report);
+    $this->assertCount(1, $checks);
+    $this->assertSame('different_city', $checks[0]['superseded_cause']);
+    $moved = $this->stored($report);
+    $this->assertSame($destination, (int) $moved->get('field_jurisdiction')->target_id);
+    $moved->set('body', ['value' => 'Text after destination start', 'format' => 'plain_text'])->save();
+    $this->assertSame($checks, $this->checks($report));
+  }
+
+  /**
    * Finds and ends a proposal opened after the presave capture.
    */
   public function testProposalOpenedAfterCaptureStillEnds(): void {

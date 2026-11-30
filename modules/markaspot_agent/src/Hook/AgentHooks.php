@@ -18,6 +18,7 @@ use Drupal\markaspot_agent\AgentReportVisibility;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
@@ -104,12 +105,10 @@ final class AgentHooks {
           $decision = $this->categoryActor($original, $proposal['city'], $this->offices($original));
         }
         if (!$hasWork) {
-          $participating = $this->checkSave->hasParticipatingPublication($nid);
-          $publication = !$original->isPublished() && $submitted->isPublished();
-          $unpublication = $participating && $original->isPublished() && !$submitted->isPublished();
-          $textEdit = $participating && $submitted->isPublished()
-            && AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($submitted);
-          if (!$publication && !$unpublication && !$textEdit) {
+          $marked = $this->checkSave->publicationCity($nid) !== NULL;
+          $unpublication = $marked && !$submitted->isPublished();
+          $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
+          if (!$unpublication && (!$mayTrigger || !$this->settings->hasEnabledCity())) {
             return;
           }
         }
@@ -227,50 +226,64 @@ final class AgentHooks {
     $original = $update['original'];
     $published = $report->isPublished();
     $wasPublished = $original?->isPublished() ?? FALSE;
-    $participatingPublication = $wasPublished && $this->checkSave->hasParticipatingPublication($nid);
+    $publicationCity = $wasPublished ? $this->checkSave->publicationCity($nid) : NULL;
     if (!$published && $wasPublished) {
       $this->checkSave->forgetPublication($nid);
     }
-    if ($original === NULL && (!$published || !$this->settings->hasEnabledCity())) {
+    $capability = ProposalStore::CATEGORY_CAPABILITY;
+    $check = $original === NULL ? NULL : $this->records->latestCheckForSave($nid, $capability);
+    $hasWork = $update['proposal'] !== NULL || ($check !== NULL && !$check['superseded']);
+    if (($original === NULL && !$published) || (!$hasWork && !$this->settings->hasEnabledCity())) {
       return;
     }
     $category = $this->category($report);
     $previousCategory = $original === NULL ? NULL : $this->category($original);
     $categoryChanged = $original !== NULL && $previousCategory !== $category;
-    $textChanged = $original !== NULL && AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($report);
-    $trigger = match (TRUE) {
-      !$published => NULL,
-      !$wasPublished => CheckTrigger::Published,
-      $textChanged && $participatingPublication => CheckTrigger::TextChanged,
-      default => NULL,
-    };
-
-    // A category change already determines both ends unless this save can
-    // also create a check, in which case the new input needs a fresh scope.
-    $scope = $categoryChanged && $trigger === NULL
-      ? ['city' => NULL, 'reason' => NULL]
+    $publication = $published && !$wasPublished;
+    $mayTrigger = $published && ($publication || $publicationCity !== NULL);
+    $scope = $categoryChanged && !$mayTrigger
+      ? ['city' => NULL, 'reason' => NULL, 'body_denied' => FALSE]
       : $this->visibility->assessSavedReport($report);
     $city = $scope['city'];
     $status = $report->hasField('field_status') ? (int) $report->get('field_status')->target_id : 0;
     $closed = $this->visibility->isClosedStatus($status);
-    $lostVisibility = ($participatingPublication || $update['visible']) && $scope['reason'] !== NULL;
-    $model = $trigger !== NULL && $city !== NULL ? $this->settings->checkCreationModel($city) : NULL;
-    if ($trigger === CheckTrigger::Published) {
+    $markedHere = $publicationCity !== NULL && $publicationCity === $city;
+    $lostVisibility = $scope['reason'] !== NULL
+      && ($update['visible'] || ($markedHere && ($check['reason'] ?? NULL) !== Cause::NotPublic->value));
+    $model = $city !== NULL && $published && ($publication || $markedHere || $hasWork)
+      ? $this->settings->checkCreationModel($city) : NULL;
+    if ($publication) {
       if ($model !== NULL) {
-        $this->checkSave->rememberPublication($nid);
+        $this->checkSave->rememberPublication($nid, $city);
       }
       else {
         $this->checkSave->forgetPublication($nid);
       }
     }
+    $text = NULL;
+    $textChanged = FALSE;
+    if ($published && !$closed && $scope['reason'] === NULL) {
+      if ($wasPublished && $original !== NULL && ((!$categoryChanged && $hasWork) || ($markedHere && $model !== NULL))
+          && $this->visibility->canViewBody($original)) {
+        $text = AgentReportVisibility::bodyText($report);
+        $textChanged = AgentReportVisibility::bodyText($original) !== $text;
+      }
+      elseif ($publication && $model !== NULL) {
+        $text = AgentReportVisibility::bodyText($report);
+      }
+    }
+    $trigger = match (TRUE) {
+      $publication => CheckTrigger::Published,
+      $markedHere && $textChanged => CheckTrigger::TextChanged,
+      default => NULL,
+    };
+    $notPublic = $publication && $scope['body_denied'];
     $officesBefore = $original === NULL ? [] : $this->offices($original);
     $officesAfter = $this->offices($report);
-    $input = $model !== NULL && $city !== NULL && $trigger !== NULL && !$closed && $scope['reason'] === NULL
-      ? $this->checkSave->input($report, $city, $trigger, $model, $category, $status, $officesAfter)
+    $input = $model !== NULL && $city !== NULL && $trigger !== NULL && !$closed && ($text !== NULL || $notPublic)
+      ? $this->checkSave->input($report, $city, $trigger, $model, $category, $status, $officesAfter, $text)
       : NULL;
 
-    $capability = ProposalStore::CATEGORY_CAPABILITY;
-    $check = $this->records->latestCheckForSave($nid, $capability);
     $path = $update['decision']?->path ?? SystemPath::ReportSave;
     if ($check !== NULL && !$check['superseded']
       && !($input !== NULL && $check['pending'] && $check['city'] === $city)) {
@@ -281,7 +294,10 @@ final class AgentHooks {
       }
     }
     if ($input !== NULL) {
-      $this->records->createOrReplaceCheck($input, $path, $officesBefore);
+      $id = $this->records->createOrReplaceCheck($input, $path, $officesBefore);
+      if ($notPublic) {
+        $this->records->recordCheckResult($id, CheckState::NotChecked, $officesAfter, Cause::NotPublic);
+      }
     }
 
     // A result may have opened a proposal between presave and the report write.

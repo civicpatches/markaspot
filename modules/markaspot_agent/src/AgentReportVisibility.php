@@ -71,17 +71,25 @@ final class AgentReportVisibility {
   /**
    * Resolves visibility for the default report just written by the outer save.
    *
-   * @return array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause}
-   *   The final root and any visibility failure, including body field access.
+   * @return array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, body_denied: bool}
+   *   The final root, any visibility failure, and a separate field denial.
    */
   public function assessSavedReport(NodeInterface $node): array {
     $result = $this->inspect([(int) $node->id()], NULL, $node)[(int) $node->id()];
-    $reason = $result['reason'];
-    if ($reason === NULL && !$this->asAnonymous(static fn (AnonymousUserSession $anonymous): bool =>
-      $node->hasField('body') && $node->getUntranslated()->get('body')->access('view', $anonymous))) {
-      $reason = Cause::NotPublic;
-    }
-    return ['city' => $result['city'], 'reason' => $reason];
+    $bodyDenied = $result['reason'] === NULL && !$this->canViewBody($node);
+    return [
+      'city' => $result['city'],
+      'reason' => $bodyDenied ? Cause::NotPublic : $result['reason'],
+      'body_denied' => $bodyDenied,
+    ];
+  }
+
+  /**
+   * Checks the anonymous field grant without reading the original body.
+   */
+  public function canViewBody(NodeInterface $node): bool {
+    return $this->asAnonymous(static fn (AnonymousUserSession $anonymous): bool =>
+      $node->hasField('body') && $node->getUntranslated()->get('body')->access('view', $anonymous));
   }
 
   /**

@@ -24,7 +24,7 @@ use Symfony\Component\HttpFoundation\Request;
  */
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
-final class AgentAnonymousBodyAccessKernelTest extends AgentVisibilityTestBase {
+final class AgentAnonymousBodyAccessKernelTest extends AgentSaveTriggerTestBase {
 
   /**
    * Whether the body fixture should deny anonymous view.
@@ -40,6 +40,46 @@ final class AgentAnonymousBodyAccessKernelTest extends AgentVisibilityTestBase {
    * Whether the fixture should throw during the anonymous node query.
    */
   private bool $failQuery = FALSE;
+
+  /**
+   * Number of anonymous node queries observed during fixture saves.
+   */
+  private int $anonymousQueries = 0;
+
+  /**
+   * Publishing an unrelated draft skips the agent's visibility query.
+   */
+  public function testPublicationWithoutCityOrPriorWorkSkipsVisibility(): void {
+    $report = $this->newReport(['status' => FALSE]);
+    $report->save();
+    $before = $this->anonymousQueries;
+    $report->setPublished()->save();
+    $this->assertSame($before, $this->anonymousQueries);
+    $this->assertSame([], $this->checks($report));
+  }
+
+  /**
+   * Finishes a participating publication whose original body is inaccessible.
+   */
+  public function testPublicationWithHiddenBodyFinishesWithoutFingerprint(): void {
+    $this->startCity();
+    $report = $this->newReport(['status' => FALSE]);
+    $report->save();
+    $this->denyBody = TRUE;
+    $report->setPublished()->save();
+
+    $checks = $this->checks($report);
+    $this->assertCount(1, $checks);
+    $this->assertSame('published', $checks[0]['trigger_code']);
+    $this->assertSame('not_checked', $checks[0]['state']);
+    $this->assertSame('not_checked', $checks[0]['result']);
+    $this->assertSame(Cause::NotPublic->value, $checks[0]['reason']);
+    $this->assertNull($checks[0]['pending_slot']);
+    $this->assertNotNull($checks[0]['finished_at']);
+    $this->assertSame(str_repeat('0', 64), $checks[0]['text_fingerprint']);
+    $report->setTitle('Unrelated title edit')->save();
+    $this->assertSame($checks, $this->checks($report));
+  }
 
   /**
    * Reads original German plain text with the anonymous field grant.
@@ -229,6 +269,9 @@ final class AgentAnonymousBodyAccessKernelTest extends AgentVisibilityTestBase {
    */
   #[Hook('entity_query_node_alter')]
   public function failAnonymousQuery(QueryInterface $query): void {
+    if ($this->container->get('current_user')->isAnonymous()) {
+      $this->anonymousQueries++;
+    }
     if ($this->failQuery) {
       $this->assertTrue($this->container->get('current_user')->isAnonymous());
       throw new \RuntimeException('Fictional query failure.');

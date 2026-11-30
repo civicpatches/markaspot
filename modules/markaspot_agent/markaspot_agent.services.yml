@@ -22,7 +22,7 @@ services:
     arguments: ['@database', '@datetime.time', '@Drupal\markaspot_agent\EventStore', '@Drupal\markaspot_agent\ProposalStore']
 
   Drupal\markaspot_agent\AgentCheckSave:
-    arguments: ['@keyvalue.database', '@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@Drupal\markaspot_agent\AgentRecords']
+    arguments: ['@keyvalue.database', '@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@Drupal\markaspot_agent\AgentRecords', '@markaspot_group.category_routing']
 
   Drupal\markaspot_agent\AgentSettings:
     arguments:

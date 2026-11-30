@@ -78,6 +78,29 @@ final class AgentCheckTriggerKernelTest extends AgentSaveTriggerTestBase {
   }
 
   /**
+   * Versions the category catalog by resolved office identity and label.
+   */
+  public function testCatalogVersionTracksCategoryOffice(): void {
+    $this->startCity();
+    $office = $this->createOffice('Paving team', $this->target);
+    $report = $this->newReport();
+    $report->save();
+
+    $this->stored($report)->set('body', ['value' => 'Text B', 'format' => 'plain_text'])->save();
+    $office->set('label', 'Street repair team')->save();
+    $this->stored($report)->set('body', ['value' => 'Text C', 'format' => 'plain_text'])->save();
+    $office->set('field_service_categories', [])->save();
+    $this->createOffice('Street repair team', $this->target);
+    $this->stored($report)->set('body', ['value' => 'Text D', 'format' => 'plain_text'])->save();
+
+    $versions = array_column($this->checks($report), 'catalog_version');
+    $this->assertCount(4, $versions);
+    $this->assertSame($versions[0], $versions[1]);
+    $this->assertNotSame($versions[1], $versions[2]);
+    $this->assertNotSame($versions[2], $versions[3]);
+  }
+
+  /**
    * Covers replacement, identical input, and an A/B/A text sequence.
    */
   public function testTextReplacementsAndIdenticalInput(): void {

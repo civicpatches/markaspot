@@ -65,12 +65,12 @@ final class AgentRecords {
   /**
    * Reads the most recent check for the save path, including a set result.
    *
-   * @return array{id: int, city: int, pending: bool, superseded: bool}|null
+   * @return array{id: int, city: int, pending: bool, superseded: bool, reason: ?string}|null
    *   The check's identity and whether its basis is still current.
    */
   public function latestCheckForSave(int $report, string $capability): ?array {
     $row = $this->database->select('markaspot_agent_check', 'c')
-      ->fields('c', ['id', 'root_jurisdiction', 'pending_slot', 'superseded_at'])
+      ->fields('c', ['id', 'root_jurisdiction', 'pending_slot', 'superseded_at', 'reason'])
       ->condition('nid', $report)->condition('capability', $capability)
       ->orderBy('id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
     return $row === FALSE ? NULL : [
@@ -78,6 +78,7 @@ final class AgentRecords {
       'city' => (int) $row['root_jurisdiction'],
       'pending' => $row['pending_slot'] !== NULL,
       'superseded' => $row['superseded_at'] !== NULL,
+      'reason' => $row['reason'],
     ];
   }
 
