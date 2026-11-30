@@ -135,6 +135,30 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
   }
 
   /**
+   * A stored zero falls back to the default for candidate selection.
+   */
+  public function testZeroTermValueFallsBackToPositiveDefault(): void {
+    $this->config('markaspot_archive.settings')->set('default_days', 30)->save();
+    $category = $this->createCategory(0);
+    $old = $this->createRequest($category, 31);
+    $this->createRequest($category, 29);
+
+    self::assertSame([(int) $old->id()], array_keys($this->archive->load()));
+    self::assertSame(['days' => 30, 'source' => 'default'], $this->archive->getArchiveRetention($old));
+  }
+
+  /**
+   * A stored zero without a default prevents archiving.
+   */
+  public function testZeroTermValueWithMissingDefaultPreventsArchiving(): void {
+    $node = $this->createRequest($this->createCategory(0), 31);
+
+    self::assertSame([], $this->archive->load());
+    self::assertSame(ArchiveServiceInterface::ARCHIVE_NOT_ARCHIVABLE, $this->archive->archiveRequest((int) $node->id()));
+    self::assertSame(['days' => 0, 'source' => 'default'], $this->archive->getArchiveRetention($node));
+  }
+
+  /**
    * A positive term override takes effect with or without a default.
    */
   public function testPositiveTermOverride(): void {
@@ -148,18 +172,21 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
   }
 
   /**
-   * Zero and negative periods disable automatic archiving.
+   * Non-positive effective retention disables automatic archiving.
    */
   public function testNonPositiveRetentionDisablesCategory(): void {
     $without_override = $this->createRequest($this->createCategory(), 120);
-    $this->createRequest($this->createCategory(0), 120);
-    $this->createRequest($this->createCategory(-1), 120);
+    $zero = $this->createRequest($this->createCategory(0), 120);
+    $negative = $this->createRequest($this->createCategory(-1), 120);
     $config = $this->config('markaspot_archive.settings');
 
     $config->set('default_days', -1)->save();
     self::assertSame([], $this->archive->load());
     $config->set('default_days', 30)->save();
-    self::assertSame([(int) $without_override->id()], array_keys($this->archive->load()));
+    self::assertEqualsCanonicalizing(
+      [(int) $without_override->id(), (int) $zero->id(), (int) $negative->id()],
+      array_keys($this->archive->load()),
+    );
   }
 
   /**

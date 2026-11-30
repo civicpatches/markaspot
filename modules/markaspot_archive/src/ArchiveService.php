@@ -219,7 +219,7 @@ class ArchiveService implements ArchiveServiceInterface {
    */
   public function load(bool $all = FALSE, bool $advance_rotation = TRUE, bool $log = TRUE): array {
     $config = $this->configFactory->get('markaspot_archive.settings');
-    // Global default days before archive if term override is empty.
+    // Global default days before archive if there is no positive term override.
     $default_days = (int) $config->get('default_days');
     // Status terms eligible for archiving.
     $status_tids = $this->arrayFlatten((array) $config->get('status_archivable'));
@@ -2067,7 +2067,7 @@ class ArchiveService implements ArchiveServiceInterface {
   }
 
   /**
-   * Returns the configured retention period for a category.
+   * Returns the effective retention period for a category.
    *
    * @param int $category_tid
    *   Service category term ID.
@@ -2081,10 +2081,13 @@ class ArchiveService implements ArchiveServiceInterface {
     if ($category_tid > 0) {
       $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($category_tid);
       if ($term && $term->hasField('field_archive_days') && !$term->get('field_archive_days')->isEmpty()) {
-        return [
-          'days' => (int) $term->get('field_archive_days')->value,
-          'source' => 'term override',
-        ];
+        $override = (int) $term->get('field_archive_days')->value;
+        if ($override > 0) {
+          return [
+            'days' => $override,
+            'source' => 'term override',
+          ];
+        }
       }
     }
 
