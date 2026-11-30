@@ -370,6 +370,7 @@ final class ArchiveSearchIndexKernelTest extends KernelTestBase {
         'title' => 'Broken streetlight',
         'field_status' => (string) $open->id(),
         'field_e_mail' => $name . '@example.org',
+        'changed' => strtotime('-31 days'),
       ]);
       $node->save();
       $nids[] = (int) $node->id();

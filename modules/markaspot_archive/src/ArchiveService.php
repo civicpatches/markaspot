@@ -462,7 +462,15 @@ class ArchiveService implements ArchiveServiceInterface {
       }
 
       // A queued request can outlive its category's retention period setting.
-      if ($this->getArchiveRetention($node)['days'] <= 0) {
+      $days = $this->getArchiveRetention($node)['days'];
+      if ($days <= 0) {
+        return self::ARCHIVE_NOT_ARCHIVABLE;
+      }
+
+      $cutoff = strtotime('-' . $days . ' days');
+      $changed = $node->getChangedTime();
+      if ($cutoff === FALSE || $changed === NULL || $changed > $cutoff) {
+        $this->logger->notice('Queued request did not meet the current @days-day archive cutoff.', ['@days' => $days]);
         return self::ARCHIVE_NOT_ARCHIVABLE;
       }
 
@@ -1901,6 +1909,8 @@ class ArchiveService implements ArchiveServiceInterface {
     $category_tid = 0;
     if ($node->hasField('field_category') && !$node->get('field_category')->isEmpty()) {
       $category_tid = (int) $node->get('field_category')->target_id;
+      // A long-running queue worker may still have an older term cached.
+      $this->entityTypeManager->getStorage('taxonomy_term')->resetCache([$category_tid]);
     }
     return $this->getArchiveRetentionForCategory($category_tid, $default_days);
   }

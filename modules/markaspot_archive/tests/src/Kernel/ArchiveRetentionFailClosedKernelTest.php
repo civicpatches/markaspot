@@ -69,12 +69,17 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
     ])->save();
     $this->installConfig(['markaspot_archive']);
 
-    foreach (['field_category', 'field_status'] as $name) {
+    foreach ([
+      'field_category' => 'entity_reference',
+      'field_status' => 'entity_reference',
+      'field_e_mail' => 'email',
+      'field_first_name' => 'string',
+    ] as $name => $type) {
       FieldStorageConfig::create([
         'field_name' => $name,
         'entity_type' => 'node',
-        'type' => 'entity_reference',
-        'settings' => ['target_type' => 'taxonomy_term'],
+        'type' => $type,
+        'settings' => $type === 'entity_reference' ? ['target_type' => 'taxonomy_term'] : [],
       ])->save();
       FieldConfig::create([
         'field_name' => $name,
@@ -211,6 +216,44 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
   }
 
   /**
+   * A queued request must be old enough for the current retention period.
+   */
+  public function testQueuedRequestRechecksCurrentCutoff(): void {
+    $config = $this->config('markaspot_archive.settings');
+    $config->set('anonymize', 1)
+      ->set('anonymize_fields', [
+        'field_e_mail' => 'field_e_mail',
+        'field_first_name' => 'field_first_name',
+      ])
+      ->save();
+    $category = $this->createCategory(0);
+    $contact = ['field_e_mail' => 'citizen@example.org', 'field_first_name' => 'Jane'];
+    $node = $this->createRequest($category, 10, $contact);
+    $nid = (int) $node->id();
+    $queue = $this->container->get('queue')->get('markaspot_archive_queue_worker');
+    // Simulate an item already enqueued under the old zero-day cutoff.
+    $queue->createItem(['nid' => $nid, 'attempts' => 1]);
+    $category->set('field_archive_days', 99)->save();
+
+    $item = $queue->claimItem();
+    self::assertNotFalse($item);
+    self::assertSame(ArchiveServiceInterface::ARCHIVE_NOT_ARCHIVABLE, $this->archive->archiveRequest($item->data['nid']));
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $stored = $storage->loadUnchanged($nid);
+    self::assertSame($node->getChangedTime(), $stored->getChangedTime());
+    self::assertSame($this->archivableStatus, (int) $stored->get('field_status')->target_id);
+    foreach ($contact as $field => $value) {
+      self::assertSame($value, $stored->get($field)->value);
+    }
+
+    $stored->setChangedTime(strtotime('-100 days'))->save();
+    self::assertSame(ArchiveServiceInterface::ARCHIVE_DONE, $this->archive->archiveRequest($nid));
+    $archived = $storage->loadUnchanged($nid);
+    self::assertSame($config->get('status_archived'), (string) $archived->get('field_status')->target_id);
+    self::assertStringEndsWith('@anonymized.off', $archived->get('field_e_mail')->value);
+  }
+
+  /**
    * The update migrates only valid legacy days for empty category fields.
    */
   public function testLegacyRetentionMigrationIsIdempotent(): void {
@@ -290,8 +333,8 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
   /**
    * Creates a published request in an archivable status at the given age.
    */
-  private function createRequest(Term $category, int $age): Node {
-    $node = Node::create([
+  private function createRequest(Term $category, int $age, array $values = []): Node {
+    $node = Node::create($values + [
       'type' => 'service_request',
       'title' => 'Broken streetlight',
       'status' => 1,

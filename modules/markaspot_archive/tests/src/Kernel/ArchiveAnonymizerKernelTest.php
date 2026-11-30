@@ -1942,6 +1942,7 @@ final class ArchiveAnonymizerKernelTest extends KernelTestBase {
     $queued = (int) $this->createRequest([
       'field_status' => (int) $this->openStatusId(),
       'field_e_mail' => 'citizen@example.org',
+      'changed' => strtotime('-31 days'),
     ])->id();
     $revisions = $this->nodeRevisionIds($queued);
     Database::addConnectionInfo('archive_other', 'default', Database::getConnectionInfo('default')['default']);
@@ -2382,6 +2383,7 @@ final class ArchiveAnonymizerKernelTest extends KernelTestBase {
     return $this->createRequest([
       'field_status' => (int) $open_status->id(),
       'field_e_mail' => 'citizen@example.org',
+      'changed' => strtotime('-31 days'),
     ]);
   }
 
