@@ -4,16 +4,30 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_agent;
 
+use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\node\NodeInterface;
 
 /**
- * Checks whether an open proposal can still be shown for a report.
+ * Checks the fresh basis of a proposal before delivery or reopening.
+ *
+ * @phpstan-import-type Basis from \Drupal\markaspot_agent\ProposalStore
  */
 interface ProposalValidityInterface {
 
   /**
-   * Returns whether the proposed category is still valid for the report.
+   * Returns the first invalidating cause, or NULL for a valid proposal.
+   *
+   * @param \Drupal\node\NodeInterface $report
+   *   The same fresh report used for the anonymous visibility assessment.
+   * @param int $city
+   *   The proposal's original city.
+   * @param Basis $proposal
+   *   The proposal's recorded source and target.
+   * @param \Drupal\markaspot_agent\Enum\Cause|null $visibility
+   *   The visibility or status failure already found for the report.
+   * @param bool $undo
+   *   Whether to ignore the target block from this rejection alone.
    */
-  public function isValid(NodeInterface $report, int $target, int $city): bool;
+  public function invalidCause(NodeInterface $report, int $city, array $proposal, ?Cause $visibility, bool $undo = FALSE): ?Cause;
 
 }

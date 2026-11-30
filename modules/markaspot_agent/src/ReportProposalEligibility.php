@@ -7,6 +7,7 @@ namespace Drupal\markaspot_agent;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_group\Service\JurisdictionScopeValidator;
 use Drupal\markaspot_group\Service\OrganisationManagementAccess;
+use Drupal\node\NodeInterface;
 
 /**
  * Resolves the open proposals a person can decide in an addressed city.
@@ -67,18 +68,22 @@ final class ReportProposalEligibility {
     foreach ($this->visibility->assessProposals(array_keys($inputs), $root) as $id => $decision) {
       $report = $decision['report'];
       $input = $inputs[$id];
-      if ($report !== NULL
-        && $report->access('update', $account)
-        && $report->hasField('field_category')
-        && $report->get('field_category')->access('edit', $account)
-        && $input['source'] === AgentCategoryCatalog::current($report)
-        && $this->visibility->canViewBody($report)
-        && $input['fingerprint'] === hash('sha256', AgentReportVisibility::bodyText($report))
-        && $this->validity->isValid($report, $input['target'], $root)) {
-        $eligible[$id] = ['report' => $report, 'target' => $input['target']];
+      if ($report !== NULL && $decision['reason'] === NULL
+        && self::canDecide($report, $account)
+        && $this->validity->invalidCause($report, $root, $input, $decision['reason']) === NULL) {
+        $eligible[$id] = ['report' => $report, 'target' => $input['proposed_category']];
       }
     }
     return $eligible;
+  }
+
+  /**
+   * Applies the product's report and category field update access.
+   */
+  public static function canDecide(NodeInterface $report, AccountInterface $account): bool {
+    return $report->access('update', $account)
+      && $report->hasField('field_category')
+      && $report->get('field_category')->access('edit', $account);
   }
 
 }

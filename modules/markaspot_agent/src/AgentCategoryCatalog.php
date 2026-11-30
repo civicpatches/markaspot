@@ -101,11 +101,30 @@ final class AgentCategoryCatalog {
    *   The category ID.
    * @param Entry $entry
    *   The category as resolved from the current catalog.
+   * @param int|null $ignoreRejection
+   *   The rejected proposal to disregard when checking decision blocks.
    */
-  public function isProposable(NodeInterface $report, int $id, array $entry): bool {
-    return $entry['allowed'] && $entry['leaf'] && $entry['office'] !== NULL
-      && self::current($report) !== $id
-      && !$this->proposals->isTargetBlocked((int) $report->id(), $id, ProposalStore::CATEGORY_CAPABILITY);
+  public function isProposable(NodeInterface $report, int $id, array $entry, ?int $ignoreRejection = NULL): bool {
+    return $entry['office'] !== NULL && $this->isSelectable($report, $id, $entry, $ignoreRejection);
+  }
+
+  /**
+   * Checks target eligibility apart from the presence of a competent office.
+   *
+   * @param \Drupal\node\NodeInterface $report
+   *   The report for which the category would be proposed.
+   * @param int $id
+   *   The category ID.
+   * @param Entry $entry
+   *   The current category catalog entry.
+   * @param int|null $ignoreRejection
+   *   The rejected proposal to disregard when checking decision blocks.
+   */
+  public function isSelectable(NodeInterface $report, int $id, array $entry, ?int $ignoreRejection = NULL): bool {
+    return $entry['allowed'] && $entry['leaf'] && self::current($report) !== $id
+      && !$this->proposals->isTargetBlocked(
+        (int) $report->id(), $id, ProposalStore::CATEGORY_CAPABILITY, ignoreRejection: $ignoreRejection,
+      );
   }
 
 }

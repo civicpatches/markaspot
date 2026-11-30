@@ -54,6 +54,18 @@ final class AgentAffiliation {
   }
 
   /**
+   * Returns the report's office IDs in field order.
+   *
+   * @return list<int>
+   *   The office IDs.
+   */
+  public static function offices(NodeInterface $report): array {
+    return $report->hasField('field_organisation')
+      ? array_values(array_map('intval', array_column($report->get('field_organisation')->getValue(), 'target_id')))
+      : [];
+  }
+
+  /**
    * Classifies a direct city role, then the single-city global fallback.
    */
   public function cityRole(AccountInterface $account, int $city): Affiliation {

@@ -14,12 +14,18 @@ use Drupal\Core\Queue\QueueWorkerManagerInterface;
 use Drupal\Core\Routing\RouteBuildEvent;
 use Drupal\Core\Routing\RoutingEvents;
 use Drupal\Core\Session\AnonymousUserSession;
+use Drupal\group\Entity\GroupRole;
+use Drupal\markaspot_agent\AgentReportVisibility;
+use Drupal\markaspot_agent\ProposalStore;
+use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_ai\Controller\ProcessingController;
 use Drupal\markaspot_ai\Service\DuplicateDetectionService;
 use Drupal\markaspot_ai\Service\EmbeddingService;
+use Drupal\node\NodeAccessRebuild;
 use Drupal\rest\Entity\RestResourceConfig;
 use Drupal\services_api_key_auth\Entity\ApiKey;
 use Drupal\taxonomy\Entity\Term;
+use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -148,6 +154,33 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
    * Cron is automatic even when run during a person's cookie request.
    */
   public function testCronCategoryChangeIsAutomatic(): void {
+    RestResourceConfig::create([
+      'id' => 'georeport_request_index_resource',
+      'plugin_id' => 'georeport_request_index_resource',
+      'granularity' => 'method',
+      'configuration' => [
+        'GET' => ['supported_formats' => ['json'], 'supported_auth' => ['cookie']],
+      ],
+    ])->save();
+    Role::load('anonymous')->grantPermission('access content')
+      ->grantPermission('restful get georeport_request_index_resource')->save();
+    $this->container->get('router.builder')->rebuild();
+    $group = $this->container->get('extension.list.module')->getPath('markaspot_group');
+    $data = Yaml::decode(file_get_contents($group . '/config/install/group.role.jur-anonymous.yml'));
+    $anonymousRole = GroupRole::load($data['id']) ?? GroupRole::create($data);
+    $anonymousRole->set('permissions', $data['permissions'])->save();
+    $this->installOfficeFields();
+    $this->withCookieAccount(fn () => $this->createOffice('Target office', $this->target));
+    $this->container->get(NodeAccessRebuild::class)->rebuild();
+    $this->report = $this->assertStoredCategory($this->source);
+    $city = (int) $this->city->id();
+    $nid = (int) $this->report->id();
+    $current = $this->container->get(AgentReportVisibility::class)->assessProposalContext([$nid], $city)[$nid];
+    $proposal = $this->container->get(ProposalStore::class)->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
+    $this->assertNotNull($proposal);
+    $this->assertNull($this->container->get(ProposalValidityInterface::class)
+      ->invalidCause($this->report, $city, $proposal, $current['reason']));
+
     $this->changeOnCron = TRUE;
     $this->withCookieAccount(function (): void {
       $this->assertTrue($this->container->get('cron')->run());

@@ -4,27 +4,75 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_agent;
 
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\node\NodeInterface;
+use Drupal\node\NodeStorageInterface;
 
 /**
- * Rechecks the target of an open proposal against the current city catalog.
+ * Rechecks the report's basis and target before an open proposal is shown.
+ *
+ * @phpstan-import-type Basis from \Drupal\markaspot_agent\ProposalStore
  */
 final class ProposalValidity implements ProposalValidityInterface {
 
   /**
    * Constructs the proposal validity checker.
    */
-  public function __construct(private readonly AgentCategoryCatalog $catalog) {}
+  public function __construct(
+    private readonly AgentCategoryCatalog $catalog,
+    private readonly AgentReportVisibility $visibility,
+    private readonly EntityTypeManagerInterface $entities,
+    private readonly ProposalCategoryHistory $history,
+  ) {}
 
   /**
    * {@inheritdoc}
    */
-  public function isValid(NodeInterface $report, int $target, int $city): bool {
-    if (!$report->isPublished()) {
+  public function invalidCause(NodeInterface $report, int $city, array $proposal, ?Cause $visibility, bool $undo = FALSE): ?Cause {
+    /** @var \Drupal\node\NodeStorageInterface $storage */
+    $storage = $this->entities->getStorage('node');
+    if ($proposal['source_category'] !== AgentCategoryCatalog::current($report)
+      || $this->hasCategoryDeparture($storage, $report, $proposal)) {
+      return Cause::LateCategoryChange;
+    }
+    if ($visibility !== NULL && $visibility !== Cause::ReportClosed) {
+      return $visibility;
+    }
+    if (!$this->visibility->canViewBody($report)) {
+      return Cause::NoLongerVisible;
+    }
+    if ($visibility === Cause::ReportClosed) {
+      return $visibility;
+    }
+    if ($proposal['text_fingerprint'] !== hash('sha256', AgentReportVisibility::bodyText($report))) {
+      return Cause::TextChanged;
+    }
+
+    $target = $proposal['proposed_category'];
+    $entry = $this->catalog->entries($report, $city, $target)[$target] ?? NULL;
+    if ($entry === NULL || !$this->catalog->isSelectable($report, $target, $entry, $undo ? $proposal['id'] : NULL)) {
+      return Cause::TargetUnavailable;
+    }
+    return $entry['office'] !== NULL ? NULL : Cause::TargetWithoutOffice;
+  }
+
+  /**
+   * Checks retained defaults after a missed category decision.
+   *
+   * @param \Drupal\node\NodeStorageInterface $storage
+   *   The storage holding the retained revisions.
+   * @param \Drupal\node\NodeInterface $report
+   *   The current default report.
+   * @param Basis $proposal
+   *   The proposal's recorded source and target.
+   */
+  private function hasCategoryDeparture(NodeStorageInterface $storage, NodeInterface $report, array $proposal): bool {
+    if ($proposal['source_revision'] === NULL) {
       return FALSE;
     }
-    $entry = $this->catalog->entries($report, $city, $target)[$target] ?? NULL;
-    return $entry !== NULL && $this->catalog->isProposable($report, $target, $entry);
+    [, $after] = $this->history->retainedCategoryChange($storage, $report, $proposal);
+    return $after !== NULL;
   }
 
 }

@@ -22,7 +22,9 @@ use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\ProposalCategoryHistory;
 use Drupal\markaspot_agent\ProposalStore;
+use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
 use Drupal\markaspot_agent\SaveActor;
@@ -57,6 +59,8 @@ final class AgentHooks {
     private readonly AgentCheckSave $checkSave,
     private readonly AgentReportVisibility $visibility,
     private readonly AgentSettings $settings,
+    private readonly ProposalValidityInterface $validity,
+    private readonly ProposalCategoryHistory $history,
   ) {
     $this->updates = new \WeakMap();
   }
@@ -84,6 +88,9 @@ final class AgentHooks {
       $decision = $before = NULL;
       $visible = FALSE;
       if (!$node->isNew()) {
+        // Acquire the node row before sampling the state used for decisions.
+        $nid = (int) $node->id();
+        $this->records->lockReport($nid);
         $original = $node->getOriginal();
         // During promotion, Drupal's original can be the pending revision.
         if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
@@ -94,7 +101,6 @@ final class AgentHooks {
         }
         $original = $original->getUntranslated();
         $submitted = $node->getUntranslated();
-        $nid = (int) $node->id();
         $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
         $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
         $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid);
@@ -102,7 +108,7 @@ final class AgentHooks {
         $categoryChanged = $category !== $this->category($submitted);
         if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
           $before = $this->categorySnapshot($category, $proposal['source_category_name']);
-          $decision = $this->categoryActor($original, $proposal['city'], $this->offices($original));
+          $decision = $this->categoryActor($original, $proposal['city'], AgentAffiliation::offices($original));
         }
         $marked = !$hasPrior && $this->checkSave->publicationCity($nid) !== NULL;
         if (!$hasPrior) {
@@ -219,6 +225,27 @@ final class AgentHooks {
   }
 
   /**
+   * Retains a rejection's invalidation even if an agent event write failed.
+   */
+  #[Hook('node_update', order: Order::Last)]
+  public function trackRejectionEdit(NodeInterface $node): void {
+    if ($node->bundle() !== 'service_request' || !$node->isDefaultRevision() || _markaspot_group_is_syncing()) {
+      return;
+    }
+    try {
+      // The product save already holds the node row. Rejected rows are only
+      // changed by a writer holding that row, so no city lock is required.
+      $report = $node->getUntranslated();
+      $this->records->markRejectionsChanged(
+        (int) $report->id(), $this->category($report), hash('sha256', AgentReportVisibility::bodyText($report)),
+      );
+    }
+    catch (\Throwable) {
+      $this->signalSaveFailure($node, revision: (int) $node->getRevisionId());
+    }
+  }
+
+  /**
    * Applies both sets of transitions under the report savepoint.
    *
    * @param \Drupal\node\NodeInterface $report
@@ -239,8 +266,9 @@ final class AgentHooks {
     }
     $capability = ProposalStore::CATEGORY_CAPABILITY;
     $check = $original === NULL ? NULL : $this->records->latestCheckForSave($nid, $capability);
+    $priorProposal = $original === NULL ? NULL : $this->proposals->findOpen($nid, $capability);
     $hasPrior = $original !== NULL
-      && ($update['proposal'] !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid));
+      && ($priorProposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid));
     if (($original === NULL && !$published) || (!$hasPrior && !$this->settings->hasEnabledCity())) {
       return;
     }
@@ -249,12 +277,19 @@ final class AgentHooks {
     $categoryChanged = $original !== NULL && $previousCategory !== $category;
     $publication = $published && !$wasPublished;
     $mayTrigger = $published && ($publication || $publicationCity !== NULL);
-    // A category decision can be settled without a new visibility lookup
-    // when this publication cannot trigger another check.
+    // Category changes outrank visibility and cannot trigger an initial check.
     $scope = $categoryChanged && !$mayTrigger
       ? ['city' => NULL, 'reason' => NULL, 'body_denied' => FALSE]
       : $this->visibility->assessSavedReport($report);
     $city = $scope['city'];
+    // Save holds the node row. Lock both the old and new work cities before
+    // touching check and proposal rows, even during a city move.
+    $workCities = array_filter([
+      $city,
+      $check['city'] ?? NULL,
+      $priorProposal['city'] ?? NULL,
+    ]);
+    $this->settings->lockWorkCities(...array_values($workCities));
     $status = $report->hasField('field_status') ? (int) $report->get('field_status')->target_id : 0;
     $closed = $this->visibility->isClosedStatus($status);
     $markedHere = $publicationCity !== NULL && $publicationCity === $city;
@@ -292,13 +327,8 @@ final class AgentHooks {
       default => NULL,
     };
     $notPublic = $publication && $scope['body_denied'];
-    // Inaccessible text cannot establish that an earlier sentence is current.
-    if ($hasPrior && ($textChanged || $text === NULL || !$update['visible'])) {
-      $verified = !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
-      $this->records->clearResultText($nid, $verified);
-    }
-    $officesBefore = $original === NULL ? [] : $this->offices($original);
-    $officesAfter = $this->offices($report);
+    $officesBefore = $original === NULL ? [] : AgentAffiliation::offices($original);
+    $officesAfter = AgentAffiliation::offices($report);
     $input = $model !== NULL && $city !== NULL && $trigger !== NULL && !$closed && ($text !== NULL || $notPublic)
       ? $this->checkSave->input($report, $city, $trigger, $model, $category, $status, $officesAfter, $text)
       : NULL;
@@ -319,8 +349,14 @@ final class AgentHooks {
       }
     }
 
-    // A result may have opened a proposal between presave and the report write.
-    // Read it under the current transaction, after taking any check locks.
+    // Inaccessible text cannot establish that an earlier sentence is current.
+    if ($hasPrior && ($textChanged || $text === NULL || !$update['visible'])) {
+      $verified = !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
+      $this->records->clearResultText($nid, $verified);
+    }
+
+    // Take the proposal row after any check locks. Read it again in case a
+    // hook in this save wrote a proposal on the same connection.
     $proposal = $this->proposals->findOpen($nid, $capability, lock: TRUE);
     if ($proposal === NULL || $original === NULL || $proposal['source_category'] !== $previousCategory) {
       // A missed category decision belongs to recovery, with its own actor.
@@ -429,10 +465,10 @@ final class AgentHooks {
   }
 
   /**
-   * Ends open proposals whose stored report no longer has the source category.
+   * Revalidates open proposals and records each invalid proposal's end.
    */
   #[Hook('cron')]
-  public function recoverCategoryChanges(): void {
+  public function revalidateProposals(): void {
     try {
       /** @var \Drupal\node\NodeStorageInterface $storage */
       $storage = $this->entityTypeManager->getStorage('node');
@@ -461,29 +497,52 @@ final class AgentHooks {
    * Checks and ends one proposal under the report's row lock.
    */
   private function recoverReport(int $nid, NodeStorageInterface $storage): void {
-    // Serialize with default revision saves before rereading the proposal.
-    $locked = $this->database->select('node', 'node')->fields('node', ['nid'])
-      ->condition('nid', $nid)->forUpdate()->execute()->fetchField();
-    $proposal = $locked ? $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY) : NULL;
-    if ($proposal === NULL || ($proposal['source_revision'] === NULL && $proposal['source_category'] === NULL)) {
+    $this->records->lockReport($nid);
+    $capability = ProposalStore::CATEGORY_CAPABILITY;
+    $proposal = $this->proposals->findOpen($nid, $capability);
+    if ($proposal === NULL) {
       return;
     }
-    $stored = $storage->loadUnchanged($nid);
-    if (!$stored instanceof NodeInterface || $stored->bundle() !== 'service_request') {
+    $city = $proposal['city'];
+    $this->settings->lockWorkCities($city);
+    $proposal = $this->proposals->findOpen($nid, $capability, lock: TRUE);
+    if ($proposal === NULL) {
       return;
     }
-    [$before, $after] = $this->retainedCategoryChange($storage, $stored, $proposal);
+
+    $current = $this->visibility->assessProposalContext([$nid], $city)[$nid];
+    $stored = $current['report'];
+    // Report deletion removes the proposal with the report.
+    if ($stored === NULL) {
+      return;
+    }
+    $cause = $this->validity->invalidCause($stored, $city, $proposal, $current['reason']);
+    if ($cause === NULL) {
+      return;
+    }
+    $actor = new EventActor(ActorKind::System, path: SystemPath::Cron);
+    if ($cause !== Cause::LateCategoryChange) {
+      $end = ProposalEnd::Withdrawn->allowsCause($cause) ? ProposalEnd::Withdrawn : ProposalEnd::Obsolete;
+      $moved = $cause === Cause::DifferentCity && $current['city'] !== NULL;
+      $this->records->decideProposal(
+        $proposal['id'], $end, $actor, AgentAffiliation::offices($stored), cause: $cause,
+        before: $moved ? $this->citySnapshot($city) : NULL,
+        after: $moved ? $this->citySnapshot($current['city']) : NULL,
+      );
+      return;
+    }
+    [$before, $after] = $this->history->retainedCategoryChange($storage, $stored, $proposal);
     if ($after === NULL) {
       return;
     }
     $attributed = $before === NULL || $after !== $stored
       ? NULL
-      : $this->categoryChangeRevision($stored, $proposal['source_revision']);
+      : $this->history->categoryChangeRevision($stored, $proposal['source_revision']);
     $this->records->decideProposal(
-      $proposal['id'], ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: SystemPath::Cron),
-      $before === NULL ? NULL : $this->offices($before),
+      $proposal['id'], ProposalEnd::Obsolete, $actor,
+      $before === NULL ? NULL : AgentAffiliation::offices($before),
       cause: Cause::LateCategoryChange, after: $this->categorySnapshot($this->category($after)),
-      revision: $attributed, officesAfter: $this->offices($after),
+      revision: $attributed, officesAfter: AgentAffiliation::offices($after),
       before: $this->categorySnapshot($proposal['source_category'], $proposal['source_category_name']),
     );
   }
@@ -510,103 +569,6 @@ final class AgentHooks {
   }
 
   /**
-   * Locates a retained departure and its preceding default revision.
-   *
-   * @param \Drupal\node\NodeStorageInterface $storage
-   *   The report storage.
-   * @param \Drupal\node\NodeInterface $stored
-   *   The current default report.
-   * @param array{source_category: ?int, source_revision: ?int} $proposal
-   *   The category and revision recorded at opening.
-   *
-   * @return array{?\Drupal\node\NodeInterface, ?\Drupal\node\NodeInterface}
-   *   The established predecessor and the observed changed report.
-   */
-  private function retainedCategoryChange(NodeStorageInterface $storage, NodeInterface $stored, array $proposal): array {
-    $sourceCategory = $proposal['source_category'];
-    $sourceRevision = $proposal['source_revision'];
-    $current = (int) $stored->getRevisionId();
-    $onSource = $this->category($stored) === $sourceCategory;
-    $after = $onSource ? NULL : $stored;
-    $firstChanged = $onSource ? NULL : $current;
-    if ($sourceRevision === NULL || (!$onSource && $current <= $sourceRevision)) {
-      return [NULL, $after];
-    }
-
-    $query = $this->database->select('node_revision', 'revision')->fields('revision', ['vid'])
-      ->condition('nid', $stored->id())->condition('revision_default', 1)
-      ->condition('vid', $sourceRevision, '>=')->orderBy('vid', 'DESC');
-    foreach ($query->execute()->fetchCol() as $id) {
-      $id = (int) $id;
-      if (!$onSource && $id > $current) {
-        return [NULL, $after];
-      }
-      if ($id === $current) {
-        continue;
-      }
-      $revision = $storage->loadRevisionUnchanged($id);
-      if (!$revision instanceof NodeInterface) {
-        return [NULL, $after];
-      }
-      $category = $this->category($revision);
-      if ($category === $sourceCategory) {
-        if ($firstChanged !== NULL) {
-          $before = $this->hasRevisionGap($id, $firstChanged) ? NULL : $revision;
-          return [$before, $after];
-        }
-      }
-      elseif ($id > $sourceRevision) {
-        // Keep the last changed snapshot, including subsequent Group routing.
-        $after ??= $revision;
-        $firstChanged = $id;
-      }
-    }
-    return [NULL, $after];
-  }
-
-  /**
-   * Attributes recovery only to a single newer, unambiguous default revision.
-   *
-   * @param \Drupal\node\NodeInterface $stored
-   *   The report's current default revision.
-   * @param int|null $source
-   *   The proposal's original revision.
-   *
-   * @return int|null
-   *   The saving revision when it can be attributed.
-   */
-  private function categoryChangeRevision(NodeInterface $stored, ?int $source): ?int {
-    $current = (int) $stored->getRevisionId();
-    if ($source === NULL || $source >= $current) {
-      return NULL;
-    }
-
-    $history = $this->database->select('node_revision', 'revision');
-    $otherRevisions = $history->fields('revision', ['vid'])
-      ->condition('nid', $stored->id())
-      ->condition($history->orConditionGroup()->condition('vid', $source, '>')->condition('revision_default', 0))
-      ->range(0, 2)->execute()->fetchCol();
-    if (array_map('intval', $otherRevisions) !== [$current]) {
-      return NULL;
-    }
-
-    return $current;
-  }
-
-  /**
-   * Checks whether a deleted revision could separate two retained revisions.
-   */
-  private function hasRevisionGap(int $before, int $after): bool {
-    if ($after <= $before + 1) {
-      return FALSE;
-    }
-    $intervening = $this->database->select('node_revision', 'revision')
-      ->condition('vid', [$before + 1, $after - 1], 'BETWEEN')
-      ->countQuery()->execute()->fetchField();
-    return (int) $intervening !== $after - $before - 1;
-  }
-
-  /**
    * Returns the report's category ID.
    */
   private function category(NodeInterface $node): ?int {
@@ -630,18 +592,6 @@ final class AgentHooks {
       return new ValueSnapshot($id, $retainedName);
     }
     throw new \UnexpectedValueException('The category snapshot is unavailable.');
-  }
-
-  /**
-   * Returns the report's office IDs.
-   *
-   * @return list<int>
-   *   The IDs in field order.
-   */
-  private function offices(NodeInterface $node): array {
-    return $node->hasField('field_organisation')
-      ? array_values(array_map('intval', array_column($node->get('field_organisation')->getValue(), 'target_id')))
-      : [];
   }
 
 }

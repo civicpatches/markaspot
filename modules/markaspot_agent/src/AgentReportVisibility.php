@@ -194,12 +194,34 @@ final class AgentReportVisibility {
    *   The recorded root jurisdiction.
    *
    * @return array<int, array{report: ?\Drupal\node\NodeInterface, reason: ?\Drupal\markaspot_agent\Enum\Cause}>
-   *   Current eligible reports and the applicable visibility or status cause.
+   *   Eligible reports and the applicable visibility or status cause.
    */
   public function assessProposals(array $reports, int $city): array {
+    $eligible = [];
+    foreach ($this->assessProposalContext($reports, $city) as $id => $current) {
+      $eligible[$id] = [
+        'report' => $current['reason'] === NULL ? $current['report'] : NULL,
+        'reason' => $current['reason'],
+      ];
+    }
+    return $eligible;
+  }
+
+  /**
+   * Assesses the report for a decision or a system end, including reason facts.
+   *
+   * @param list<int> $reports
+   *   Candidate report IDs from the proposal store.
+   * @param int $city
+   *   The recorded root jurisdiction.
+   *
+   * @return array<int, array{report: ?\Drupal\node\NodeInterface, city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause}>
+   *   The current reports, actual roots and any visibility or status failure.
+   */
+  public function assessProposalContext(array $reports, int $city): array {
     $decisions = [];
     $closedStatuses = [];
-    foreach ($this->inspect($reports, $city) as $id => $result) {
+    foreach ($this->inspect($reports, $city, currentProposal: TRUE) as $id => $result) {
       $report = $result['report'];
       if ($result['reason'] !== NULL || $report === NULL) {
         $reason = match (TRUE) {
@@ -207,14 +229,16 @@ final class AgentReportVisibility {
           $report !== NULL && !$report->isPublished() => Cause::Unpublished,
           default => Cause::NoLongerVisible,
         };
-        $decisions[$id] = ['report' => NULL, 'reason' => $reason];
+        $decisions[$id] = ['report' => $report, 'city' => $result['root'], 'reason' => $reason];
         continue;
       }
       $status = $this->statusId($report);
       $closed = $closedStatuses[$status] ??= $this->isClosedStatus($status);
-      $decisions[$id] = $closed
-        ? ['report' => NULL, 'reason' => Cause::ReportClosed]
-        : ['report' => $report, 'reason' => NULL];
+      $decisions[$id] = [
+        'report' => $report,
+        'city' => $result['root'],
+        'reason' => $closed ? Cause::ReportClosed : NULL,
+      ];
     }
     return $decisions;
   }
@@ -228,11 +252,14 @@ final class AgentReportVisibility {
    *   The Drupal-recorded city to require, or NULL to establish the city.
    * @param \Drupal\node\NodeInterface|null $saved
    *   The current default report on the save path, if already loaded.
+   * @param bool $currentProposal
+   *   Whether the check concerns current proposal state, including edits made
+   *   after a long-running cron request began.
    *
    * @return array<int, array{city: ?int, root: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, report: ?\Drupal\node\NodeInterface}>
    *   The visibility decision and current untranslated report for each ID.
    */
-  private function inspect(array $ids, ?int $expectedCity, ?NodeInterface $saved = NULL): array {
+  private function inspect(array $ids, ?int $expectedCity, ?NodeInterface $saved = NULL, bool $currentProposal = FALSE): array {
     if ($ids === []) {
       return [];
     }
@@ -299,9 +326,10 @@ final class AgentReportVisibility {
     if ($queryIds !== []) {
       $this->publicHierarchy->resetCache();
       // GeoReport's exclusive cutoff represents the start of a list request.
-      // The save path uses the cutoff of a list request just after this save.
+      // Save and proposal paths use the cutoff of a fresh list request,
+      // including a report committed in the current second.
       $cutoff = $this->time->getRequestTime();
-      if ($saved !== NULL) {
+      if ($saved !== NULL || $currentProposal) {
         $cutoff = max($cutoff, $this->time->getCurrentTime() + 1);
       }
       $visible = $this->asAnonymous(function (AnonymousUserSession $anonymous) use ($queryIds, $cutoff): array {

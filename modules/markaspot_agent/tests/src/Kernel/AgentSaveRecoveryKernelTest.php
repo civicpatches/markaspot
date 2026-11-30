@@ -198,19 +198,6 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
   }
 
   /**
-   * Later default revisions with the source category leave the proposal open.
-   */
-  public function testNoInterveningChangeLeavesProposalOpenAndUnblocked(): void {
-    $this->proposal = $this->propose($this->report);
-    $this->report->setNewRevision(TRUE);
-    $this->report->setTitle('Edited title')->save();
-
-    $this->runCron();
-    $this->assertOpen();
-    $this->assertSourceAndTargetUnblocked();
-  }
-
-  /**
    * An overwritten source revision gives cron no exact saving revision.
    */
   public function testInPlaceChangeEndsWithUnavailableRevision(): void {

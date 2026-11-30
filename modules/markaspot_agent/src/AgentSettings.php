@@ -66,6 +66,22 @@ final class AgentSettings {
   }
 
   /**
+   * Locks the city rows in ID order and returns their operator enablement.
+   *
+   * @return array<int, bool>
+   *   Enablement keyed by city ID.
+   */
+  public function lockWorkCities(int ...$cities): array {
+    $cities = array_unique($cities);
+    sort($cities, SORT_NUMERIC);
+    $enabled = [];
+    foreach ($cities as $city) {
+      $enabled[$city] = !empty($this->city($city, lock: TRUE)['enabled']);
+    }
+    return $enabled;
+  }
+
+  /**
    * Checks whether any city can have work on a newly inserted report.
    */
   public function hasEnabledCity(): bool {
@@ -174,6 +190,8 @@ final class AgentSettings {
    */
   public function disable(int $city): bool {
     return $this->atomic(function () use ($city): bool {
+      // With no report lock to take, follow installation, city, checks,
+      // proposals. Disablement never acquires a report row lock.
       $this->lockInstallation();
       if (empty($this->city($city, lock: TRUE)['enabled'])) {
         return FALSE;

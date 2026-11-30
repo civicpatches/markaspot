@@ -622,7 +622,7 @@ final class AgentRecords {
 
     $proposals = $this->database->select('markaspot_agent_proposal', 'p')->fields('p', ['id', 'nid'])
       ->condition('root_jurisdiction', $city)->condition('open_slot', 1)->orderBy('id')
-      ->execute()->fetchAllKeyed();
+      ->forUpdate()->execute()->fetchAllKeyed();
     foreach ($proposals as $proposal => $report) {
       $this->decideProposal(
         (int) $proposal, ProposalEnd::Withdrawn, $actor,
@@ -780,6 +780,7 @@ final class AgentRecords {
     return $this->atomic(function () use ($check, $source, $target, $offices, $reasoning): ?int {
       $row = $this->loadRow('markaspot_agent_check', $check);
       $this->lockReport((int) $row['nid']);
+      $row = $this->loadRow('markaspot_agent_check', $check, lock: TRUE);
       if ($this->proposals->isTargetBlocked((int) $row['nid'], $target->id, $row['capability'], lock: TRUE)) {
         return NULL;
       }
@@ -878,6 +879,7 @@ final class AgentRecords {
         'end_actor_id' => $actor->account,
         'end_system_path' => $actor->path?->value,
         'end_revision' => $revision,
+        'rejection_changed' => 0,
       ] + $actor->affiliationFields())->condition('id', $proposal)->condition('open_slot', 1)->execute();
       if ($ended !== 1) {
         return FALSE;
@@ -904,6 +906,67 @@ final class AgentRecords {
           ])->execute();
         }
       }
+      return TRUE;
+    });
+  }
+
+  /**
+   * Marks rejected proposals whose recorded basis differs from the saved one.
+   */
+  public function markRejectionsChanged(int $report, ?int $category, string $fingerprint): void {
+    // An UPDATE sees the newest rejection even when presave established an
+    // older read snapshot before it could acquire the report lock.
+    $this->atomic(function () use ($report, $category, $fingerprint): void {
+      $update = $this->database->update('markaspot_agent_proposal')->fields(['rejection_changed' => 1]);
+      $changed = $update->orConditionGroup()->isNull('text_fingerprint')->condition('text_fingerprint', $fingerprint, '<>');
+      if ($category === NULL) {
+        $changed->isNotNull('source_category');
+      }
+      else {
+        $changed->isNull('source_category')->condition('source_category', $category, '<>');
+      }
+      $update->condition('nid', $report)->condition('capability', ProposalStore::CATEGORY_CAPABILITY)
+        ->condition('end_kind', ProposalEnd::Rejected->value)->condition('rejection_changed', 0)
+        ->condition($changed)->execute();
+    });
+  }
+
+  /**
+   * Reopens a validated rejection while holding its report and city locks.
+   *
+   * @param int $proposal
+   *   The rejected proposal.
+   * @param \Drupal\markaspot_agent\Record\EventActor $actor
+   *   The undo actor and their current affiliation.
+   * @param list<int> $offices
+   *   The offices at the time of the undo.
+   */
+  public function undoRejection(int $proposal, EventActor $actor, array $offices): bool {
+    return $this->atomic(function () use ($proposal, $actor, $offices): bool {
+      $row = $this->loadRow('markaspot_agent_proposal', $proposal, lock: TRUE);
+      $updated = $this->database->update('markaspot_agent_proposal')->fields([
+        'open_slot' => 1,
+        'end_kind' => NULL,
+        'end_cause' => NULL,
+        'ended_at' => NULL,
+        'end_actor' => NULL,
+        'end_actor_id' => NULL,
+        'end_system_path' => NULL,
+        'end_revision' => NULL,
+        'affiliation' => NULL,
+        'affiliation_office_id' => NULL,
+        'affiliation_office_name' => NULL,
+      ])->condition('id', $proposal)->condition('end_kind', ProposalEnd::Rejected->value)
+        ->condition('end_actor_id', $actor->account)->condition('rejection_changed', 0)->execute();
+      if ($updated !== 1) {
+        return FALSE;
+      }
+      $this->database->delete('markaspot_agent_decision_block')->condition('proposal_id', $proposal)->execute();
+      $this->events->append(
+        EventKind::RejectionUndone, $actor, (int) $row['root_jurisdiction'], $row['capability'],
+        report: (int) $row['nid'], check: (int) $row['check_id'], proposal: $proposal,
+        officesBefore: $offices, model: $this->model($row),
+      );
       return TRUE;
     });
   }
@@ -1010,7 +1073,12 @@ final class AgentRecords {
   /**
    * Serializes opens and decisions with each other and with report saves.
    */
-  private function lockReport(int $report): void {
+  public function lockReport(int $report): void {
+    // Report save, HTTP decisions, result commit and cron take the node row
+    // first. Then take city rows by ID, before writing checks or proposals.
+    // Result commit and disablement take checks before proposals. Disablement
+    // starts with installation and city and never waits on the node row.
+    // Only the report holder writes that report's decision blocks.
     $this->database->select('node', 'report')->fields('report', ['nid'])
       ->condition('nid', $report)->forUpdate()->execute()->fetchField();
   }

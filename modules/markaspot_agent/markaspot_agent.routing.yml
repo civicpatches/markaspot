@@ -10,3 +10,33 @@ markaspot_agent.report_list_signs:
   options:
     _auth: ['cookie']
     no_cache: TRUE
+
+markaspot_agent.proposal_reject:
+  path: '/api/markaspot-agent/{city}/proposals/{proposal}/reject'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\ProposalDecisionController:reject'
+    _format: 'json'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _csrf_request_header_token: 'TRUE'
+    city: '[1-9][0-9]*'
+    proposal: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
+markaspot_agent.proposal_undo:
+  path: '/api/markaspot-agent/{city}/proposals/{proposal}/undo'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\ProposalDecisionController:undo'
+    _format: 'json'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _csrf_request_header_token: 'TRUE'
+    city: '[1-9][0-9]*'
+    proposal: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE

@@ -220,6 +220,8 @@ function markaspot_agent_schema(): array {
         'end_actor_id' => $optional_id,
         'end_system_path' => $code,
         'end_revision' => $optional_id,
+        // NULL means no edit tracking was active when the row was rejected.
+        'rejection_changed' => ['type' => 'int', 'size' => 'tiny'],
       ] + $affiliation + $provider,
       'primary key' => ['id'],
       'unique keys' => ['open_proposal' => ['nid', 'capability', 'open_slot']],
@@ -316,5 +318,16 @@ function markaspot_agent_update_11002(): void {
   $schema = \Drupal::database()->schema();
   if (!$schema->tableExists('markaspot_agent_request')) {
     $schema->createTable('markaspot_agent_request', markaspot_agent_schema()['markaspot_agent_request']);
+  }
+}
+
+/**
+ * Records intervening category or text edits for rejected proposals.
+ */
+function markaspot_agent_update_11003(): void {
+  $schema = \Drupal::database()->schema();
+  $table = 'markaspot_agent_proposal';
+  if (!$schema->fieldExists($table, 'rejection_changed')) {
+    $schema->addField($table, 'rejection_changed', markaspot_agent_schema()[$table]['fields']['rejection_changed']);
   }
 }

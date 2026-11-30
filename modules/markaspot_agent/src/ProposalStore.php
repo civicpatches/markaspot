@@ -8,6 +8,8 @@ use Drupal\Core\Database\Connection;
 
 /**
  * Reads proposals and retained decision blocks.
+ *
+ * @phpstan-type Basis array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string}
  */
 final class ProposalStore {
 
@@ -21,13 +23,13 @@ final class ProposalStore {
   /**
    * Finds the proposal open for this report at the time of capture.
    *
-   * @return array{id: int, city: int, proposed_category: int, source_category: ?int, source_category_name: ?string, source_revision: ?int, offices: list<int>}|null
+   * @return (Basis&array{city: int, source_category_name: ?string, offices: list<int>})|null
    *   The open proposal, if any.
    */
   public function findOpen(int $nid, string $capability, bool $lock = FALSE): ?array {
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', [
-        'id', 'root_jurisdiction', 'proposed_category', 'source_category', 'source_category_name', 'source_revision', 'offices',
+        'id', 'root_jurisdiction', 'proposed_category', 'source_category', 'source_category_name', 'source_revision', 'text_fingerprint', 'offices',
       ])
       ->condition('nid', $nid)
       ->condition('capability', $capability)
@@ -37,18 +39,14 @@ final class ProposalStore {
     }
     $proposal = $query->execute()->fetchAssoc();
     return $proposal === FALSE ? NULL : [
-      'id' => (int) $proposal['id'],
       'city' => (int) $proposal['root_jurisdiction'],
-      'proposed_category' => (int) $proposal['proposed_category'],
-      'source_category' => isset($proposal['source_category']) ? (int) $proposal['source_category'] : NULL,
       'source_category_name' => $proposal['source_category_name'],
-      'source_revision' => isset($proposal['source_revision']) ? (int) $proposal['source_revision'] : NULL,
       'offices' => json_decode($proposal['offices'] ?? '[]', TRUE, flags: JSON_THROW_ON_ERROR),
-    ];
+    ] + self::basis($proposal);
   }
 
   /**
-   * Returns report IDs with an open proposal and a recorded source category.
+   * Returns report IDs with an open proposal.
    *
    * @return iterable<int>
    *   Report IDs, including proposals that started without a category.
@@ -58,7 +56,6 @@ final class ProposalStore {
     $result = $query->fields('proposal', ['nid'])
       ->condition('capability', $capability)
       ->condition('open_slot', 1)
-      ->condition($query->orConditionGroup()->isNotNull('source_category')->isNotNull('source_revision'))
       ->execute();
     while (($nid = $result->fetchField()) !== FALSE) {
       yield (int) $nid;
@@ -68,11 +65,14 @@ final class ProposalStore {
   /**
    * Checks whether a retained decision blocks this target for the report.
    */
-  public function isTargetBlocked(int $nid, int $category, string $capability, bool $lock = FALSE): bool {
+  public function isTargetBlocked(int $nid, int $category, string $capability, bool $lock = FALSE, ?int $ignoreRejection = NULL): bool {
     $blocks = $this->database->select('markaspot_agent_decision_block', 'decision');
     $proposal = $blocks->innerJoin('markaspot_agent_proposal', 'proposal', 'proposal.id = decision.proposal_id');
     $blocks->fields('decision', ['category_id'])->condition('decision.nid', $nid)
       ->condition('decision.category_id', $category)->condition("$proposal.capability", $capability)->range(0, 1);
+    if ($ignoreRejection !== NULL) {
+      $blocks->condition('decision.proposal_id', $ignoreRejection, '<>');
+    }
     if ($lock) {
       $blocks->forUpdate();
     }
@@ -97,7 +97,7 @@ final class ProposalStore {
    * @param list<int|string>|null $reportIds
    *   The requested report IDs, or NULL for the whole root.
    *
-   * @return array<int, array{target: int, source: ?int, fingerprint: ?string}>
+   * @return array<int, Basis>
    *   Open proposal inputs keyed by report ID.
    */
   public function openInputs(int $root, string $capability, ?array $reportIds = NULL): array {
@@ -105,7 +105,7 @@ final class ProposalStore {
       return [];
     }
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
-      ->fields('proposal', ['nid', 'proposed_category', 'source_category', 'text_fingerprint'])
+      ->fields('proposal', ['nid', 'id', 'proposed_category', 'source_category', 'source_revision', 'text_fingerprint'])
       ->condition('root_jurisdiction', $root)
       ->condition('capability', $capability)
       ->condition('open_slot', 1);
@@ -114,13 +114,56 @@ final class ProposalStore {
     }
     $inputs = [];
     foreach ($query->execute() as $row) {
-      $inputs[(int) $row->nid] = [
-        'target' => (int) $row->proposed_category,
-        'source' => $row->source_category === NULL ? NULL : (int) $row->source_category,
-        'fingerprint' => $row->text_fingerprint,
-      ];
+      $inputs[(int) $row->nid] = self::basis((array) $row);
     }
     return $inputs;
+  }
+
+  /**
+   * Reads the immutable binding and current end of a decision target.
+   *
+   * @return (Basis&array{report: int, city: int, open: bool, end: ?string, actor: ?int, changed: bool})|null
+   *   The bound proposal, if found.
+   */
+  public function decisionInput(int $id, bool $lock = FALSE): ?array {
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->fields('proposal', [
+        'nid', 'root_jurisdiction', 'id', 'proposed_category', 'source_category',
+        'source_revision', 'text_fingerprint', 'open_slot', 'end_kind',
+        'end_actor_id', 'rejection_changed',
+      ])
+      ->condition('id', $id)->condition('capability', self::CATEGORY_CAPABILITY);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    $row = $query->execute()->fetchAssoc();
+    return $row === FALSE ? NULL : [
+      'report' => (int) $row['nid'],
+      'city' => (int) $row['root_jurisdiction'],
+      'open' => $row['open_slot'] !== NULL,
+      'end' => $row['end_kind'],
+      'actor' => isset($row['end_actor_id']) ? (int) $row['end_actor_id'] : NULL,
+      'changed' => (bool) ($row['rejection_changed'] ?? 1),
+    ] + self::basis($row);
+  }
+
+  /**
+   * Normalizes the source and target used for fresh validation.
+   *
+   * @param array<string, mixed> $row
+   *   The selected proposal columns.
+   *
+   * @return Basis
+   *   The proposal basis.
+   */
+  private static function basis(array $row): array {
+    return [
+      'id' => (int) $row['id'],
+      'proposed_category' => (int) $row['proposed_category'],
+      'source_category' => isset($row['source_category']) ? (int) $row['source_category'] : NULL,
+      'source_revision' => isset($row['source_revision']) ? (int) $row['source_revision'] : NULL,
+      'text_fingerprint' => $row['text_fingerprint'],
+    ];
   }
 
   /**

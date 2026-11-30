@@ -7,6 +7,7 @@ namespace Drupal\Tests\markaspot_agent\Kernel;
 use Drupal\Core\Database\Database;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\node\Entity\Node;
 use Drupal\node\NodeInterface;
@@ -305,8 +306,8 @@ final class AgentReportListValidityFixture implements ProposalValidityInterface 
   /**
    * {@inheritdoc}
    */
-  public function isValid(NodeInterface $report, int $target, int $city): bool {
-    return (int) $report->id() !== $this->staleReport;
+  public function invalidCause(NodeInterface $report, int $city, array $proposal, ?Cause $visibility, bool $undo = FALSE): ?Cause {
+    return (int) $report->id() === $this->staleReport ? Cause::TargetUnavailable : $visibility;
   }
 
 }
