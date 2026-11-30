@@ -11,7 +11,9 @@
 
 declare(strict_types=1);
 
+use Drupal\markaspot_group\Service\RoutingLog;
 use Drupal\markaspot_group\Service\WorkspaceTier;
+use Psr\Log\LoggerInterface;
 use Drupal\service_request\RevisionLog;
 use Drupal\markaspot_nuxt\JsonApi\CachedCountEntityResource;
 use Symfony\Component\Routing\Route;
@@ -3813,7 +3815,7 @@ function _markaspot_group_filter_organisation_field_by_jurisdiction(
   $jurisdiction_id = _markaspot_group_node_jurisdiction_id($node);
   if ($jurisdiction_id === NULL) {
     if ($clear_when_unresolved) {
-      \Drupal::logger('markaspot_group')->warning(
+      _markaspot_group_routing_logger()->warning(
         'Node @nid: cannot resolve field_jurisdiction. Removing field_organisation to avoid cross-tenant drift.',
         ['@nid' => $node->id() ? (int) $node->id() : 'new']
       );
@@ -3868,7 +3870,7 @@ function _markaspot_group_filter_org_ids_by_jurisdiction(
   foreach ($org_ids as $org_id) {
     $group = $groups[$org_id] ?? NULL;
     if (!$group instanceof GroupInterface || $group->bundle() !== _markaspot_group_get_org_group_type()) {
-      \Drupal::logger('markaspot_group')->warning(
+      _markaspot_group_routing_logger()->warning(
         'Node @nid: field_organisation references invalid org group @gid. Removing from field.',
         [
           '@nid' => $node_id ?? 'new',
@@ -3882,7 +3884,7 @@ function _markaspot_group_filter_org_ids_by_jurisdiction(
       $org_jurisdiction_id = $group->hasField('field_jurisdiction') && !$group->get('field_jurisdiction')->isEmpty()
         ? (int) $group->get('field_jurisdiction')->target_id
         : 'none';
-      \Drupal::logger('markaspot_group')->warning(
+      _markaspot_group_routing_logger()->warning(
         'Cross-tenant mismatch: node @nid (jur=@node_jur) assigned to org @gid (jur=@org_jur). Removing from field_organisation.',
         [
           '@nid' => $node_id ?? 'new',
@@ -3929,7 +3931,7 @@ function _markaspot_group_rederive_org_on_category_change(NodeInterface $node): 
   $new_org_valid = $new_org_group_id
     && _markaspot_group_org_matches_jurisdiction($new_org_group_id, $current_jurisdiction_id);
   if ($new_org_group_id && !$new_org_valid) {
-    \Drupal::logger('markaspot_group')->warning(
+    _markaspot_group_routing_logger()->warning(
       'Category change derived org @gid outside node jurisdiction @jur_id. Leaving field_organisation without that org.',
       [
         '@gid' => $new_org_group_id,
@@ -5827,6 +5829,13 @@ function _markaspot_group_set_notifications_silenced(bool $silenced): void {
 }
 
 /**
+ * Returns the logger for category routing and jurisdiction filtering.
+ */
+function _markaspot_group_routing_logger(): LoggerInterface {
+  return RoutingLog::channel(\Drupal::logger('markaspot_group'));
+}
+
+/**
  * Derives the organisation group from a node's category term.
  *
  * When a jurisdiction ID is provided, first searches for an org in that
@@ -5892,7 +5901,7 @@ function _markaspot_group_derive_org_from_category(NodeInterface $node, ?int $ju
       if ($org_ids !== [] && $level === 0) {
         $org_id = (int) reset($org_ids);
         if (count($org_ids) > 1) {
-          \Drupal::logger('markaspot_group')->warning(
+          _markaspot_group_routing_logger()->warning(
             'Category @tid maps to multiple organisation groups in its own jurisdiction @jurisdiction. Using first match @org_id for compatibility.',
             [
               '@tid' => $category_tid,
@@ -5901,7 +5910,7 @@ function _markaspot_group_derive_org_from_category(NodeInterface $node, ?int $ju
             ]
           );
         }
-        \Drupal::logger('markaspot_group')->notice(
+        _markaspot_group_routing_logger()->notice(
           'Jurisdiction-aware org derivation: category TID=@tid matched org @org_id in jurisdiction @jur_id.',
           [
             '@tid' => $category_tid,
@@ -5913,7 +5922,7 @@ function _markaspot_group_derive_org_from_category(NodeInterface $node, ?int $ju
       }
       if (count($org_ids) === 1) {
         $org_id = (int) reset($org_ids);
-        \Drupal::logger('markaspot_group')->notice(
+        _markaspot_group_routing_logger()->notice(
           'Jurisdiction-aware org derivation: category TID=@tid matched org @org_id in jurisdiction @jur_id.',
           [
             '@tid' => $category_tid,
@@ -5924,7 +5933,7 @@ function _markaspot_group_derive_org_from_category(NodeInterface $node, ?int $ju
         return $org_id;
       }
       if (count($org_ids) > 1) {
-        \Drupal::logger('markaspot_group')->warning(
+        _markaspot_group_routing_logger()->warning(
           'Category @tid maps to multiple organisation groups in jurisdiction @jurisdiction. Skipping automatic assignment.',
           [
             '@tid' => $category_tid,
@@ -5940,7 +5949,7 @@ function _markaspot_group_derive_org_from_category(NodeInterface $node, ?int $ju
 
   // Strategy 2: Fallback to root-level org via field_category_gid.
   if (!$term->hasField('field_category_gid') || $term->get('field_category_gid')->isEmpty()) {
-    \Drupal::logger('markaspot_group')->warning(
+    _markaspot_group_routing_logger()->warning(
       'Cannot derive organisation for service request @nid: category term @tid has no org mapping for jurisdiction @jur_id and field_category_gid is empty.',
       [
         '@nid' => $node->id() ?? 'new',
@@ -5953,7 +5962,7 @@ function _markaspot_group_derive_org_from_category(NodeInterface $node, ?int $ju
 
   $org_group_id = _markaspot_group_category_gid_value($term);
   if ($org_group_id === NULL) {
-    \Drupal::logger('markaspot_group')->warning(
+    _markaspot_group_routing_logger()->warning(
       'Category term @tid has no numeric group mapping in field_category_gid.',
       ['@tid' => $term->id()]
     );
@@ -5963,14 +5972,14 @@ function _markaspot_group_derive_org_from_category(NodeInterface $node, ?int $ju
   // Verify the referenced group exists and is an org group.
   $group = $group_storage->load($org_group_id);
   if (!$group || $group->bundle() !== 'org') {
-    \Drupal::logger('markaspot_group')->warning(
+    _markaspot_group_routing_logger()->warning(
       'Category term @tid references non-existent or non-org group @gid via field_category_gid.',
       ['@tid' => $term->id(), '@gid' => $org_group_id]
     );
     return NULL;
   }
   if (!$group->isPublished()) {
-    \Drupal::logger('markaspot_group')->warning(
+    _markaspot_group_routing_logger()->warning(
       'Category term @tid maps to inactive organisation group @gid via field_category_gid.',
       ['@tid' => $term->id(), '@gid' => $org_group_id]
     );

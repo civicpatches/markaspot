@@ -206,7 +206,7 @@ class ParentTreeResolver {
       $currentId = (int) $group->id();
 
       if (in_array($currentId, $visited, TRUE)) {
-        $this->logger->error(
+        RoutingLog::channel($this->logger)->error(
           sprintf('Circular parent reference detected at %s @id.', $this->noun),
           ['@id' => $currentId]
         );
@@ -215,7 +215,7 @@ class ParentTreeResolver {
       $visited[] = $currentId;
 
       if (count($visited) > self::MAX_HIERARCHY_DEPTH) {
-        $this->logger->error(
+        RoutingLog::channel($this->logger)->error(
           sprintf('Maximum parent hierarchy depth exceeded at %s @id.', $this->noun),
           ['@id' => $currentId]
         );
@@ -440,7 +440,7 @@ class ParentTreeResolver {
       $currentId = (int) $group->id();
 
       if (in_array($currentId, $visited, TRUE)) {
-        $this->logger->error(
+        RoutingLog::channel($this->logger)->error(
           sprintf('Circular parent reference detected at %s @id.', $this->noun),
           ['@id' => $currentId]
         );
@@ -449,7 +449,7 @@ class ParentTreeResolver {
       $visited[] = $currentId;
 
       if (count($visited) > self::MAX_HIERARCHY_DEPTH) {
-        $this->logger->error(
+        RoutingLog::channel($this->logger)->error(
           sprintf('Maximum parent hierarchy depth exceeded at %s @id.', $this->noun),
           ['@id' => $currentId]
         );
@@ -736,7 +736,7 @@ class ParentTreeResolver {
    *   The actual group bundle.
    */
   protected function logWrongBundle(string $operation, int $groupId, string $bundle): void {
-    $this->logger->warning(
+    RoutingLog::channel($this->logger)->warning(
       sprintf('Expected %s group while trying to @operation, got @bundle group @id.', $this->noun),
       [
         '@operation' => $operation,
@@ -759,7 +759,7 @@ class ParentTreeResolver {
       return;
     }
 
-    $this->logger->warning(
+    RoutingLog::channel($this->logger)->warning(
       sprintf('Unable to @operation because %s group @id does not exist.', $this->noun),
       [
         '@operation' => $operation,
@@ -779,7 +779,7 @@ class ParentTreeResolver {
    *   The rejected child group ID.
    */
   protected function logRejectedEdge(string $operation, int $parentId, int $childId): void {
-    $this->logger->warning(
+    RoutingLog::channel($this->logger)->warning(
       sprintf('Rejected %s hierarchy edge while trying to @operation: parent @parent_id, child @child_id.', $this->noun),
       [
         '@operation' => $operation,
