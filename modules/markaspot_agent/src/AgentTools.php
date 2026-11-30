@@ -20,6 +20,8 @@ use Drupal\node\NodeInterface;
  */
 final class AgentTools {
 
+  public const STALE_TOOL_RESULT = 'stale_tool_result';
+
   /**
    * Constructs the category capability's tools.
    */
@@ -35,23 +37,35 @@ final class AgentTools {
    * Prepares a check for a request, or signals that no request may be sent.
    *
    * Call before reserving the first attempt and immediately before sending
-   * each request, including requests containing earlier tool results.
+   * each request. Pass every earlier read result that the request will reuse.
+   *
+   * @param int $check
+   *   The pending check.
+   * @param list<array{tool: ToolName, result: array<mixed>}> $earlierReads
+   *   The original masked results of read tools that will be reused.
    *
    * @return array{instruction: ?string}|null
    *   The masked work instruction when a request may proceed.
+   *
+   * @throws \UnexpectedValueException
+   *   The fixed refusal code when an earlier result cannot be reused.
    */
-  public function prepare(int $check): ?array {
+  public function prepare(int $check, array $earlierReads = []): ?array {
     $binding = $this->records->pendingToolCheck($check);
     if ($binding === NULL) {
       return NULL;
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check): ?array {
+    return $this->records->withReportLock($binding['report'], function () use ($check, $earlierReads): ?array {
       $binding = $this->records->pendingToolCheck($check);
       if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE)) {
         return NULL;
       }
       $read = $this->visibility->readReport($binding['report'], $binding['city']);
       $report = $read['report'];
+      $text = $read['text'];
+      if ($earlierReads !== [] && ($report === NULL || !$this->matches($binding, $report, $text))) {
+        throw new \UnexpectedValueException(self::STALE_TOOL_RESULT);
+      }
       if ($report === NULL) {
         $reason = $read['reason'];
         if ($reason !== NULL && CheckState::NotChecked->allowsReason($reason)) {
@@ -59,10 +73,18 @@ final class AgentTools {
         }
         return NULL;
       }
-      if (!$this->matches($binding, $report, $read['text'])) {
+      if ($text === NULL || !$this->matches($binding, $report, $text)) {
         return NULL;
       }
-      foreach ($this->catalog->entries($report, $binding['city']) as $id => $entry) {
+      $entries = $this->catalog->entries($report, $binding['city']);
+      $projections = [];
+      foreach ($earlierReads as ['tool' => $tool, 'result' => $result]) {
+        $projections[$tool->value] ??= $this->project($tool, $report, $text, $entries);
+        if ($projections[$tool->value] !== $result) {
+          throw new \UnexpectedValueException(self::STALE_TOOL_RESULT);
+        }
+      }
+      foreach ($entries as $id => $entry) {
         if ($this->catalog->isProposable($report, $id, $entry)) {
           $text = $this->settings->instruction($binding['city'], ProposalStore::CATEGORY_CAPABILITY, $binding['instruction']);
           return ['instruction' => $text === NULL ? NULL : $this->mask->outgoing($text)];
@@ -113,20 +135,14 @@ final class AgentTools {
       if ($report === NULL || $text === NULL || !$this->matches($binding, $report, $text)) {
         return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
       }
-      if ($tool === ToolName::ReadReport) {
-        $current = $binding['category'];
-        $entry = $current === NULL ? NULL : ($this->catalog->entries($report, $binding['city'], $current)[$current] ?? NULL);
-        $output = [
-          'body' => $text,
-          'created' => gmdate('c', (int) $report->getCreatedTime()),
-          'current_category' => $entry['name'] ?? NULL,
-        ];
-      }
-      else {
-        $output = ['categories' => $this->tree($report, $this->catalog->entries($report, $binding['city']))];
-      }
+      $entries = match (TRUE) {
+        $tool === ToolName::ReadCategories => $this->catalog->entries($report, $binding['city']),
+        $binding['category'] !== NULL => $this->catalog->entries($report, $binding['city'], $binding['category']),
+        default => [],
+      };
+      $output = $this->project($tool, $report, $text, $entries);
       $this->records->recordToolCall($attempt, $tool);
-      return $this->mask->payload($output);
+      return $output;
     }
 
     $sentence = $reason === NULL ? NULL : $this->mask->sentence($reason);
@@ -182,6 +198,33 @@ final class AgentTools {
   private function matches(array $binding, NodeInterface $report, ?string $text): bool {
     return $text !== NULL && hash('sha256', $text) === $binding['fingerprint']
       && AgentCategoryCatalog::current($report) === $binding['category'];
+  }
+
+  /**
+   * Builds the same masked projection for a fresh read and for reuse checks.
+   *
+   * @param \Drupal\markaspot_agent\Enum\ToolName $tool
+   *   The read tool.
+   * @param \Drupal\node\NodeInterface $report
+   *   The report visible to an anonymous reader.
+   * @param string $text
+   *   The original body read with anonymous access.
+   * @param array<int, Entry> $entries
+   *   The current category or the full catalog, as needed by the tool.
+   *
+   * @return array<mixed>
+   *   The model-facing result.
+   */
+  private function project(ToolName $tool, NodeInterface $report, string $text, array $entries): array {
+    return $this->mask->payload(match ($tool) {
+      ToolName::ReadReport => [
+        'body' => $text,
+        'created' => gmdate('c', (int) $report->getCreatedTime()),
+        'current_category' => $entries[AgentCategoryCatalog::current($report)]['name'] ?? NULL,
+      ],
+      ToolName::ReadCategories => ['categories' => $this->tree($report, $entries)],
+      default => throw new \UnexpectedValueException(self::STALE_TOOL_RESULT),
+    });
   }
 
   /**

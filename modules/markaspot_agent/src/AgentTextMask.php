@@ -18,6 +18,30 @@ final class AgentTextMask {
   public const MAX_REASON_LENGTH = 200;
 
   /**
+   * IBAN country codes grouped by total length, from Symfony's IBAN formats.
+   */
+  private const IBAN_COUNTRIES = [
+    15 => 'NO',
+    16 => 'BE',
+    18 => 'DK|FI|FK|FO|GL|NL|SD',
+    19 => 'MK|SI',
+    20 => 'AT|BA|EE|KZ|LT|LU|MN|XK',
+    21 => 'CH|HR|LI|LV',
+    22 => 'BG|BH|CR|DE|GB|GE|IE|ME|RS|VA',
+    23 => 'AE|GI|IL|IQ|OM|SO|TL',
+    24 => 'AD|CZ|ES|MD|PK|RO|SA|SE|SK|TN|VG',
+    25 => 'AO|CV|GW|LY|MZ|PT|ST',
+    26 => 'DZ|IR|IS|TR',
+    27 => 'BI|CF|CG|CM|DJ|FR|GA|GQ|GR|IT|KM|MC|MG|MR|SM|TD',
+    28 => 'AL|AZ|BF|BJ|BY|CI|CY|DO|GT|HN|HU|LB|MA|ML|NE|NI|PL|SN|SV|TG',
+    29 => 'BR|EG|PS|QA|UA',
+    30 => 'JO|KW|MU|YE',
+    31 => 'MT|SC',
+    32 => 'LC',
+    33 => 'RU',
+  ];
+
+  /**
    * Masks email, IBAN and phone patterns in that order.
    */
   public function outgoing(string $text): string {
@@ -32,13 +56,27 @@ final class AgentTextMask {
 
     return $this->replace($text, [
       '/(?<![\p{L}\p{N}._%+-])' . $local . $at . $label . '(?:' . $dot . $label . ')*' . $dot . '\p{L}{2,}(?![\p{L}\p{N}])/iu' => self::EMAIL,
-      '/(?<![\p{L}\p{N}])de\d{2}(?:[ -]?\d{4}){4}[ -]?\d{2}(?![\p{L}\p{N}])/iu' => self::IBAN,
-      '/(?<![\p{L}\p{N}])[a-z]{2}\d{2}(?:[ -]?[a-z0-9]{4}){2,7}(?:[ -]?[a-z0-9]{1,3})?(?![\p{L}\p{N}])/iu' => self::IBAN,
+      self::ibanPattern() => self::IBAN,
       '/(?<![\p{L}\p{N}+])\+\h?\d{1,3}(?:' . $separator . '{0,3}\d){6,14}' . $after . '/u' => self::PHONE,
       '/(?<![\p{L}\p{N}])00[1-9]\d{0,2}(?:' . $separator . '{0,3}\d){6,13}' . $after . '/u' => self::PHONE,
       '/(?<![\p{L}\p{N}])' . $date . '\(?0[1-9]\d{1,4}\)?(?:' . $separator . '{0,3}\d){4,10}' . $after . '/u' => self::PHONE,
-      '/(\b(?:tel(?:efon(?:isch)?(?:nummer)?)?|fon|phone|handy(?:nummer)?|mobil(?:nummer|funk)?|fax|r(?:ü|ue)ckruf(?:nummer)?|erreichbar|anrufen\s+unter|ruf(?:en\s+sie)?\s+(?:mich\s+)?an(?:\s+unter)?)\b\.?:?\s*(?:unter|bei|auf|an)?\s*(?:der\s+(?:nummer|nr\.?)|nr\.?|nummer)?\s*:?\s*)(\d(?:[\p{Zs}\t\/.-]?\d){4,14})' . $after . '/iu' => '$1' . self::PHONE,
+      '/(\b(?:tel(?:efon(?:isch)?(?:nummer)?)?|fon|phone|handy(?:nummer)?|mobil(?:nummer|funk)?|fax|r(?:ü|ue)ckruf(?:nummer)?|erreichbar|anrufen\s+unter|ruf(?:en\s+sie)?\s+(?:mich\s+)?an(?:\s+unter)?)\b\.?\s*[:,\/-]?\s*(?:unter|bei|auf|an)?\s*(?:der\s+(?:nummer|nr\.?)|nr\.?|nummer)?\s*[:,\/-]?\s*)(\d(?:[\p{Zs}\t\/.-]?\d){4,14})' . $after . '/iu' => '$1' . self::PHONE,
     ]);
+  }
+
+  /**
+   * Matches the exact number of characters in compact or grouped IBANs.
+   */
+  private static function ibanPattern(): string {
+    $alternatives = [];
+    foreach (self::IBAN_COUNTRIES as $length => $countries) {
+      $remaining = $length - 4;
+      $groups = '(?:[\p{Zs}-]?[a-z0-9]{4}){' . intdiv($remaining, 4) . '}';
+      $tail = $remaining % 4;
+      $alternatives[] = '(?:' . $countries . ')\d{2}' . $groups
+        . ($tail === 0 ? '' : '[\p{Zs}-]?[a-z0-9]{' . $tail . '}');
+    }
+    return '/(?<![\p{L}\p{N}])(?:' . implode('|', $alternatives) . ')(?![\p{L}\p{N}])/iu';
   }
 
   /**

@@ -65,12 +65,12 @@ final class AgentRecords {
   /**
    * Reads the most recent check for the save path, including a set result.
    *
-   * @return array{id: int, city: int, pending: bool, superseded: bool, reason: ?string}|null
+   * @return array{id: int, city: int, pending: bool, superseded: bool, reason: ?string, fingerprint: string}|null
    *   The check's identity and whether its basis is still current.
    */
   public function latestCheckForSave(int $report, string $capability): ?array {
     $row = $this->database->select('markaspot_agent_check', 'c')
-      ->fields('c', ['id', 'root_jurisdiction', 'pending_slot', 'superseded_at', 'reason'])
+      ->fields('c', ['id', 'root_jurisdiction', 'pending_slot', 'superseded_at', 'reason', 'text_fingerprint'])
       ->condition('nid', $report)->condition('capability', $capability)
       ->orderBy('id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
     return $row === FALSE ? NULL : [
@@ -79,6 +79,7 @@ final class AgentRecords {
       'pending' => $row['pending_slot'] !== NULL,
       'superseded' => $row['superseded_at'] !== NULL,
       'reason' => $row['reason'],
+      'fingerprint' => $row['text_fingerprint'],
     ];
   }
 
@@ -140,13 +141,18 @@ final class AgentRecords {
   }
 
   /**
-   * Clears all model sentences when a report's text basis is no longer valid.
+   * Clears model sentences unless their stored text basis can be verified.
    */
-  public function clearResultText(int $report): void {
-    $this->database->update('markaspot_agent_check')->fields(['result_sentence' => NULL])
-      ->condition('nid', $report)->isNotNull('result_sentence')->execute();
-    $this->database->update('markaspot_agent_proposal')->fields(['reasoning' => NULL])
-      ->condition('nid', $report)->isNotNull('reasoning')->execute();
+  public function clearResultText(int $report, ?string $verifiedFingerprint = NULL): void {
+    foreach (['check' => 'result_sentence', 'proposal' => 'reasoning'] as $table => $column) {
+      $query = $this->database->update('markaspot_agent_' . $table)->fields([$column => NULL])
+        ->condition('nid', $report)->isNotNull($column);
+      if ($verifiedFingerprint !== NULL) {
+        $query->condition($query->orConditionGroup()
+          ->isNull('text_fingerprint')->condition('text_fingerprint', $verifiedFingerprint, '<>'));
+      }
+      $query->execute();
+    }
   }
 
   /**

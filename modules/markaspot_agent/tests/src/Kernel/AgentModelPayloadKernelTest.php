@@ -7,6 +7,7 @@ namespace Drupal\Tests\markaspot_agent\Kernel;
 use Drupal\Core\Access\AccessResult;
 use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\Core\Field\FieldDefinitionInterface;
+use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\field\Entity\FieldConfig;
@@ -15,6 +16,7 @@ use Drupal\markaspot_agent\AgentTools;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
+use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ModelIdentity;
@@ -36,6 +38,16 @@ final class AgentModelPayloadKernelTest extends AgentSaveTriggerTestBase {
    * Whether the anonymous visitor may read the body in this fixture.
    */
   private bool $denyBody = FALSE;
+
+  /**
+   * An area whose reports must fail visibility before body access is checked.
+   */
+  private ?int $restrictedArea = NULL;
+
+  /**
+   * Body access checks against the previous private report during the save.
+   */
+  private int $restrictedBodyChecks = 0;
 
   /**
    * {@inheritdoc}
@@ -185,6 +197,101 @@ final class AgentModelPayloadKernelTest extends AgentSaveTriggerTestBase {
   }
 
   /**
+   * Rejects stale catalog results even when another target is still eligible.
+   */
+  #[DataProvider('catalogChanges')]
+  public function testRejectsEarlierCatalogResult(bool $move): void {
+    $this->createOffice('Trees team', $this->target);
+    $this->createOffice('Other team', $this->third);
+    $report = $this->newReport(['changed' => 1000]);
+    $report->save();
+    $tools = $this->container->get(AgentTools::class);
+    $check = $this->pendingCheck($report);
+    $this->assertNotNull($tools->prepare($check));
+    $run = $this->bind($report);
+    $catalog = $run('read_categories', '{}');
+    $this->assertCount(2, array_filter($catalog['categories'], static fn (array $entry): bool => $entry['proposable']));
+    $earlier = [['tool' => ToolName::ReadCategories, 'result' => $catalog]];
+    $this->assertNotNull($tools->prepare($check, $earlier));
+
+    if ($move) {
+      $this->target->set('field_jurisdiction', $this->otherCity->id())->save();
+    }
+    else {
+      $this->target->setUnpublished()->save();
+    }
+    $this->assertNotNull($tools->prepare($check));
+    $this->assertCount(1, array_filter($run('read_categories', '{}')['categories'], static fn (array $entry): bool => $entry['proposable']));
+    $this->expectException(\UnexpectedValueException::class);
+    $this->expectExceptionMessage(AgentTools::STALE_TOOL_RESULT);
+    $tools->prepare($check, $earlier);
+  }
+
+  /**
+   * Supplies the changes that remove one of two valid category targets.
+   */
+  public static function catalogChanges(): array {
+    return ['unpublished' => [FALSE], 'moved' => [TRUE]];
+  }
+
+  /**
+   * Revalidates report result fields even when the body has not changed.
+   */
+  public function testRejectsEarlierReportResult(): void {
+    $this->createOffice('Trees team', $this->target);
+    $report = $this->newReport(['changed' => 1000]);
+    $report->save();
+    $tools = $this->container->get(AgentTools::class);
+    $check = $this->pendingCheck($report);
+    $run = $this->bind($report);
+    $earlier = [['tool' => ToolName::ReadReport, 'result' => $run('read_report', '{}')]];
+    $this->assertNotNull($tools->prepare($check, $earlier));
+
+    $this->source->setName('Changed category label')->save();
+    $this->assertSame('Changed category label', $run('read_report', '{}')['current_category']);
+    $this->expectException(\UnexpectedValueException::class);
+    $this->expectExceptionMessage(AgentTools::STALE_TOOL_RESULT);
+    $tools->prepare($check, $earlier);
+  }
+
+  /**
+   * Checks stored sentence fingerprints when the previous report was private.
+   */
+  #[DataProvider('previousBodyChanges')]
+  public function testRestoringPublicVisibilityUsesStoredFingerprint(bool $change): void {
+    $this->createOffice('Trees team', $this->target);
+    $area = $this->area('District', $this->city);
+    $report = $this->newReport(['changed' => 1000, 'field_jurisdiction' => $area->id()]);
+    $report->save();
+    $run = $this->bind($report);
+    $sentence = 'Die Kategorie passt.';
+    $this->assertSame(['recorded' => TRUE], $run('record_result', '{"outcome":"passt","reason":"' . $sentence . '"}'));
+    $this->assertSame($sentence, $this->checks($report)[0]['result_sentence']);
+
+    // The report still has its original body and field access, but the area
+    // now prevents an anonymous read. Move it out without reading that body.
+    $area->set('field_visibility', 'authenticated')->save();
+    $this->restrictedArea = (int) $area->id();
+    $report = $this->stored($report);
+    $report->set('field_jurisdiction', $this->city->id());
+    if ($change) {
+      $report->set('body', ['value' => 'Text B', 'format' => 'plain_text']);
+    }
+    $report->save();
+    $this->assertSame(0, $this->restrictedBodyChecks);
+    $checks = $this->checks($report);
+    $this->assertSame($change ? NULL : $sentence, $checks[0]['result_sentence']);
+    $this->assertCount($change ? 2 : 1, $checks);
+  }
+
+  /**
+   * Supplies matching and changed text for the formerly private report.
+   */
+  public static function previousBodyChanges(): array {
+    return ['matching fingerprint' => [FALSE], 'different fingerprint' => [TRUE]];
+  }
+
+  /**
    * Stores the masked proposal reason and clears it on a body change.
    */
   public function testProposalReasonOnlyWhileReportTextIsCurrent(): void {
@@ -256,9 +363,16 @@ final class AgentModelPayloadKernelTest extends AgentSaveTriggerTestBase {
    * Exercises the regular Drupal field access boundary for the anonymous read.
    */
   #[Hook('entity_field_access')]
-  public function bodyAccess(string $operation, FieldDefinitionInterface $definition, AccountInterface $account): AccessResult {
-    return $this->denyBody && $operation === 'view' && $definition->getName() === 'body' && $account->isAnonymous()
-      ? AccessResult::forbidden() : AccessResult::neutral();
+  public function bodyAccess(string $operation, FieldDefinitionInterface $definition, AccountInterface $account, ?FieldItemListInterface $items = NULL): AccessResult {
+    if ($operation !== 'view' || $definition->getName() !== 'body' || !$account->isAnonymous()) {
+      return AccessResult::neutral();
+    }
+    $node = $items?->getEntity();
+    if ($this->restrictedArea !== NULL && $node instanceof NodeInterface
+        && $this->restrictedArea === (int) $node->get('field_jurisdiction')->target_id) {
+      $this->restrictedBodyChecks++;
+    }
+    return $this->denyBody ? AccessResult::forbidden() : AccessResult::neutral();
   }
 
   /**

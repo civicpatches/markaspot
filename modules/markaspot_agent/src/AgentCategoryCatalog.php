@@ -35,11 +35,17 @@ final class AgentCategoryCatalog {
    *   Catalog entries indexed by term ID.
    */
   public function entries(NodeInterface $report, int $city, ?int $target = NULL): array {
-    $terms = $this->entities->getStorage('taxonomy_term')->loadByProperties([
-      'vid' => 'service_category',
-      'status' => 1,
-      'field_jurisdiction' => $city,
-    ]);
+    $storage = $this->entities->getStorage('taxonomy_term');
+    // Match loadByProperties() scope with explicit publication and ownership
+    // filters, then discard term objects cached during earlier tool calls.
+    $ids = array_values($storage->getQuery()->accessCheck(FALSE)
+      ->condition('vid', 'service_category')->condition('status', 1)
+      ->condition('field_jurisdiction', $city)->execute());
+    if ($ids === []) {
+      return [];
+    }
+    $storage->resetCache($ids);
+    $terms = $storage->loadMultiple($ids);
     $allowed = $this->hierarchy->getAllowedCategoryIds($city);
     ksort($terms, SORT_NUMERIC);
 
@@ -57,13 +63,14 @@ final class AgentCategoryCatalog {
     }
 
     $groups = $this->entities->getStorage('group');
+    $offices = [];
     $entries = [];
     foreach ($terms as $id => $term) {
       if (!$term instanceof TermInterface) {
         continue;
       }
       $officeId = $this->routing->forCategory($report, (int) $id)['category_organisation'];
-      $office = $officeId === NULL ? NULL : $groups->load($officeId);
+      $office = $officeId === NULL ? NULL : ($offices[$officeId] ??= $groups->loadUnchanged($officeId));
       $entries[(int) $id] = [
         'parents' => array_map('intval', array_column($term->get('parent')->getValue(), 'target_id')),
         'weight' => $term->getWeight(),

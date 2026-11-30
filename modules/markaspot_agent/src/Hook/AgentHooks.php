@@ -97,24 +97,30 @@ final class AgentHooks {
         $nid = (int) $node->id();
         $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
         $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
-        $hasWork = $proposal !== NULL || ($check !== NULL && !$check['superseded']);
+        $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid);
         $category = $this->category($original);
         $categoryChanged = $category !== $this->category($submitted);
         if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
           $before = $this->categorySnapshot($category, $proposal['source_category_name']);
           $decision = $this->categoryActor($original, $proposal['city'], $this->offices($original));
         }
-        if (!$hasWork && $check === NULL) {
-          $marked = $this->checkSave->publicationCity($nid) !== NULL;
+        $marked = !$hasPrior && $this->checkSave->publicationCity($nid) !== NULL;
+        if (!$hasPrior) {
           $unpublication = $marked && !$submitted->isPublished();
           $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
-          if (!$unpublication && (!$mayTrigger || !$this->settings->hasEnabledCity())
-              && !$this->proposals->hasStoredReason($nid)) {
+          if (!$unpublication && (!$mayTrigger || !$this->settings->hasEnabledCity())) {
             return;
           }
         }
-        if ($hasWork && !$categoryChanged && $original->isPublished()) {
-          $visible = $this->visibility->assessSavedReport($original)['reason'] === NULL;
+        if (($hasPrior || $marked) && !$categoryChanged && $original->isPublished()) {
+          try {
+            // Check the original while its stored relationships and grants
+            // still apply. The post-save anonymous query sees the new report.
+            $visible = $this->visibility->assessSavedReport($original)['reason'] === NULL;
+          }
+          catch (\Throwable) {
+            // The save can still verify sentence fingerprints afterwards.
+          }
         }
       }
       $this->updates[$node] = [
@@ -267,10 +273,14 @@ final class AgentHooks {
     $text = NULL;
     $textChanged = FALSE;
     if ($published && $city !== NULL && $scope['reason'] === NULL) {
-      if ($wasPublished && $original !== NULL && ($hasPrior || ($markedHere && $model !== NULL))
-          && $this->visibility->canViewBody($original)) {
+      if ($wasPublished && $original !== NULL && ($hasPrior || ($markedHere && $model !== NULL))) {
         $text = AgentReportVisibility::bodyText($report);
-        $textChanged = AgentReportVisibility::bodyText($original) !== $text;
+        if ($update['visible']) {
+          $textChanged = AgentReportVisibility::bodyText($original) !== $text;
+        }
+        elseif ($check !== NULL && !$check['superseded'] && $check['fingerprint'] !== AgentCheckSave::UNREAD_TEXT) {
+          $textChanged = !hash_equals($check['fingerprint'], hash('sha256', $text));
+        }
       }
       elseif ($publication && $model !== NULL) {
         $text = AgentReportVisibility::bodyText($report);
@@ -283,8 +293,9 @@ final class AgentHooks {
     };
     $notPublic = $publication && $scope['body_denied'];
     // Inaccessible text cannot establish that an earlier sentence is current.
-    if ($hasPrior && ($textChanged || $text === NULL)) {
-      $this->records->clearResultText($nid);
+    if ($hasPrior && ($textChanged || $text === NULL || !$update['visible'])) {
+      $verified = !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
+      $this->records->clearResultText($nid, $verified);
     }
     $officesBefore = $original === NULL ? [] : $this->offices($original);
     $officesAfter = $this->offices($report);

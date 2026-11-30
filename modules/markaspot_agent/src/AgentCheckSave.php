@@ -18,11 +18,11 @@ final class AgentCheckSave {
 
   public const PUBLICATION_COLLECTION = 'markaspot_agent.publication';
 
+  // A check denied body access has no text fingerprint.
+  public const UNREAD_TEXT = '0000000000000000000000000000000000000000000000000000000000000000';
+
   // Slice 18 supplies the fixed prompt and its version.
   private const PROMPT_VERSION = 'pending-loop';
-
-  // A check denied body access has no text fingerprint.
-  private const UNREAD_TEXT = '0000000000000000000000000000000000000000000000000000000000000000';
 
   /**
    * Current publications observed while participating, on the save database.
