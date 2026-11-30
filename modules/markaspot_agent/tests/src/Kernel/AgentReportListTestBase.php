@@ -172,6 +172,8 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
     return (int) $this->database->insert('markaspot_agent_proposal')->fields([
       'nid' => $report->id(),
       'root_jurisdiction' => ($root ?? $this->city)->id(),
+      'source_category' => $report->get('field_category')->target_id,
+      'source_revision' => $report->getRevisionId(),
       'proposed_category' => $this->target->id(),
     ])->execute();
   }

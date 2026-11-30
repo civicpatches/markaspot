@@ -11,8 +11,11 @@ use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Queue\QueueWorkerInterface;
 use Drupal\Core\Queue\QueueWorkerManagerInterface;
+use Drupal\Core\Routing\RouteBuildEvent;
+use Drupal\Core\Routing\RoutingEvents;
 use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\markaspot_ai\Controller\ProcessingController;
+use Drupal\markaspot_ai\Service\DuplicateDetectionService;
 use Drupal\markaspot_ai\Service\EmbeddingService;
 use Drupal\rest\Entity\RestResourceConfig;
 use Drupal\services_api_key_auth\Entity\ApiKey;
@@ -23,6 +26,7 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Routing\Route;
 
 /**
  * Exercises the report save decision through Drupal's real write paths.
@@ -105,6 +109,30 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
   }
 
   /**
+   * A subrequest with only the same session cookie is still a system save.
+   */
+  public function testNestedCookieWithSameAccountIsAutomatic(): void {
+    $this->withCookieAccount(function (): void {
+      $stack = $this->container->get('request_stack');
+      $main = $stack->getMainRequest();
+      $nested = Request::create('http://localhost/nested-edit', 'POST', cookies: $main->cookies->all());
+      $nested->setSession($main->getSession());
+      $authenticated = $this->container->get('authentication')->authenticate($nested);
+      $this->assertNotNull($authenticated);
+      $this->assertSame((int) $this->operator->id(), (int) $authenticated->id());
+      $stack->push($nested);
+      try {
+        $this->report->set('field_category', $this->target->id())->save();
+      }
+      finally {
+        $stack->pop();
+      }
+    });
+    $this->assertStoredCategory($this->target);
+    $this->assertDecision('obsolete', NULL, 'subrequest');
+  }
+
+  /**
    * Writes the proposed category through the real API resource.
    */
   private function writeGeoreportCategory(): Response {
@@ -153,6 +181,47 @@ final class AgentSaveDecisionKernelTest extends AgentReportTestBase {
       $this->assertSame(1, $result['processed']);
       $this->assertSame(0, $result['errors']);
     });
+    $this->assertSame(0, $queue->numberOfItems());
+    $this->assertStoredCategory($this->target);
+    $this->assertDecision('obsolete', NULL, 'queue_worker');
+  }
+
+  /**
+   * The admin queue route also saves as a worker under a cookie login.
+   */
+  public function testAdminQueueCategoryChangeIsAutomatic(): void {
+    $ai = dirname(__DIR__, 4) . '/markaspot_ai';
+    $this->classLoader->addPsr4('Drupal\\markaspot_ai\\', $ai . '/src');
+    // Use the product routes and controller with a local fixture queue worker.
+    $routes = Yaml::decode(file_get_contents($ai . '/markaspot_ai.routing.yml'));
+    $this->container->get('event_dispatcher')->addListener(RoutingEvents::DYNAMIC, static function (RouteBuildEvent $event) use ($routes): void {
+      foreach (['markaspot_ai.admin_process_queue', 'markaspot_ai.admin_processing_status'] as $name) {
+        $definition = $routes[$name];
+        $event->getRouteCollection()->add($name, new Route($definition['path'], $definition['defaults'], $definition['requirements'], $definition['options']));
+      }
+    });
+    $this->container->get('router.builder')->rebuild();
+
+    $queue = $this->container->get('queue')->get('markaspot_ai_embedding');
+    $queue->createItem((int) $this->target->id());
+    $worker = $this->createMock(QueueWorkerInterface::class);
+    $worker->expects($this->once())->method('processItem')->with((int) $this->target->id())
+      ->willReturnCallback(function (int $category): void {
+        $this->assertSame((int) $this->operator->id(), (int) $this->container->get('current_user')->id());
+        $this->report->set('field_category', $category)->save();
+      });
+    $manager = $this->createMock(QueueWorkerManagerInterface::class);
+    $manager->expects($this->once())->method('createInstance')->with('markaspot_ai_embedding')->willReturn($worker);
+    $this->container->set('plugin.manager.queue_worker', $manager);
+    $this->container->set('markaspot_ai.duplicate_detection', $this->createStub(DuplicateDetectionService::class));
+    $this->container->set('markaspot_ai.embedding', $this->createStub(EmbeddingService::class));
+
+    $path = $routes['markaspot_ai.admin_process_queue']['path'];
+    $request = Request::create('http://localhost' . $path);
+    $this->attachCookie($request);
+    $this->container->get('session_manager.metadata_bag')->setCsrfTokenSeed('decision-test-seed');
+    $request->query->set('token', $this->container->get('csrf_token')->get(ltrim($path, '/')));
+    $this->assertSame(302, $this->http($request)->getStatusCode());
     $this->assertSame(0, $queue->numberOfItems());
     $this->assertStoredCategory($this->target);
     $this->assertDecision('obsolete', NULL, 'queue_worker');

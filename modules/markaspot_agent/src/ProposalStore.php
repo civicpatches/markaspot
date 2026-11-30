@@ -8,9 +8,11 @@ use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Database\Connection;
 
 /**
- * Writes a proposal end and its event in the report save transaction.
+ * Stores category proposals and their decision events.
  */
 final class ProposalStore {
+
+  private const LATE_CATEGORY_CHANGE = 'category_change_detected_late';
 
   /**
    * Constructs the proposal store.
@@ -23,12 +25,12 @@ final class ProposalStore {
   /**
    * Finds the proposal open for this report at the time of capture.
    *
-   * @return array{id: int, proposed_category: int}|null
+   * @return array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int}|null
    *   The open proposal, if any.
    */
   public function findOpen(int $nid): ?array {
     $proposal = $this->database->select('markaspot_agent_proposal', 'proposal')
-      ->fields('proposal', ['id', 'proposed_category'])
+      ->fields('proposal', ['id', 'proposed_category', 'source_category', 'source_revision'])
       ->condition('nid', $nid)
       ->condition('open_slot', 1)
       ->execute()
@@ -36,7 +38,41 @@ final class ProposalStore {
     return $proposal === FALSE ? NULL : [
       'id' => (int) $proposal['id'],
       'proposed_category' => (int) $proposal['proposed_category'],
+      'source_category' => isset($proposal['source_category']) ? (int) $proposal['source_category'] : NULL,
+      'source_revision' => isset($proposal['source_revision']) ? (int) $proposal['source_revision'] : NULL,
     ];
+  }
+
+  /**
+   * Returns report IDs with an open proposal and a recorded source category.
+   *
+   * @return iterable<int>
+   *   Report IDs, including proposals that started without a category.
+   */
+  public function recoveryCandidates(): iterable {
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal');
+    $result = $query->fields('proposal', ['nid'])
+      ->condition('open_slot', 1)
+      ->condition($query->orConditionGroup()->isNotNull('source_category')->isNotNull('source_revision'))
+      ->execute();
+    while (($nid = $result->fetchField()) !== FALSE) {
+      yield (int) $nid;
+    }
+  }
+
+  /**
+   * Checks whether a late decision blocks this target for the report.
+   */
+  public function isTargetBlocked(int $nid, int $category): bool {
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal');
+    return (bool) $query->fields('proposal', ['id'])
+      ->condition('nid', $nid)
+      ->condition('end_kind', 'obsolete')
+      ->condition('end_cause', self::LATE_CATEGORY_CHANGE)
+      ->condition($query->orConditionGroup()->condition('source_category', $category)->condition('proposed_category', $category))
+      ->range(0, 1)
+      ->execute()
+      ->fetchField();
   }
 
   /**
@@ -67,7 +103,7 @@ final class ProposalStore {
   /**
    * Ends the open proposal if it is still open at the time of the write.
    *
-   * @param array{id: int, proposed_category: int} $proposal
+   * @param array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int} $proposal
    *   The proposal that was open at capture.
    * @param int $revision
    *   The outer save's revision ID.
@@ -98,6 +134,53 @@ final class ProposalStore {
       default => 'set_manually',
     };
     $cause = $person ? NULL : 'category_changed_automatically';
+    $this->writeEnd($proposal['id'], $kind, $cause, $revision, $actor, $oldCategory, $newCategory, $oldOffices, $newOffices);
+  }
+
+  /**
+   * Records a late category change in the caller's recovery transaction.
+   *
+   * @param int $id
+   *   The proposal ID.
+   * @param int|null $revision
+   *   The saving revision, or NULL when it is unavailable.
+   * @param int|null $oldCategory
+   *   The proposal's original category.
+   * @param int|null $newCategory
+   *   The category found by recovery.
+   * @param list<int> $oldOffices
+   *   The offices before the change, if available.
+   * @param list<int> $newOffices
+   *   The offices found by recovery.
+   */
+  public function endLateCategoryChange(int $id, ?int $revision, ?int $oldCategory, ?int $newCategory, array $oldOffices, array $newOffices): void {
+    $this->writeEnd($id, 'obsolete', self::LATE_CATEGORY_CHANGE, $revision, 'cron', $oldCategory, $newCategory, $oldOffices, $newOffices);
+  }
+
+  /**
+   * Writes one end and its event if the proposal is still open.
+   *
+   * @param int $id
+   *   The proposal ID.
+   * @param string $kind
+   *   The decision kind code.
+   * @param string|null $cause
+   *   The cause code, if applicable.
+   * @param int|null $revision
+   *   The saving revision, if available.
+   * @param int|string $actor
+   *   The account ID or system path code.
+   * @param int|null $oldCategory
+   *   The category before the change.
+   * @param int|null $newCategory
+   *   The category after the change.
+   * @param list<int> $oldOffices
+   *   The offices before the change.
+   * @param list<int> $newOffices
+   *   The offices after the change.
+   */
+  private function writeEnd(int $id, string $kind, ?string $cause, ?int $revision, int|string $actor, ?int $oldCategory, ?int $newCategory, array $oldOffices, array $newOffices): void {
+    $person = is_int($actor);
     $now = $this->time->getCurrentTime();
 
     $ended = $this->database->update('markaspot_agent_proposal')
@@ -108,12 +191,12 @@ final class ProposalStore {
         'ended_at' => $now,
         'chosen_category' => $person ? $newCategory : NULL,
       ])
-      ->condition('id', $proposal['id'])
+      ->condition('id', $id)
       ->condition('open_slot', 1)
       ->execute();
     if ($ended === 1) {
       $this->database->insert('markaspot_agent_event')->fields([
-        'proposal_id' => $proposal['id'],
+        'proposal_id' => $id,
         'revision_id' => $revision,
         'actor_id' => $person ? $actor : NULL,
         'system_path' => $person ? NULL : $actor,

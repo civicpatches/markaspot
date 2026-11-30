@@ -142,6 +142,8 @@ abstract class AgentReportTestBase extends KernelTestBase {
     $this->report->save();
     $this->proposal = (int) $this->database->insert('markaspot_agent_proposal')->fields([
       'nid' => $this->report->id(),
+      'source_category' => $this->report->get('field_category')->target_id,
+      'source_revision' => $this->report->getRevisionId(),
       'proposed_category' => $this->target->id(),
     ])->execute();
 
