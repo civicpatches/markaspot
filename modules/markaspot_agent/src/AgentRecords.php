@@ -8,7 +8,6 @@ use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Database\Statement\FetchAs;
-use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
@@ -25,10 +24,11 @@ use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
-use Drupal\node\NodeInterface;
 
 /**
  * Writes checks, work logs and proposal decisions with their invariants.
+ *
+ * @phpstan-import-type RejectionBasis from \Drupal\markaspot_agent\ProposalStore
  */
 final class AgentRecords {
 
@@ -603,7 +603,7 @@ final class AgentRecords {
   /**
    * Ends the city's unfinished checks and open proposals during disablement.
    */
-  public function closeDisabledCityWork(int $city, EntityStorageInterface $nodes): void {
+  public function closeDisabledCityWork(int $city): void {
     if (!$this->database->inTransaction()) {
       throw new \LogicException('City disablement requires a transaction.');
     }
@@ -616,7 +616,7 @@ final class AgentRecords {
     foreach ($checks as $row) {
       $this->writeSupersession(
         $row, Cause::OperatorDisabled, $actor,
-        $this->currentOffices($nodes, (int) $row['nid']), NULL, NULL,
+        $this->currentOffices((int) $row['nid']), NULL, NULL,
       );
     }
 
@@ -626,7 +626,7 @@ final class AgentRecords {
     foreach ($proposals as $proposal => $report) {
       $this->decideProposal(
         (int) $proposal, ProposalEnd::Withdrawn, $actor,
-        $this->currentOffices($nodes, (int) $report), Cause::OperatorDisabled,
+        $this->currentOffices((int) $report), Cause::OperatorDisabled,
       );
     }
   }
@@ -637,12 +637,26 @@ final class AgentRecords {
    * @return list<int>
    *   The report offices in field order.
    */
-  private function currentOffices(EntityStorageInterface $nodes, int $report): array {
-    $nodes->resetCache([$report]);
-    $node = $nodes->load($report);
-    return $node instanceof NodeInterface && $node->hasField('field_organisation')
-      ? array_values(array_map('intval', array_column($node->getUntranslated()->get('field_organisation')->getValue(), 'target_id')))
-      : [];
+  private function currentOffices(int $report): array {
+    // Disablement holds the city lock. Use a non-locking field read so it
+    // never waits on the report row or an entity cache row held by a save.
+    if (!$this->database->schema()->tableExists('node__field_organisation')) {
+      return [];
+    }
+    $query = $this->database->select('node__field_organisation', 'office');
+    $query->innerJoin('node_field_data', 'report', '%alias.nid = office.entity_id AND %alias.langcode = office.langcode AND %alias.default_langcode = 1');
+    $ids = $query->fields('office', ['field_organisation_target_id'])
+      ->condition('office.entity_id', $report)->condition('office.deleted', 0)
+      ->orderBy('office.delta')->execute()->fetchCol();
+    return array_map('intval', $ids);
+  }
+
+  /**
+   * Removes proposals and decision blocks in the report delete transaction.
+   */
+  public function deleteReportProposals(int $report): void {
+    $this->database->delete('markaspot_agent_proposal')->condition('nid', $report)->execute();
+    $this->database->delete('markaspot_agent_decision_block')->condition('nid', $report)->execute();
   }
 
   /**
@@ -832,6 +846,8 @@ final class AgentRecords {
    *   The stored offices after a save, if applicable.
    * @param \Drupal\markaspot_agent\Record\ValueSnapshot|null $before
    *   The old value at decision time, when a value changed.
+   * @param RejectionBasis|null $rejection
+   *   The report basis verified under lock at rejection.
    */
   public function decideProposal(
     int $proposal,
@@ -843,8 +859,9 @@ final class AgentRecords {
     ?int $revision = NULL,
     ?array $officesAfter = NULL,
     ?ValueSnapshot $before = NULL,
+    ?array $rejection = NULL,
   ): bool {
-    return $this->atomic(function () use ($proposal, $end, $actor, $officesBefore, $cause, $after, $revision, $officesAfter, $before): bool {
+    return $this->atomic(function () use ($proposal, $end, $actor, $officesBefore, $cause, $after, $revision, $officesAfter, $before, $rejection): bool {
       // Disablement already holds the city lock. The conditional proposal
       // update arbitrates the end without taking the report lock in reverse.
       if ($actor->kind !== ActorKind::Operator) {
@@ -879,7 +896,11 @@ final class AgentRecords {
         'end_actor_id' => $actor->account,
         'end_system_path' => $actor->path?->value,
         'end_revision' => $revision,
-        'rejection_changed' => 0,
+        'rejection_changed' => $rejection === NULL ? NULL : 0,
+        'rejection_revision' => $rejection['revision'] ?? NULL,
+        'rejection_category' => $rejection['category'] ?? NULL,
+        'rejection_fingerprint' => $rejection['fingerprint'] ?? NULL,
+        'rejection_report_changed' => $rejection['changed'] ?? NULL,
       ] + $actor->affiliationFields())->condition('id', $proposal)->condition('open_slot', 1)->execute();
       if ($ended !== 1) {
         return FALSE;
@@ -918,12 +939,12 @@ final class AgentRecords {
     // older read snapshot before it could acquire the report lock.
     $this->atomic(function () use ($report, $category, $fingerprint): void {
       $update = $this->database->update('markaspot_agent_proposal')->fields(['rejection_changed' => 1]);
-      $changed = $update->orConditionGroup()->isNull('text_fingerprint')->condition('text_fingerprint', $fingerprint, '<>');
+      $changed = $update->orConditionGroup()->isNull('rejection_fingerprint')->condition('rejection_fingerprint', $fingerprint, '<>');
       if ($category === NULL) {
-        $changed->isNotNull('source_category');
+        $changed->isNotNull('rejection_category');
       }
       else {
-        $changed->isNull('source_category')->condition('source_category', $category, '<>');
+        $changed->isNull('rejection_category')->condition('rejection_category', $category, '<>');
       }
       $update->condition('nid', $report)->condition('capability', ProposalStore::CATEGORY_CAPABILITY)
         ->condition('end_kind', ProposalEnd::Rejected->value)->condition('rejection_changed', 0)
@@ -953,6 +974,11 @@ final class AgentRecords {
         'end_actor_id' => NULL,
         'end_system_path' => NULL,
         'end_revision' => NULL,
+        'rejection_changed' => NULL,
+        'rejection_revision' => NULL,
+        'rejection_category' => NULL,
+        'rejection_fingerprint' => NULL,
+        'rejection_report_changed' => NULL,
         'affiliation' => NULL,
         'affiliation_office_id' => NULL,
         'affiliation_office_name' => NULL,

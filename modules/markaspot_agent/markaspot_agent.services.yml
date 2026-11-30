@@ -100,17 +100,17 @@ services:
       - '@Drupal\markaspot_agent\AgentReportVisibility'
       - '@Drupal\markaspot_agent\AgentSettings'
       - '@Drupal\markaspot_agent\ProposalValidityInterface'
-      - '@Drupal\markaspot_agent\ProposalCategoryHistory'
+      - '@Drupal\markaspot_agent\ProposalRevisionHistory'
 
-  Drupal\markaspot_agent\ProposalCategoryHistory:
-    arguments: ['@database']
+  Drupal\markaspot_agent\ProposalRevisionHistory:
+    arguments: ['@database', '@entity_type.manager']
 
   Drupal\markaspot_agent\ProposalValidityInterface:
     class: Drupal\markaspot_agent\ProposalValidity
-    arguments: ['@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentReportVisibility', '@entity_type.manager', '@Drupal\markaspot_agent\ProposalCategoryHistory']
+    arguments: ['@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentReportVisibility', '@entity_type.manager', '@Drupal\markaspot_agent\ProposalRevisionHistory']
 
   Drupal\markaspot_agent\Controller\ProposalDecisionController:
-    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation']
+    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation', '@Drupal\markaspot_agent\ProposalRevisionHistory']
     tags:
       - { name: event_subscriber }
 

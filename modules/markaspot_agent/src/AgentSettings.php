@@ -82,10 +82,10 @@ final class AgentSettings {
   }
 
   /**
-   * Checks whether any city can have work on a newly inserted report.
+   * Finds the city that can receive new report work before taking its lock.
    */
-  public function hasEnabledCity(): bool {
-    return $this->enabledCity(lock: FALSE) !== NULL;
+  public function enabledWorkCity(): ?int {
+    return $this->enabledCity(lock: FALSE);
   }
 
   /**
@@ -198,7 +198,7 @@ final class AgentSettings {
       }
       $this->database->update('markaspot_agent_city')->fields(['enabled' => 0])
         ->condition('gid', $city)->execute();
-      $this->records->closeDisabledCityWork($city, $this->entities->getStorage('node'));
+      $this->records->closeDisabledCityWork($city);
       $this->flagEvent(EventKind::Disabled, $this->operator(), $city, FALSE, $this->time->getCurrentTime());
       return TRUE;
     });

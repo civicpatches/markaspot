@@ -22,7 +22,7 @@ use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
-use Drupal\markaspot_agent\ProposalCategoryHistory;
+use Drupal\markaspot_agent\ProposalRevisionHistory;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\Record\EventActor;
@@ -41,7 +41,7 @@ final class AgentHooks {
   /**
    * Original values and revision for the outer save of each report object.
    *
-   * @var \WeakMap<\Drupal\node\NodeInterface, array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool}>
+   * @var \WeakMap<\Drupal\node\NodeInterface, array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool, enabled_city: ?int}>
    */
   private \WeakMap $updates;
 
@@ -60,7 +60,7 @@ final class AgentHooks {
     private readonly AgentReportVisibility $visibility,
     private readonly AgentSettings $settings,
     private readonly ProposalValidityInterface $validity,
-    private readonly ProposalCategoryHistory $history,
+    private readonly ProposalRevisionHistory $history,
   ) {
     $this->updates = new \WeakMap();
   }
@@ -87,10 +87,23 @@ final class AgentHooks {
       $original = NULL;
       $decision = $before = NULL;
       $visible = FALSE;
+      $enabledCity = $this->settings->enabledWorkCity();
+      $workCities = [$enabledCity];
+      $check = NULL;
       if (!$node->isNew()) {
         // Acquire the node row before sampling the state used for decisions.
         $nid = (int) $node->id();
         $this->records->lockReport($nid);
+        $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
+        $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
+        $workCities[] = $proposal['city'] ?? NULL;
+        $workCities[] = $check['city'] ?? NULL;
+      }
+      // Take every city lock before any agent entity or jurisdiction reload.
+      // Only the enabled city sampled here can receive new work in this save.
+      $enablement = $this->settings->lockWorkCities(...array_values(array_filter($workCities)));
+      $enabledCity = $enabledCity !== NULL && $enablement[$enabledCity] ? $enabledCity : NULL;
+      if (!$node->isNew()) {
         $original = $node->getOriginal();
         // During promotion, Drupal's original can be the pending revision.
         if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
@@ -101,20 +114,18 @@ final class AgentHooks {
         }
         $original = $original->getUntranslated();
         $submitted = $node->getUntranslated();
-        $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
-        $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
-        $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid);
+        $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason((int) $node->id());
         $category = $this->category($original);
         $categoryChanged = $category !== $this->category($submitted);
         if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
           $before = $this->categorySnapshot($category, $proposal['source_category_name']);
           $decision = $this->categoryActor($original, $proposal['city'], AgentAffiliation::offices($original));
         }
-        $marked = !$hasPrior && $this->checkSave->publicationCity($nid) !== NULL;
+        $marked = !$hasPrior && $this->checkSave->publicationCity((int) $node->id()) !== NULL;
         if (!$hasPrior) {
           $unpublication = $marked && !$submitted->isPublished();
           $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
-          if (!$unpublication && (!$mayTrigger || !$this->settings->hasEnabledCity())) {
+          if (!$unpublication && (!$mayTrigger || $enabledCity === NULL)) {
             return;
           }
         }
@@ -136,6 +147,7 @@ final class AgentHooks {
         'decision' => $decision,
         'before' => $before,
         'visible' => $visible,
+        'enabled_city' => $enabledCity,
       ];
     }
     catch (\Throwable) {
@@ -250,7 +262,7 @@ final class AgentHooks {
    *
    * @param \Drupal\node\NodeInterface $report
    *   The untranslated stored report after Group reconciles it.
-   * @param array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool} $update
+   * @param array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool, enabled_city: ?int} $update
    *   The captured outer save.
    * @param int $revision
    *   The outer revision responsible for the transition.
@@ -269,7 +281,7 @@ final class AgentHooks {
     $priorProposal = $original === NULL ? NULL : $this->proposals->findOpen($nid, $capability);
     $hasPrior = $original !== NULL
       && ($priorProposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid));
-    if (($original === NULL && !$published) || (!$hasPrior && !$this->settings->hasEnabledCity())) {
+    if (($original === NULL && !$published) || (!$hasPrior && $update['enabled_city'] === NULL)) {
       return;
     }
     $category = $this->category($report);
@@ -282,20 +294,12 @@ final class AgentHooks {
       ? ['city' => NULL, 'reason' => NULL, 'body_denied' => FALSE]
       : $this->visibility->assessSavedReport($report);
     $city = $scope['city'];
-    // Save holds the node row. Lock both the old and new work cities before
-    // touching check and proposal rows, even during a city move.
-    $workCities = array_filter([
-      $city,
-      $check['city'] ?? NULL,
-      $priorProposal['city'] ?? NULL,
-    ]);
-    $this->settings->lockWorkCities(...array_values($workCities));
     $status = $report->hasField('field_status') ? (int) $report->get('field_status')->target_id : 0;
     $closed = $this->visibility->isClosedStatus($status);
     $markedHere = $publicationCity !== NULL && $publicationCity === $city;
     $lostVisibility = $scope['reason'] !== NULL
       && ($update['visible'] || ($markedHere && ($check['reason'] ?? NULL) !== Cause::NotPublic->value));
-    $model = $city !== NULL && $published && ($mayTrigger || $hasPrior)
+    $model = $city !== NULL && $city === $update['enabled_city'] && $published && ($mayTrigger || $hasPrior)
       ? $this->settings->checkCreationModel($city) : NULL;
     if ($publication) {
       if ($model !== NULL) {
@@ -434,11 +438,12 @@ final class AgentHooks {
   }
 
   /**
-   * Removes participation bookkeeping when the product deletes the report.
+   * Removes proposals and participation bookkeeping with the deleted report.
    */
   #[Hook('node_delete')]
-  public function forgetDeletedPublication(NodeInterface $node): void {
+  public function deleteReportProposals(NodeInterface $node): void {
     if ($node->bundle() === 'service_request') {
+      $this->records->deleteReportProposals((int) $node->id());
       try {
         $this->checkSave->forgetPublication((int) $node->id());
       }

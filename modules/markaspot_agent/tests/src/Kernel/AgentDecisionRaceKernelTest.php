@@ -10,6 +10,7 @@ use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_agent\AgentBudget;
+use Drupal\markaspot_agent\AgentSettings;
 use Drupal\node\NodeInterface;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -51,6 +52,29 @@ final class AgentDecisionRaceKernelTest extends AgentProposalDecisionTestBase {
     $this->assertSame(['rejected'], array_column($this->decisionEvents(), 'kind'));
     $this->assertSame(1, (int) $this->proposalRow()['rejection_changed']);
     $this->assertStoredCategory($this->target);
+  }
+
+  /**
+   * Disablement reads current office IDs without resetting the report cache.
+   */
+  public function testDisableLeavesReportEntityCacheUntouched(): void {
+    $this->seedProposal();
+    $nid = (int) $this->report->id();
+    $cache = $this->container->get('cache.entity');
+    $key = "values:node:$nid";
+    $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($nid);
+    $before = $cache->get($key);
+    $this->assertIsObject($before);
+
+    $this->database->update('node__field_organisation')
+      ->fields(['field_organisation_target_id' => $this->officeB->id()])
+      ->condition('entity_id', $nid)->execute();
+
+    $this->assertTrue($this->container->get(AgentSettings::class)->disable((int) $this->city->id()));
+    $this->assertEquals($before, $cache->get($key));
+    $events = $this->decisionEvents();
+    $this->assertSame(['withdrawn'], array_column($events, 'kind'));
+    $this->assertSame([(int) $this->officeB->id()], json_decode($events[0]['offices_before'], TRUE, flags: JSON_THROW_ON_ERROR));
   }
 
   /**

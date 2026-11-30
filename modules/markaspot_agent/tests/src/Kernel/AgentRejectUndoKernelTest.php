@@ -4,9 +4,15 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
+use Drupal\Core\Entity\EntityInterface;
+use Drupal\Core\Hook\Attribute\Hook;
+use Drupal\Core\Hook\Order\Order;
+use Drupal\language\Entity\ConfigurableLanguage;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\ProposalStore;
+use Drupal\node\NodeInterface;
+use Drupal\taxonomy\Entity\Term;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -17,6 +23,11 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
+
+  /**
+   * Whether the fixture must bypass the product's mandatory revision policy.
+   */
+  private bool $saveWithoutRevision = FALSE;
 
   /**
    * Requires a cookie, a valid CSRF header and both product edit grants.
@@ -53,6 +64,27 @@ final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
   }
 
   /**
+   * A language prefix preserves the JSON and cache policy on both routes.
+   */
+  public function testLanguagePrefixedDecisions(): void {
+    $this->installConfig(['language']);
+    ConfigurableLanguage::createFromLangcode('de')->save();
+    $this->config('language.negotiation')->set('url.prefixes.de', 'de')->save();
+    $this->container->get('kernel')->rebuildContainer();
+    $this->container->get('router.builder')->rebuild();
+    $this->seedProposal();
+
+    foreach (['reject' => 'rejected', 'undo' => 'open'] as $decision => $state) {
+      [$response, $document] = $this->postDecision($decision, $this->moderatorA, 'missing', prefix: '/de');
+      $this->assertSame(403, $response->getStatusCode());
+      $this->assertSame(['error' => 'forbidden'], $document);
+      [$response, $document] = $this->postDecision($decision, $this->moderatorA, prefix: '/de');
+      $this->assertSame(200, $response->getStatusCode());
+      $this->assertSame(['proposal' => $this->proposal, 'state' => $state], $document);
+    }
+  }
+
+  /**
    * Changes the signs and count for all eligible readers in both directions.
    */
   public function testRejectAndUndoSameProposal(): void {
@@ -65,6 +97,9 @@ final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
     $rejected = $this->proposalRow();
     $this->assertSame((int) $this->moderatorA->id(), (int) $rejected['end_actor_id']);
     $this->assertGreaterThan(0, (int) $rejected['ended_at']);
+    $this->assertSame((int) $revision, (int) $rejected['rejection_revision']);
+    $this->assertSame((int) $this->source->id(), (int) $rejected['rejection_category']);
+    $this->assertSame(hash('sha256', (string) $this->report->get('body')->value), $rejected['rejection_fingerprint']);
     $this->assertTrue($store->isTargetBlocked($nid, (int) $this->target->id(), 'category'));
     $this->assertDelivered(FALSE);
     $this->assertDelivered(FALSE, $this->operator);
@@ -117,6 +152,87 @@ final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
     yield 'category and back' => ['field_category', TRUE];
     yield 'text change' => ['body', FALSE];
     yield 'text and back' => ['body', TRUE];
+  }
+
+  /**
+   * A retained edit blocks undo even when the save marker could not be written.
+   */
+  public function testUndoChecksRevisionsAfterMarkerWriteFails(): void {
+    $this->seedProposal();
+    $this->assertDecisionState('reject', 'rejected');
+    $original = $this->report->get('body')->getValue();
+    $this->database->query('ALTER TABLE {markaspot_agent_proposal} ADD CONSTRAINT fixture_rejection_marker CHECK (rejection_changed = 0)');
+    try {
+      $this->withCookieAccount(function (): void {
+        $this->report->setNewRevision(TRUE);
+        $this->report->set('body', ['value' => 'Intervening edit', 'format' => 'plain_text'])->save();
+      });
+    }
+    finally {
+      $this->database->query('ALTER TABLE {markaspot_agent_proposal} DROP CONSTRAINT fixture_rejection_marker');
+    }
+    $edited = $this->assertStoredCategory($this->source);
+    $this->assertSame('Intervening edit', $edited->get('body')->value);
+    $this->assertGreaterThan((int) $this->proposalRow()['rejection_revision'], (int) $edited->getRevisionId());
+    $this->withCookieAccount(function () use ($original): void {
+      $this->report->setNewRevision(TRUE);
+      $this->report->set('body', $original)->save();
+    });
+    $this->assertSame($original, $this->assertStoredCategory($this->source)->get('body')->getValue());
+    $this->assertSame(0, (int) $this->proposalRow()['rejection_changed']);
+    $this->assertRefusal('report_changed');
+  }
+
+  /**
+   * Undo requires a revision after a save, even when the basis is unchanged.
+   */
+  #[DataProvider('statusRevisionModes')]
+  public function testStatusSaveAfterRejection(bool $newRevision): void {
+    $this->seedProposal();
+    $status = Term::create(['vid' => 'service_status', 'name' => 'In progress', 'field_open311_mapping' => 'open']);
+    $status->save();
+    $this->assertDecisionState('reject', 'rejected');
+    $rejected = $this->proposalRow();
+    $this->saveWithoutRevision = !$newRevision;
+    $this->withCookieAccount(function () use ($newRevision, $status): void {
+      $this->report->setNewRevision($newRevision);
+      $now = $this->container->get('datetime.time')->getCurrentTime();
+      if ($newRevision) {
+        $this->report->setRevisionCreationTime($now);
+      }
+      $this->report->setChangedTime($now);
+      $this->report->set('field_status', $status->id())->save();
+    });
+    $saved = $this->assertStoredCategory($this->source);
+    $this->assertSame($status->id(), $saved->get('field_status')->target_id);
+    $this->assertSame(0, (int) $this->proposalRow()['rejection_changed']);
+    if ($newRevision) {
+      $this->assertGreaterThan((int) $rejected['rejection_revision'], (int) $saved->getRevisionId());
+      $this->assertDecisionState('undo', 'open');
+    }
+    else {
+      $this->assertSame((int) $rejected['rejection_revision'], (int) $saved->getRevisionId());
+      $this->assertGreaterThan((int) $rejected['rejection_report_changed'], (int) $saved->getChangedTime());
+      $this->assertRefusal('report_changed');
+    }
+  }
+
+  /**
+   * Selects whether the status change creates a revision.
+   */
+  public static function statusRevisionModes(): iterable {
+    yield 'in-place save' => [FALSE];
+    yield 'new revision' => [TRUE];
+  }
+
+  /**
+   * Forces the in-place fixture after the normal product revision policy.
+   */
+  #[Hook('entity_presave', order: Order::Last)]
+  public function overwriteRevisionInPlace(EntityInterface $node): void {
+    if ($this->saveWithoutRevision && $node instanceof NodeInterface && $node->id() === $this->report->id()) {
+      $node->setNewRevision(FALSE);
+    }
   }
 
   /**

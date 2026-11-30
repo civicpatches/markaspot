@@ -12,6 +12,7 @@ use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\DecisionRefusal;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\ProposalRevisionHistory;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\ReportProposalEligibility;
@@ -40,6 +41,7 @@ final class ProposalDecisionController implements EventSubscriberInterface {
     private readonly AgentSettings $settings,
     private readonly ProposalValidityInterface $validity,
     private readonly AgentAffiliation $affiliation,
+    private readonly ProposalRevisionHistory $history,
   ) {}
 
   /**
@@ -92,14 +94,19 @@ final class ProposalDecisionController implements EventSubscriberInterface {
           $input['actor'] !== (int) $account->id() => DecisionRefusal::NotRejectingActor,
           $input['changed'] => DecisionRefusal::ReportChanged,
           !$enabled => DecisionRefusal::CityDisabled,
-          default => $this->undoRefusal($this->validity->invalidCause($report, $root, $input, $current['reason'], undo: TRUE)),
+          default => $this->validityRefusal($this->validity->invalidCause($report, $root, $input, $current['reason'], undo: TRUE)),
         };
-        if ($refusal === NULL && $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY) !== NULL) {
-          $refusal = DecisionRefusal::AnotherProposalOpen;
+        if ($refusal === NULL) {
+          $refusal = match (TRUE) {
+            !$this->history->retainsRejectionBasis($report, $input['rejection'], $input['ended_at']) => DecisionRefusal::ReportChanged,
+            $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY) !== NULL => DecisionRefusal::AnotherProposalOpen,
+            default => NULL,
+          };
         }
       }
       else {
-        $refusal = !$input['open'] ? DecisionRefusal::NotOpen : NULL;
+        $refusal = !$input['open'] ? DecisionRefusal::NotOpen
+          : $this->validityRefusal($this->validity->invalidCause($report, $root, $input, $current['reason']));
       }
 
       if ($refusal !== NULL) {
@@ -109,7 +116,7 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       $actor = $this->affiliation->capture($account, $report, $root, $offices);
       $changed = $undo
         ? $this->records->undoRejection($id, $actor, $offices)
-        : $this->records->decideProposal($id, ProposalEnd::Rejected, $actor, $offices);
+        : $this->records->decideProposal($id, ProposalEnd::Rejected, $actor, $offices, rejection: ProposalRevisionHistory::rejectionBasis($report));
       if (!$changed) {
         return $this->conflict($undo ? DecisionRefusal::NotRejected : DecisionRefusal::NotOpen);
       }
@@ -121,7 +128,7 @@ final class ProposalDecisionController implements EventSubscriberInterface {
   /**
    * Maps revalidation causes to the smaller decision refusal vocabulary.
    */
-  private function undoRefusal(?Cause $cause): ?DecisionRefusal {
+  private function validityRefusal(?Cause $cause): ?DecisionRefusal {
     return match ($cause) {
       NULL => NULL,
       Cause::TextChanged, Cause::LateCategoryChange => DecisionRefusal::ReportChanged,
@@ -167,11 +174,13 @@ final class ProposalDecisionController implements EventSubscriberInterface {
   }
 
   /**
-   * Identifies both POST addresses even before routing has completed.
+   * Identifies the matched decision route, including on routing access denial.
    */
   private static function isDecisionRequest(Request $request): bool {
-    return $request->isMethod('POST')
-      && preg_match('#\A/api/markaspot-agent/[1-9][0-9]*/proposals/[1-9][0-9]*/(?:reject|undo)\z#', rawurldecode($request->getPathInfo())) === 1;
+    return in_array($request->attributes->get('_route'), [
+      'markaspot_agent.proposal_reject',
+      'markaspot_agent.proposal_undo',
+    ], TRUE);
   }
 
 }

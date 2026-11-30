@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
+use Drupal\Core\Hook\Attribute\Hook;
+use Drupal\markaspot_agent\AgentSettings;
+use Drupal\markaspot_agent\Hook\AgentHooks;
+use Drupal\markaspot_agent\ProposalStore;
 use Drupal\taxonomy\Entity\Term;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
@@ -17,6 +21,11 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTestBase {
 
   /**
+   * Whether the agent's post-save reload should fail once.
+   */
+  private bool $failSaveReload = FALSE;
+
+  /**
    * Catalog drift suppresses an open proposal before cron can close it.
    */
   #[DataProvider('targetChanges')]
@@ -25,6 +34,7 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
     $this->assertDelivered(TRUE);
     $this->invalidateTarget($change);
     $this->assertDelivered(FALSE);
+    $this->assertRefusal('target_not_proposable', 'reject');
     $this->assertOpen();
     $this->assertCronEnd('withdrawn', $cause);
   }
@@ -46,6 +56,14 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
     $this->assertDelivered(TRUE, $this->operator);
     $this->invalidateReport($change);
     $this->assertDelivered(FALSE, $this->operator);
+    if ($change !== 'moved') {
+      $reason = match ($change) {
+        'closed' => 'report_closed',
+        'text' => 'report_changed',
+        default => 'report_not_visible',
+      };
+      $this->assertRefusal($reason, 'reject', $this->operator);
+    }
     $this->assertOpen();
     $this->assertCronEnd('obsolete', $cause);
   }
@@ -110,6 +128,31 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
   }
 
   /**
+   * Deleting a report removes all proposals and blocks without ending them.
+   */
+  public function testDeletionRemovesProposalsBeforeCronAndDisablement(): void {
+    $this->seedProposal();
+    $this->assertDecisionState('reject', 'rejected');
+    $nid = (int) $this->report->id();
+    $store = $this->container->get(ProposalStore::class);
+    $this->assertTrue($store->isTargetBlocked($nid, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->proposal = $this->propose($this->report, target: $this->third);
+    $this->assertOpen();
+    $forReport = static fn (array $event): bool => (int) $event['nid'] === $nid;
+    $events = array_filter($this->events(), $forReport);
+
+    $this->report->delete();
+    $this->assertNull($store->decisionInput($this->proposal));
+    $this->assertFalse($store->isTargetBlocked($nid, (int) $this->target->id(), ProposalStore::CATEGORY_CAPABILITY));
+    $this->assertSame(0, (int) $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->condition('nid', $nid)->countQuery()->execute()->fetchField());
+    $this->assertSame([], iterator_to_array($store->recoveryCandidates(ProposalStore::CATEGORY_CAPABILITY)));
+    $this->assertTrue($this->container->get('cron')->run());
+    $this->assertTrue($this->container->get(AgentSettings::class)->disable((int) $this->city->id()));
+    $this->assertSame($events, array_filter($this->events(), $forReport));
+  }
+
+  /**
    * Changes the actual category routing and taxonomy used by the catalog.
    */
   private function invalidateTarget(string $change): void {
@@ -123,7 +166,7 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
   }
 
   /**
-   * Alters fixture storage independently of agent save hooks.
+   * Makes report changes that leave the agent's proposal open.
    */
   private function invalidateReport(string $change): void {
     $nid = (int) $this->report->id();
@@ -155,7 +198,32 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
         ->condition('plugin_id', 'group_node:service_request')->condition('group_type', 'jur')->execute();
     }
     else {
-      $this->database->update('node__body')->fields(['body_value' => 'Edited fixture text'])->condition('entity_id', $nid)->execute();
+      $this->failSaveReload = TRUE;
+      $this->withCookieAccount(fn () => $this->report->set('body', [
+        'value' => 'Edited fixture text',
+        'format' => 'plain_text',
+      ])->save());
+      $this->assertFalse($this->failSaveReload);
+      $this->assertSame('Edited fixture text', $this->assertStoredCategory($this->source)->get('body')->value);
+    }
+  }
+
+  /**
+   * Lets the product save commit while its agent transition fails.
+   *
+   * @param \Drupal\node\NodeInterface[] $nodes
+   *   The loaded reports.
+   */
+  #[Hook('node_load')]
+  public function failAgentSaveReload(array $nodes): void {
+    if (!$this->failSaveReload || !isset($nodes[$this->report->id()])) {
+      return;
+    }
+    foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+      if (($frame['class'] ?? NULL) === AgentHooks::class && $frame['function'] === 'finish') {
+        $this->failSaveReload = FALSE;
+        throw new \RuntimeException('Fictional agent reload failure.');
+      }
     }
   }
 

@@ -23,7 +23,7 @@ final class ProposalValidity implements ProposalValidityInterface {
     private readonly AgentCategoryCatalog $catalog,
     private readonly AgentReportVisibility $visibility,
     private readonly EntityTypeManagerInterface $entities,
-    private readonly ProposalCategoryHistory $history,
+    private readonly ProposalRevisionHistory $history,
   ) {}
 
   /**
