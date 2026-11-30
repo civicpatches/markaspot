@@ -227,9 +227,11 @@ class AiClientService {
    * for OpenAI, Azure and IONOS; any other provider, Anthropic included, is
    * refused before anything is sent. Unlike chat(), the method makes exactly
    * one HTTP attempt with redirects off and no parameter repair, compares the
-   * host actually called with the host of the resolved address, never checks
-   * the daily token limit and books no usage: the caller counts usage itself
-   * from the returned 'usage'.
+   * host actually called with the host of the resolved address (the host of
+   * the request as the handler received it and, where the handler reports
+   * it, the host of the URL the transfer ended at), never checks the daily
+   * token limit and books no usage: the caller counts usage itself from the
+   * returned 'usage'.
    *
    * @param array $messages
    *   OpenAI-style messages, including assistant tool_calls and tool results.
@@ -240,7 +242,9 @@ class AiClientService {
    *   - 'timeout': Seconds for the single attempt, clamped to 1-20
    *     (default: 20).
    *   - 'max_tokens': Answer limit, sent under providers.<provider>
-   *     .max_tokens_param like chat() does.
+   *     .max_tokens_param like chat() does: not sent at all when that is
+   *     'none', and raised to providers.<provider>.max_tokens_min when the
+   *     option is lower, so the limit sent can differ from the option.
    *   - 'temperature': Sent only when providers.<provider>.send_temperature
    *     allows it.
    *
@@ -283,8 +287,10 @@ class AiClientService {
     if ($key === '') {
       throw new ToolChatException('key_missing');
     }
-    // A control, space or non-ASCII character would make the HTTP client
-    // throw an exception whose message repeats the header value.
+    // A control character would make the HTTP client throw an exception
+    // whose message repeats the header value. Space and non-ASCII bytes are
+    // refused as well, stricter than the client and than chat(): no key
+    // carries them, and a stray blank is better named than sent.
     if (preg_match('/[^\x21-\x7E]/', $key)) {
       throw new ToolChatException('key_invalid');
     }
@@ -318,7 +324,7 @@ class AiClientService {
     catch (\RuntimeException) {
       throw new ToolChatException('sovereign_blocked');
     }
-    $called_host = NULL;
+    $called = NULL;
     try {
       $response = $this->httpClient->request('POST', $endpoint, [
         'headers' => $headers,
@@ -327,12 +333,17 @@ class AiClientService {
         'allow_redirects' => FALSE,
         'timeout' => $timeout,
         'connect_timeout' => $timeout,
-        'on_stats' => function (TransferStats $stats) use (&$called_host): void {
-          $called_host = $stats->getEffectiveUri()->getHost();
+        'on_stats' => function (TransferStats $stats) use (&$called): void {
+          $called = [$stats->getEffectiveUri()->getHost(), $stats->getHandlerStat('url')];
         },
       ]);
     }
     catch (\Throwable $e) {
+      // A called host that is known and deviates is named first, so it does
+      // not read like a temporary fault.
+      if ($called !== NULL && self::toolChatHostCheck($called, $expected_host) === 'host_mismatch') {
+        throw new ToolChatException('host_mismatch');
+      }
       // No message of the transport leaves this method: it can repeat the
       // request headers. The cURL errno tells a timeout (28) from DNS (6).
       $context = method_exists($e, 'getHandlerContext') ? $e->getHandlerContext() : [];
@@ -341,11 +352,9 @@ class AiClientService {
     }
 
     // The host is checked before the answer is read at all.
-    if (!is_string($called_host) || $called_host === '') {
-      throw new ToolChatException('no_stats');
-    }
-    if (strtolower($called_host) !== $expected_host) {
-      throw new ToolChatException('host_mismatch');
+    $host_failure = self::toolChatHostCheck($called, $expected_host);
+    if ($host_failure !== NULL) {
+      throw new ToolChatException($host_failure);
     }
     $status = $response->getStatusCode();
     if ($status >= 300) {
@@ -367,6 +376,37 @@ class AiClientService {
       'finish_reason' => is_string($decoded['choices'][0]['finish_reason'] ?? NULL) ? $decoded['choices'][0]['finish_reason'] : NULL,
       'usage' => $this->toolChatUsage($decoded['usage'] ?? NULL),
     ];
+  }
+
+  /**
+   * Compares the hosts a chatWithTools() transfer reported with the expected.
+   *
+   * The effective URI is the request as the handler received it. The 'url'
+   * handler stat, which the cURL handler fills from CURLINFO_EFFECTIVE_URL,
+   * is where the transfer ended, also when cURL itself followed a redirect.
+   * Handlers that report no such stat are judged by the effective URI alone.
+   *
+   * @param array|null $called
+   *   The effective URI host and the 'url' handler stat, or NULL when the
+   *   transfer reported no stats.
+   * @param string $expected_host
+   *   The lowercase host of the resolved address.
+   *
+   * @return string|null
+   *   'no_stats', 'host_mismatch', or NULL when the hosts agree.
+   */
+  private static function toolChatHostCheck(?array $called, string $expected_host): ?string {
+    [$effective, $handler_url] = $called ?? [NULL, NULL];
+    if (!is_string($effective) || $effective === '') {
+      return 'no_stats';
+    }
+    if (strtolower($effective) !== $expected_host) {
+      return 'host_mismatch';
+    }
+    if (is_string($handler_url) && $handler_url !== '' && strtolower((string) parse_url($handler_url, PHP_URL_HOST)) !== $expected_host) {
+      return 'host_mismatch';
+    }
+    return NULL;
   }
 
   /**

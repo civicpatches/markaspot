@@ -17,8 +17,9 @@ namespace Drupal\markaspot_ai\Exception;
  * - sovereign_blocked: the sovereign-mode policy refused the model or address.
  * - key_missing: no key resolved; nothing was sent.
  * - key_invalid: the key holds a character outside printable ASCII.
- * - host_mismatch: the resolved address has no host, or the host actually
- *   called differs from it.
+ * - host_mismatch: the resolved address has no host, or a host the transfer
+ *   reported (the request's or the URL it ended at) differs from it; this
+ *   reason also wins over a transport failure.
  * - no_stats: the transfer reported no called host.
  * - transport:<class>:<errno>: the request failed before a response.
  * - http:<status>: the provider answered with a status of 300 or above; the

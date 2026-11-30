@@ -14,6 +14,7 @@ use Drupal\markaspot_ai\Service\TokenTrackingService;
 use Drupal\markaspot_ai\Utility\SovereignPolicy;
 use Drupal\Tests\UnitTestCase;
 use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
@@ -290,12 +291,37 @@ class ChatWithToolsTest extends UnitTestCase {
     $this->assertSame('https://azure.example.test/openai/deployments/azure-test-deployment/chat/completions?api-version=2024-12-01-preview', (string) $request->getUri());
     $this->assertSame(self::KEY, $request->getHeaderLine('api-key'));
     $body = json_decode((string) $request->getBody(), TRUE);
+    // The exact key list: no reasoning setting and nothing Azure-only.
+    $this->assertSame(['model', 'messages', 'tools', 'tool_choice', 'max_completion_tokens'], array_keys($body));
     $this->assertSame(1000, $body['max_completion_tokens']);
-    $this->assertArrayNotHasKey('max_tokens', $body);
-    $this->assertArrayNotHasKey('temperature', $body);
     $this->assertSame(['azure', 'azure-test-deployment', 'azure.example.test', '2024-12-01-preview'], [
       $out['provider'], $out['model'], $out['host'], $out['api_version'],
     ]);
+  }
+
+  /**
+   * Build note 2.4: the answer limit follows the installation, as in chat().
+   */
+  #[DataProvider('answerLimits')]
+  public function testAnswerLimitFollowsTheInstallation(string $provider, array $config, array $expected): void {
+    $service = $this->service(new MockHandler([self::toolAnswer()]), $this->factory($provider, [$provider => $config]));
+    $service->chatWithTools([['role' => 'user', 'content' => 'x']], self::tools(), ['max_tokens' => 1000]);
+
+    $body = json_decode((string) $this->history[0]['request']->getBody(), TRUE);
+    $this->assertSame(['model', 'messages', 'tools', 'tool_choice'], array_slice(array_keys($body), 0, 4));
+    $this->assertSame($expected, array_slice($body, 4));
+  }
+
+  /**
+   * Installation limit settings and the limit fields sent for 1000.
+   */
+  public static function answerLimits(): array {
+    return [
+      'max_tokens_param none sends no limit' => ['openai', ['max_tokens_param' => 'none', 'max_tokens_min' => 8000], []],
+      'floor above the option is sent' => ['openai', ['max_tokens_min' => 8000], ['max_tokens' => 8000]],
+      'floor under the configured name' => ['azure', ['max_tokens_min' => 8000], ['max_completion_tokens' => 8000]],
+      'option above the floor is sent' => ['openai', ['max_tokens_min' => 500], ['max_tokens' => 1000]],
+    ];
   }
 
   /**
@@ -468,15 +494,70 @@ class ChatWithToolsTest extends UnitTestCase {
   }
 
   /**
-   * A handler that reports a given called URI and answers with $response.
+   * A handler that reports a called URI and answers or fails with $answer.
+   *
+   * $handlerUrl stands in for the 'url' handler stat the cURL handler fills
+   * from CURLINFO_EFFECTIVE_URL, the URL the transfer ended at.
    */
-  private function reportingHandler(?string $calledUri, Response $response): callable {
-    return static function (RequestInterface $request, array $options) use ($calledUri, $response) {
+  private function reportingHandler(?string $calledUri, Response|\Throwable $answer, ?string $handlerUrl = NULL): callable {
+    return static function (RequestInterface $request, array $options) use ($calledUri, $answer, $handlerUrl) {
       if ($calledUri !== NULL && isset($options['on_stats'])) {
-        $options['on_stats'](new TransferStats($request->withUri(new Uri($calledUri)), $response));
+        $response = $answer instanceof Response ? $answer : NULL;
+        $handler_stats = $handlerUrl === NULL ? [] : ['url' => $handlerUrl];
+        $options['on_stats'](new TransferStats($request->withUri(new Uri($calledUri)), $response, 0.0, NULL, $handler_stats));
       }
-      return Create::promiseFor($response);
+      return $answer instanceof Response ? Create::promiseFor($answer) : Create::rejectionFor($answer);
     };
+  }
+
+  /**
+   * Rule 2.5: a transfer that ended at another host is an error.
+   *
+   * The request keeps the resolved host; only the handler reports that the
+   * transfer ended elsewhere, as cURL does after following a redirect itself.
+   */
+  #[DataProvider('answers')]
+  public function testTransferEndingAtAnotherHostIsAnError(Response $response): void {
+    $own = 'https://openai.example.test/v1/chat/completions';
+    $handler = $this->reportingHandler($own, $response, 'https://elsewhere.example.test/v1/chat/completions');
+    $e = $this->failure($this->service($handler));
+    $this->assertSame('host_mismatch', $e->reason);
+    $this->assertCount(1, $this->history);
+  }
+
+  /**
+   * Rule 2.5: the handler's URL counts when it names the resolved host.
+   */
+  public function testTransferEndingAtTheResolvedHostIsAccepted(): void {
+    $own = 'https://openai.example.test/v1/chat/completions';
+    $service = $this->service($this->reportingHandler($own, self::toolAnswer(), 'https://OpenAI.Example.Test/v1/chat/completions'));
+    $out = $service->chatWithTools([['role' => 'user', 'content' => 'x']], self::tools());
+    $this->assertSame('openai.example.test', $out['host']);
+  }
+
+  /**
+   * Rule 2.5, 2.6: a known deviating host outranks a failed transfer.
+   */
+  #[DataProvider('failedTransfers')]
+  public function testFailedTransferNamesDeviatingHost(?string $calledUri, ?string $handlerUrl, string $reason): void {
+    $failure = new ConnectException('cURL error 28: timed out', new Request('POST', 'https://openai.example.test/v1/chat/completions'), NULL, ['errno' => 28]);
+    $e = $this->failure($this->service($this->reportingHandler($calledUri, $failure, $handlerUrl)));
+    $this->assertSame($reason, $e->reason);
+    $this->assertCount(1, $this->history);
+  }
+
+  /**
+   * Failed transfers with and without a deviating called host.
+   */
+  public static function failedTransfers(): array {
+    $own = 'https://openai.example.test/v1/chat/completions';
+    $other = 'https://other.example.test/v1/chat/completions';
+    return [
+      'request rewritten to another host' => [$other, NULL, 'host_mismatch'],
+      'transfer ended at another host' => [$own, $other, 'host_mismatch'],
+      'resolved host' => [$own, $own, 'transport:ConnectException:28'],
+      'no stats' => [NULL, NULL, 'transport:ConnectException:28'],
+    ];
   }
 
   /**
@@ -624,6 +705,66 @@ class ChatWithToolsTest extends UnitTestCase {
         [],
       ],
       'no sovereign chat model' => ['ionos', [], ['chat_model' => '']],
+    ];
+  }
+
+  /**
+   * Rule 2.2: the final address is checked once more right before sending.
+   *
+   * The address is changed after the sovereign resolution has passed, so
+   * only the check directly before the request can block it.
+   */
+  #[DataProvider('finalAddresses')]
+  public function testSovereignCheckRightBeforeSending(string $address, ?string $reason): void {
+    putenv('MARKASPOT_AI_SOVEREIGN=ionos');
+    putenv('IONOS_AI_API_KEY=' . self::KEY);
+    $stack = HandlerStack::create($reason === NULL ? new MockHandler([self::toolAnswer()]) : $this->nothingSent());
+    $this->history = [];
+    $stack->push(Middleware::history($this->history));
+    $loggers = $this->createMock(LoggerChannelFactoryInterface::class);
+    $loggers->method('get')->willReturn($this->logger);
+    $service = new class(new Client(['handler' => $stack]), $this->factory(), $loggers, $this->untouchedTracking(), $address) extends AiClientService {
+
+      /**
+       * The address buildEndpoint() hands out.
+       */
+      private string $address;
+
+      /**
+       * Constructs the client with a fixed final address.
+       */
+      public function __construct(ClientInterface $http_client, ConfigFactoryInterface $config_factory, LoggerChannelFactoryInterface $logger_factory, TokenTrackingService $token_tracking, string $address) {
+        parent::__construct($http_client, $config_factory, $logger_factory, $token_tracking);
+        $this->address = $address;
+      }
+
+      /**
+       * {@inheritdoc}
+       */
+      protected function buildEndpoint(string $provider, array $providerConfig, string $model, string $operation): string {
+        return $this->address;
+      }
+
+    };
+
+    if ($reason === NULL) {
+      $out = $service->chatWithTools([['role' => 'user', 'content' => 'x']], self::tools());
+      $this->assertSame(['ionos', 'sovereign-chat-model'], [$out['provider'], $out['model']]);
+      $this->assertCount(1, $this->history);
+      return;
+    }
+    $e = $this->failure($service);
+    $this->assertSame($reason, $e->reason);
+    $this->assertSame([], $this->history);
+  }
+
+  /**
+   * Final addresses under sovereign mode and the expected outcome.
+   */
+  public static function finalAddresses(): array {
+    return [
+      'other address is blocked' => ['https://ionos-proxy.example.test/v1/chat/completions', 'sovereign_blocked'],
+      'permitted address is sent' => [SovereignPolicy::API_URL . '/chat/completions', NULL],
     ];
   }
 
