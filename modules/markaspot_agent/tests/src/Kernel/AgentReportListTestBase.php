@@ -103,7 +103,17 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
 
     $open311 = $this->modulePath('markaspot_open311');
     RestResourceConfig::create(Yaml::decode(file_get_contents($open311 . '/config/install/rest.resource.georeport_request_resource.yml')))->save();
-    Role::load('anonymous')->grantPermission('access content')->grantPermission('restful get georeport_request_resource')->save();
+    RestResourceConfig::create([
+      'id' => 'georeport_request_index_resource',
+      'plugin_id' => 'georeport_request_index_resource',
+      'granularity' => 'method',
+      'configuration' => [
+        'GET' => ['supported_formats' => ['json'], 'supported_auth' => ['cookie']],
+      ],
+    ])->save();
+    Role::load('anonymous')->grantPermission('access content')
+      ->grantPermission('restful get georeport_request_resource')
+      ->grantPermission('restful get georeport_request_index_resource')->save();
 
     GroupType::create(['id' => 'org', 'label' => 'Organisation', 'creator_membership' => FALSE])->save();
     $this->installRelationshipType('org');
@@ -157,6 +167,7 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
       'uid' => $this->operator->id(),
       'status' => TRUE,
       'created' => 1000,
+      'changed' => 1000,
       'field_category' => ($category ?? $this->source)->id(),
       'field_jurisdiction' => ($root ?? $this->city)->id(),
       'field_organisation' => $office?->id(),

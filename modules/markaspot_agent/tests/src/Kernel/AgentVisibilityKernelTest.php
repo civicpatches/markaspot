@@ -6,7 +6,6 @@ namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\group\Entity\GroupRole;
 use Drupal\markaspot_agent\Enum\Cause;
-use Drupal\rest\Entity\RestResourceConfig;
 use Drupal\taxonomy\Entity\Term;
 use Drupal\user\Entity\Role;
 use PHPUnit\Framework\Attributes\Group;
@@ -50,6 +49,7 @@ final class AgentVisibilityKernelTest extends AgentVisibilityTestBase {
       ->condition('entity_id', $id)->condition('delta', 1)->execute();
     $this->assertSame($ambiguous, $this->visibility->assess($id, $city));
     $this->assertSame($ambiguous, $this->visibility->assess($id));
+    $this->assertSame(['report' => NULL, 'reason' => Cause::NoLongerVisible], $this->visibility->assessProposals([$id], $city)[$id]);
 
     $foreignRelation = $this->report('Foreign relationship');
     $donor = $this->report('Foreign relationship origin', root: $this->otherCity);
@@ -60,7 +60,26 @@ final class AgentVisibilityKernelTest extends AgentVisibilityTestBase {
     $foreign = $this->report('Foreign report', root: $this->otherCity);
     $this->assertSame(['city' => $other, 'reason' => NULL], $this->visibility->assess((int) $foreign->id()));
     $this->assertSame($ambiguous, $this->visibility->assess((int) $foreign->id(), $city));
-    $this->assertNull($this->visibility->assessProposals([(int) $foreign->id()], $city)[(int) $foreign->id()]['report']);
+  }
+
+  /**
+   * Reports the specific proposal cause in contract order.
+   */
+  public function testProposalCauseForMoveAndUnpublication(): void {
+    $city = (int) $this->city->id();
+    $report = $this->report('Moved proposal');
+    $id = (int) $report->id();
+    $this->assertNull($this->visibility->assessProposals([$id], $city)[$id]['reason']);
+
+    $report->setUnpublished()->save();
+    $this->assertSame(['report' => NULL, 'reason' => Cause::Unpublished], $this->visibility->assessProposals([$id], $city)[$id]);
+
+    $report->set('field_jurisdiction', $this->otherCity->id())->save();
+    $moved = ['report' => NULL, 'reason' => Cause::DifferentCity];
+    $this->assertSame($moved, $this->visibility->assessProposals([$id], $city)[$id]);
+
+    $report->setPublished()->save();
+    $this->assertSame($moved, $this->visibility->assessProposals([$id], $city)[$id]);
   }
 
   /**
@@ -122,7 +141,7 @@ final class AgentVisibilityKernelTest extends AgentVisibilityTestBase {
     $term = Term::create(['vid' => 'service_status', 'name' => 'Finished', 'field_open311_mapping' => 'closed']);
     $term->save();
     $report = $this->report('Public but finished');
-    $report->set('field_status', $term->id())->save();
+    $report->set('field_status', $term->id())->setChangedTime(1001)->save();
     $id = (int) $report->id();
 
     $this->assertSame(['city' => $city, 'reason' => NULL], $this->visibility->assess($id, $city));
@@ -143,18 +162,6 @@ final class AgentVisibilityKernelTest extends AgentVisibilityTestBase {
     $this->moveAreaRelationship($other, $ambiguous);
     $ids = array_map('intval', [$public->id(), $within->id(), $ambiguous->id(), $other->id()]);
 
-    RestResourceConfig::create([
-      'id' => 'georeport_request_index_resource',
-      'plugin_id' => 'georeport_request_index_resource',
-      'granularity' => 'method',
-      'configuration' => [
-        'GET' => ['supported_formats' => ['json'], 'supported_auth' => ['cookie']],
-      ],
-    ])->save();
-    Role::load('anonymous')->grantPermission('restful get georeport_request_index_resource')->save();
-    $this->container->get('router.builder')->rebuild();
-    // The list reads changes strictly before the request's start time.
-    $this->database->update('node_field_data')->fields(['changed' => 1000])->condition('nid', $ids, 'IN')->execute();
     [$response, $geoReport] = $this->get('/georeport/v2/requests.json', [
       '_format' => 'json',
       'jurisdiction_id' => $city,
@@ -167,6 +174,59 @@ final class AgentVisibilityKernelTest extends AgentVisibilityTestBase {
     $this->assertContains($within->get('request_id')->value, $publicNumbers);
     $this->assertContains($ambiguous->get('request_id')->value, $publicNumbers);
     $this->assertNotContains($other->get('request_id')->value, $publicNumbers);
+  }
+
+  /**
+   * Denies reports if the anonymous list route is inaccessible.
+   */
+  public function testAnonymousRouteGrantIsRequired(): void {
+    $city = (int) $this->city->id();
+    $report = $this->report('Report behind a denied route');
+    $id = (int) $report->id();
+    $this->assertNull($this->visibility->assess($id, $city)['reason']);
+
+    Role::load('anonymous')->revokePermission('restful get georeport_request_index_resource')->save();
+    [$response] = $this->get('/georeport/v2/requests.json', ['jurisdiction_id' => $city, '_format' => 'json']);
+    $this->assertSame(403, $response->getStatusCode());
+    $this->assertSame(['city' => $city, 'reason' => Cause::NotPublic], $this->visibility->assess($id, $city));
+  }
+
+  /**
+   * Excludes reports changed in the same second as the list request.
+   */
+  public function testCurrentSecondIsExcludedFromBothReads(): void {
+    $city = (int) $this->city->id();
+    $report = $this->report('Report changed this second');
+    $id = (int) $report->id();
+    $time = $this->container->get('datetime.time')->getRequestTime();
+    $this->database->update('node_field_data')->fields(['changed' => $time])->condition('nid', $id)->execute();
+
+    [$response, $geoReport] = $this->get('/georeport/v2/requests.json', [
+      'jurisdiction_id' => $city,
+      '_format' => 'json',
+    ], headers: ['REQUEST_TIME' => $time]);
+    $this->assertSame(200, $response->getStatusCode());
+    $this->assertNotContains($report->get('request_id')->value, array_column($geoReport, 'service_request_id'));
+    $this->assertSame(['city' => $city, 'reason' => Cause::NotPublic], $this->visibility->assess($id, $city));
+  }
+
+  /**
+   * Requires the configured bundle even if the base query finds the report.
+   */
+  public function testConfiguredBundleIsRequired(): void {
+    $city = (int) $this->city->id();
+    $report = $this->report('Report outside the configured bundle');
+    $id = (int) $report->id();
+    $this->assertNull($this->visibility->assess($id, $city)['reason']);
+
+    $this->config('markaspot_open311.settings')->set('bundle', 'page')->save();
+    [$response, $geoReport] = $this->get('/georeport/v2/requests.json', [
+      'jurisdiction_id' => $city,
+      '_format' => 'json',
+    ]);
+    $this->assertSame(200, $response->getStatusCode());
+    $this->assertNotContains($report->get('request_id')->value, array_column($geoReport, 'service_request_id'));
+    $this->assertSame(['city' => $city, 'reason' => Cause::NotPublic], $this->visibility->assess($id, $city));
   }
 
   /**

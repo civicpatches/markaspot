@@ -13,6 +13,8 @@ use Drupal\Core\Session\AccountInterface;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\language\Entity\ConfigurableLanguage;
 use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\SaveActor;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 
@@ -46,6 +48,7 @@ final class AgentAnonymousBodyAccessKernelTest extends AgentVisibilityTestBase {
     FieldConfig::loadByName('node', 'service_request', 'body')->setTranslatable(TRUE)->save();
     $this->createReport([
       'langcode' => 'de',
+      'changed' => 1000,
       'title' => 'Original title stays outside the text',
       'body' => [
         'value' => '<p>Ein Baum &amp; ein <strong>Ast</strong>.</p>',
@@ -82,6 +85,57 @@ final class AgentAnonymousBodyAccessKernelTest extends AgentVisibilityTestBase {
       'text' => NULL,
     ], $this->visibility->readText($id, $city));
     $this->assertSame($this->moderatorA, $currentUser->getAccount());
+  }
+
+  /**
+   * Preserves literal text in an original-language plain_text body.
+   */
+  public function testPlainTextIsLiteral(): void {
+    ConfigurableLanguage::createFromLangcode('de')->save();
+    $literal = '  Defekt am <gate> &amp; daneben.  ';
+    $this->createReport([
+      'langcode' => 'de',
+      'changed' => 1000,
+      'body' => ['value' => $literal, 'format' => 'plain_text'],
+    ], openProposal: FALSE);
+    $this->assertSame($literal, $this->visibility->readText((int) $this->report->id(), (int) $this->city->id())['text']);
+  }
+
+  /**
+   * Preserves the session and save actor across an outer account switch.
+   */
+  public function testRestoresAnOuterAccountSwitch(): void {
+    $report = $this->report('Report read during an outer switch');
+    $this->container->get('request_stack')->pop();
+    $this->withCookieAccount(function () use ($report): void {
+      $switcher = $this->container->get('account_switcher');
+      $sessionHandler = $this->container->get('session_handler.write_safe');
+      $currentUser = $this->container->get('current_user');
+      $actor = $this->container->get(SaveActor::class);
+      $staff = $currentUser->getAccount();
+      $request = $this->container->get('request_stack')->getCurrentRequest();
+      $this->assertTrue($sessionHandler->isSessionWritable());
+      $this->assertSame($staff, $actor->identify());
+
+      $switcher->switchTo($this->moderatorB);
+      try {
+        $this->assertFalse($sessionHandler->isSessionWritable());
+        $this->assertSame(SystemPath::SessionWriteDisabled, $actor->identify());
+        $this->assertNull($this->visibility->readText((int) $report->id(), (int) $this->city->id())['reason']);
+        $this->assertSame($this->moderatorB, $currentUser->getAccount());
+        $this->assertFalse($sessionHandler->isSessionWritable());
+        $this->assertSame(SystemPath::SessionWriteDisabled, $actor->identify());
+        $this->assertSame($request, $this->container->get('request_stack')->getCurrentRequest());
+      }
+      finally {
+        $switcher->switchBack();
+      }
+
+      $this->assertTrue($sessionHandler->isSessionWritable());
+      $this->assertSame($staff, $currentUser->getAccount());
+      $this->assertSame($staff, $actor->identify());
+      $this->assertSame($request, $this->container->get('request_stack')->getCurrentRequest());
+    }, $this->moderatorA);
   }
 
   /**

@@ -104,10 +104,10 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
    * The same inputs are reused and new inputs displace the unfinished check.
    */
   public function testUnfinishedCheckReplacement(): void {
-    $first = $this->records->createOrReplaceCheck($this->input(), SystemPath::Cron);
-    $this->assertSame($first, $this->other->createOrReplaceCheck($this->input(revision: 124), SystemPath::Cron));
+    $first = $this->records->createOrReplaceCheck($this->input(offices: [8]), SystemPath::Cron, [8]);
+    $this->assertSame($first, $this->other->createOrReplaceCheck($this->input(revision: 124, offices: [9]), SystemPath::Cron, [8]));
     $this->assertSame([], $this->events());
-    $next = $this->other->createOrReplaceCheck($this->input(text: 'Changed text', revision: 125, offices: [10]), SystemPath::Cron);
+    $next = $this->other->createOrReplaceCheck($this->input(text: 'Changed text', revision: 125, offices: [10]), SystemPath::Cron, [9]);
     $this->assertGreaterThan($first, $next);
     $old = $this->stored('markaspot_agent_check', $first);
     $this->assertNull($old['pending_slot']);
@@ -117,8 +117,10 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $this->assertSame('waiting', $this->stored('markaspot_agent_check', $next)['state']);
     $this->assertCount(1, $this->events());
     $this->assertSame(125, (int) $this->events()[0]['revision_id']);
-    $this->assertSame('[8,9]', $old['offices']);
-    $this->assertSame('[10]', $this->events()[0]['offices_before']);
+    $this->assertSame('[8]', $old['offices']);
+    $this->assertSame('[10]', $this->stored('markaspot_agent_check', $next)['offices']);
+    $this->assertSame('[9]', $this->events()[0]['offices_before']);
+    $this->assertSame('[10]', $this->events()[0]['offices_after']);
   }
 
   /**

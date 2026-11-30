@@ -87,7 +87,7 @@ final class AgentVisibilityFreshReadKernelTest extends AgentVisibilityTestBase {
     $this->assertSame('Fictional report text', $this->visibility->readText($id, $city)['text']);
 
     $this->assertSame(1, $this->writer->update('node__body')
-      ->fields(['body_value' => '<b>Fresh</b> body.'])->condition('entity_id', $id)->execute());
+      ->fields(['body_value' => '<b>Fresh</b> body.', 'body_format' => 'full_html'])->condition('entity_id', $id)->execute());
     $this->assertSame('Fresh body.', $this->visibility->readText($id, $city)['text']);
 
     $this->assertSame(1, $this->writer->update('group_relationship_field_data')

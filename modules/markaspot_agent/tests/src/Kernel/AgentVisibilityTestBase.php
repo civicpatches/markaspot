@@ -40,7 +40,7 @@ abstract class AgentVisibilityTestBase extends AgentReportListTestBase {
    * Supplies the request context that Group validation expects in fixtures.
    */
   protected function pushFixtureRequest(): void {
-    $request = new Request();
+    $request = Request::create('/');
     $request->setSession(new Session(new MockArraySessionStorage()));
     $this->container->get('request_stack')->push($request);
   }

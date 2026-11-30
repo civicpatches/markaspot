@@ -60,9 +60,16 @@ final class AgentRecords {
 
   /**
    * Reuses the same unfinished input or atomically supersedes and replaces it.
+   *
+   * @param \Drupal\markaspot_agent\Record\CheckInput $input
+   *   The new check with the report offices after the triggering save.
+   * @param \Drupal\markaspot_agent\Enum\SystemPath $path
+   *   The system path detecting the changed input.
+   * @param list<int> $officesBefore
+   *   The report offices before the triggering save.
    */
-  public function createOrReplaceCheck(CheckInput $input, SystemPath $path): int {
-    return $this->atomic(function () use ($input, $path): int {
+  public function createOrReplaceCheck(CheckInput $input, SystemPath $path, array $officesBefore): int {
+    return $this->atomic(function () use ($input, $path, $officesBefore): int {
       $current = $this->database->select('markaspot_agent_check', 'agent_check')->fields('agent_check')
         ->condition('nid', $input->report)->condition('capability', $input->capability)
         ->condition('pending_slot', 1)->forUpdate()->execute()->fetchAssoc();
@@ -73,7 +80,7 @@ final class AgentRecords {
           return (int) $current['id'];
         }
         $cause = $textChanged ? Cause::TextChanged : Cause::CategoryChanged;
-        if (!$this->writeSupersession($current, $cause, $path, $input->offices, $input->revision, $input->offices)) {
+        if (!$this->writeSupersession($current, $cause, $path, $officesBefore, $input->revision, $input->offices)) {
           throw new \LogicException('The unfinished check changed during replacement.');
         }
       }

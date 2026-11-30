@@ -41,6 +41,8 @@ services:
       - '@request_stack'
       - '@markaspot_open311.status_classifier'
       - '@markaspot_nuxt.feature_scope_resolver'
+      - '@access_manager'
+      - '@datetime.time'
 
   Drupal\markaspot_agent\ReportProposalEligibility:
     arguments: ['@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_group.jurisdiction_scope_validator', '@markaspot_group.organisation_management_access']

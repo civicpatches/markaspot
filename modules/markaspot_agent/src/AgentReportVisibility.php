@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_agent;
 
+use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Component\Utility\Html;
+use Drupal\Core\Access\AccessManagerInterface;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
@@ -26,6 +28,8 @@ use Symfony\Component\HttpFoundation\RequestStack;
  */
 final class AgentReportVisibility {
 
+  private const PUBLIC_LIST_ROUTE = 'rest.georeport_request_index_resource.GET.json';
+
   /**
    * Constructs the agent's report visibility service.
    */
@@ -41,6 +45,8 @@ final class AgentReportVisibility {
     private readonly RequestStack $requests,
     private readonly StatusClassifier $statuses,
     private readonly FeatureScopeResolver $features,
+    private readonly AccessManagerInterface $access,
+    private readonly TimeInterface $time,
   ) {}
 
   /**
@@ -93,9 +99,11 @@ final class AgentReportVisibility {
             return NULL;
           }
           $body = $node->get('body');
-          return $body->access('view', $anonymous)
-            ? trim(Html::decodeEntities(strip_tags((string) $body->value)))
-            : NULL;
+          if (!$body->access('view', $anonymous)) {
+            return NULL;
+          }
+          $value = (string) $body->value;
+          return $body->format === 'plain_text' ? $value : trim(Html::decodeEntities(strip_tags($value)));
         });
         if ($text === NULL) {
           $reason = Cause::NotPublic;
@@ -122,7 +130,12 @@ final class AgentReportVisibility {
     foreach ($this->inspect($reports, $city) as $id => $result) {
       $report = $result['report'];
       if ($result['reason'] !== NULL || $report === NULL) {
-        $decisions[$id] = ['report' => NULL, 'reason' => Cause::NoLongerVisible];
+        $reason = match (TRUE) {
+          $result['root'] !== NULL && $result['root'] !== $city => Cause::DifferentCity,
+          $report !== NULL && !$report->isPublished() => Cause::Unpublished,
+          default => Cause::NoLongerVisible,
+        };
+        $decisions[$id] = ['report' => NULL, 'reason' => $reason];
         continue;
       }
       $status = $this->statusId($report);
@@ -142,7 +155,7 @@ final class AgentReportVisibility {
    * @param int|null $expectedCity
    *   The Drupal-recorded city to require, or NULL to establish the city.
    *
-   * @return array<int, array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, report: ?\Drupal\node\NodeInterface}>
+   * @return array<int, array{city: ?int, root: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, report: ?\Drupal\node\NodeInterface}>
    *   The visibility decision and current untranslated report for each ID.
    */
   private function inspect(array $ids, ?int $expectedCity): array {
@@ -172,25 +185,28 @@ final class AgentReportVisibility {
     }
 
     $groups = $this->loadAreaChains(array_keys($allAreas));
-    $this->visibility->resetCache();
+    foreach (array_keys($groups) as $area) {
+      $this->visibility->resetCache($area);
+    }
     $results = [];
     $queryIds = [];
     foreach ($ids as $id) {
       $report = $reports[$id] ?? NULL;
       if (!$report instanceof NodeInterface || $report->bundle() !== 'service_request') {
-        $results[$id] = ['city' => NULL, 'reason' => Cause::NotPublic, 'report' => NULL];
+        $results[$id] = ['city' => NULL, 'root' => NULL, 'reason' => Cause::NotPublic, 'report' => NULL];
         continue;
       }
       $areas = $areasByReport[$id] ?? [];
       $city = NULL;
+      $root = NULL;
       $reason = Cause::AmbiguousArea;
       if ($areas !== []) {
         $roots = array_values(array_unique(array_map(
           fn (int $area): ?int => isset($groups[$area]) ? $this->hierarchy->getRootJurisdictionId($area) : NULL,
           $areas,
         )));
-        $root = $roots[0] ?? NULL;
-        if (count($roots) === 1 && $root !== NULL && ($expectedCity === NULL || $expectedCity === $root)) {
+        $root = count($roots) === 1 ? $roots[0] : NULL;
+        if ($root !== NULL && ($expectedCity === NULL || $expectedCity === $root)) {
           $city = $root;
           $reason = $this->areaVisibility($report, $areas);
           if ($reason === NULL) {
@@ -198,15 +214,22 @@ final class AgentReportVisibility {
           }
         }
       }
-      $results[$id] = ['city' => $city, 'reason' => $reason, 'report' => $report];
+      $results[$id] = ['city' => $city, 'root' => $root, 'reason' => $reason, 'report' => $report];
     }
 
     if ($queryIds !== []) {
       $this->publicHierarchy->resetCache();
       $visible = $this->asAnonymous(function (AnonymousUserSession $anonymous) use ($queryIds): array {
+        if (!$this->access->checkNamedRoute(self::PUBLIC_LIST_ROUTE, [], $anonymous)) {
+          return [];
+        }
+        $bundle = $this->configFactory->get('markaspot_open311.settings')->get('bundle') ?? 'service_request';
+        $requestTime = $this->time->getRequestTime();
         $matches = [];
         foreach ($queryIds as $city => $candidates) {
           $found = $this->georeport->createNodeQuery(['jurisdiction_id' => $city], $anonymous)
+            ->condition('type', $bundle)
+            ->condition('changed', $requestTime, '<')
             ->condition('nid', $candidates, 'IN')->execute();
           // Entity queries can key results by revision ID.
           $matches += array_fill_keys((array) $found, TRUE);
@@ -282,7 +305,6 @@ final class AgentReportVisibility {
         }
       }
     }
-    $this->hierarchy->resetCache();
     return $groups;
   }
 
@@ -340,16 +362,17 @@ final class AgentReportVisibility {
   private function asAnonymous(callable $callback): mixed {
     $anonymous = new AnonymousUserSession();
     $this->accountSwitcher->switchTo($anonymous);
-    // Contrib entity query access expects a request, even in a worker.
-    $needsRequest = $this->requests->getCurrentRequest() === NULL;
-    if ($needsRequest) {
-      $this->requests->push(new Request());
-    }
+    $request = NULL;
     try {
+      // Contrib entity query access expects a request, even in a worker.
+      if ($this->requests->getCurrentRequest() === NULL) {
+        $request = Request::create('/');
+        $this->requests->push($request);
+      }
       return $callback($anonymous);
     }
     finally {
-      if ($needsRequest) {
+      if ($request !== NULL && $this->requests->getCurrentRequest() === $request) {
         $this->requests->pop();
       }
       $this->accountSwitcher->switchBack();
