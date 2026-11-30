@@ -325,24 +325,36 @@ class AiClientService {
       throw new ToolChatException('sovereign_blocked');
     }
     $called = NULL;
+    $retry_errno = NULL;
     try {
       $response = $this->httpClient->request('POST', $endpoint, [
         'headers' => $headers,
         'json' => $payload,
         'http_errors' => FALSE,
         'allow_redirects' => FALSE,
+        'debug' => FALSE,
         'timeout' => $timeout,
         'connect_timeout' => $timeout,
-        'on_stats' => function (TransferStats $stats) use (&$called): void {
+        'on_stats' => static function (TransferStats $stats) use (&$called, &$retry_errno): void {
           $called = [$stats->getEffectiveUri()->getHost(), $stats->getHandlerStat('url')];
+          $errno = $stats->getHandlerErrorData();
+          // CurlFactory calls on_stats before it can retry an empty response
+          // with errno 0 or a transfer that failed to rewind with errno 65.
+          if (($errno === 0 && !$stats->hasResponse()) || $errno === 65) {
+            $retry_errno = $errno;
+            throw new \RuntimeException('cURL retry blocked.');
+          }
         },
-      ]);
+      ] + $this->toolChatTransportOverrides());
     }
     catch (\Throwable $e) {
       // A called host that is known and deviates is named first, so it does
       // not read like a temporary fault.
       if ($called !== NULL && self::toolChatHostCheck($called, $expected_host) === 'host_mismatch') {
         throw new ToolChatException('host_mismatch');
+      }
+      if ($retry_errno !== NULL) {
+        throw new ToolChatException('transport:CurlFactory:' . $retry_errno);
       }
       // No message of the transport leaves this method: it can repeat the
       // request headers. The cURL errno tells a timeout (28) from DNS (6).
@@ -360,7 +372,12 @@ class AiClientService {
     if ($status >= 300) {
       throw new ToolChatException('http:' . $status, $status);
     }
-    $decoded = json_decode((string) $response->getBody(), TRUE);
+    try {
+      $decoded = json_decode((string) $response->getBody(), TRUE);
+    }
+    catch (\Throwable) {
+      throw new ToolChatException('no_message');
+    }
     $message = is_array($decoded) ? ($decoded['choices'][0]['message'] ?? NULL) : NULL;
     if (!is_array($message)) {
       throw new ToolChatException('no_message');
@@ -379,12 +396,33 @@ class AiClientService {
   }
 
   /**
+   * Removes raw overrides so the handlers keep redirects and debugging off.
+   */
+  private function toolChatTransportOverrides(): array {
+    $overrides = [];
+    // Guzzle 7 has no other public accessor for inherited request options.
+    // @phpstan-ignore method.deprecated
+    $curl = $this->httpClient->getConfig('curl');
+    if (is_array($curl) && defined('CURLOPT_FOLLOWLOCATION') && defined('CURLOPT_VERBOSE')) {
+      unset($curl[\CURLOPT_FOLLOWLOCATION], $curl[\CURLOPT_VERBOSE]);
+      $overrides['curl'] = $curl;
+    }
+    // @phpstan-ignore method.deprecated
+    $stream = $this->httpClient->getConfig('stream_context');
+    if (is_array($stream) && is_array($stream['http'] ?? NULL)) {
+      unset($stream['http']['follow_location']);
+      $overrides['stream_context'] = $stream;
+    }
+    return $overrides;
+  }
+
+  /**
    * Compares the hosts a chatWithTools() transfer reported with the expected.
    *
    * The effective URI is the request as the handler received it. The 'url'
    * handler stat, which the cURL handler fills from CURLINFO_EFFECTIVE_URL,
    * is where the transfer ended, also when cURL itself followed a redirect.
-   * Handlers that report no such stat are judged by the effective URI alone.
+   * Both must report a host. A known mismatch takes precedence.
    *
    * @param array|null $called
    *   The effective URI host and the 'url' handler stat, or NULL when the
@@ -396,17 +434,12 @@ class AiClientService {
    *   'no_stats', 'host_mismatch', or NULL when the hosts agree.
    */
   private static function toolChatHostCheck(?array $called, string $expected_host): ?string {
-    [$effective, $handler_url] = $called ?? [NULL, NULL];
-    if (!is_string($effective) || $effective === '') {
-      return 'no_stats';
-    }
-    if (strtolower($effective) !== $expected_host) {
+    [$effective, $handler_url] = $called ?? ['', NULL];
+    $final = is_string($handler_url) ? (string) parse_url($handler_url, PHP_URL_HOST) : '';
+    if (($effective !== '' && strtolower($effective) !== $expected_host) || ($final !== '' && strtolower($final) !== $expected_host)) {
       return 'host_mismatch';
     }
-    if (is_string($handler_url) && $handler_url !== '' && strtolower((string) parse_url($handler_url, PHP_URL_HOST)) !== $expected_host) {
-      return 'host_mismatch';
-    }
-    return NULL;
+    return $effective === '' || $final === '' ? 'no_stats' : NULL;
   }
 
   /**

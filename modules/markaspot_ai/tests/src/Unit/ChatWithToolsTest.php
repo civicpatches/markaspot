@@ -16,12 +16,15 @@ use Drupal\Tests\UnitTestCase;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Handler\CurlFactory;
+use GuzzleHttp\Handler\EasyHandle;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\TransferStats;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
@@ -176,13 +179,31 @@ class ChatWithToolsTest extends UnitTestCase {
   /**
    * The real client over a handler, recording every request.
    */
-  private function service(callable $handler, ?ConfigFactoryInterface $factory = NULL): AiClientService {
+  private function service(callable $handler, ?ConfigFactoryInterface $factory = NULL, array $defaults = []): AiClientService {
+    if ($handler instanceof MockHandler) {
+      $handler = self::withMockUrlStats($handler);
+    }
     $stack = $handler instanceof HandlerStack ? $handler : HandlerStack::create($handler);
     $this->history = [];
     $stack->push(Middleware::history($this->history));
     $loggers = $this->createMock(LoggerChannelFactoryInterface::class);
     $loggers->method('get')->willReturn($this->logger);
-    return new AiClientService(new Client(['handler' => $stack]), $factory ?? $this->factory(), $loggers, $this->untouchedTracking());
+    return new AiClientService(new Client(['handler' => $stack] + $defaults), $factory ?? $this->factory(), $loggers, $this->untouchedTracking());
+  }
+
+  /**
+   * Adds explicit final URL evidence to the mock handler's response stats.
+   */
+  private static function withMockUrlStats(MockHandler $handler): callable {
+    return static function (RequestInterface $request, array $options) use ($handler) {
+      $on_stats = $options['on_stats'];
+      $options['on_stats'] = static function (TransferStats $stats) use ($on_stats, $request): void {
+        $on_stats(new TransferStats($request, $stats->getResponse(), 0.0, $stats->getHandlerErrorData(), [
+          'url' => (string) $request->getUri(),
+        ]));
+      };
+      return $handler($request, $options);
+    };
   }
 
   /**
@@ -252,8 +273,9 @@ class ChatWithToolsTest extends UnitTestCase {
    */
   public function testSendsToolsAndReturnsTheDocumentedShape(): void {
     $service = $this->service(new MockHandler([self::toolAnswer()]));
+    $messages = [['role' => 'user', 'content' => 'Synthetic report']];
     $options = ['max_tokens' => 1000, 'temperature' => 0.2];
-    $out = $service->chatWithTools([['role' => 'user', 'content' => 'Synthetic report']], self::tools(), $options);
+    $out = $service->chatWithTools($messages, self::tools(), $options);
 
     $this->assertCount(1, $this->history);
     $request = $this->history[0]['request'];
@@ -262,8 +284,10 @@ class ChatWithToolsTest extends UnitTestCase {
     $body = json_decode((string) $request->getBody(), TRUE);
     $this->assertSame(['model', 'messages', 'tools', 'tool_choice', 'temperature', 'max_tokens'], array_keys($body));
     $this->assertSame('openai-test-model', $body['model']);
+    $this->assertSame($messages, $body['messages']);
     $this->assertSame(self::tools(), $body['tools']);
     $this->assertSame('auto', $body['tool_choice']);
+    $this->assertSame($options['temperature'], $body['temperature']);
     $this->assertSame(1000, $body['max_tokens']);
 
     $this->assertSame([
@@ -277,6 +301,14 @@ class ChatWithToolsTest extends UnitTestCase {
     $this->assertSame($out['message']['tool_calls'], $out['tool_calls']);
     $this->assertSame('tool_calls', $out['finish_reason']);
     $this->assertSame(['prompt_tokens' => 120, 'completion_tokens' => 9, 'total_tokens' => 129], $out['usage']);
+  }
+
+  /**
+   * Confirms Drupal's bootstrap loaded the same profile as this test.
+   */
+  public function testClientComesFromTheTestedProfile(): void {
+    $expected = dirname(__DIR__, 3) . '/src/Service/AiClientService.php';
+    $this->assertSame(realpath($expected), realpath((new \ReflectionClass(AiClientService::class))->getFileName()));
   }
 
   /**
@@ -455,6 +487,43 @@ class ChatWithToolsTest extends UnitTestCase {
   }
 
   /**
+   * Runs cURL's real completion path without opening a connection.
+   */
+  #[DataProvider('curlRetryCompletions')]
+  public function testCurlFactoryCannotReenterHandler(int $errno, bool $has_response, bool $wrong_host, string $reason): void {
+    $attempts = 0;
+    $handler = function (RequestInterface $request, array $options) use ($errno, $has_response, $wrong_host, &$attempts, &$handler) {
+      if (++$attempts !== 1) {
+        return Create::promiseFor(self::toolAnswer());
+      }
+      $easy = new EasyHandle();
+      if ($wrong_host) {
+        $request = $request->withUri(new Uri('https://elsewhere.example.test/v1/chat/completions'));
+      }
+      $easy->handle = curl_init((string) $request->getUri());
+      $easy->request = $request;
+      $easy->options = $options;
+      $easy->errno = $errno;
+      $easy->response = $has_response ? self::toolAnswer() : NULL;
+      return CurlFactory::finish($handler, $easy, new CurlFactory(0));
+    };
+    $e = $this->failure($this->service($handler));
+    $this->assertSame($reason, $e->reason);
+    $this->assertSame(1, $attempts);
+  }
+
+  /**
+   * Retry conditions in CurlFactory, including a known host mismatch.
+   */
+  public static function curlRetryCompletions(): array {
+    return [
+      'no response and errno zero' => [0, FALSE, FALSE, 'transport:CurlFactory:0'],
+      'response and rewind failure' => [65, TRUE, FALSE, 'transport:CurlFactory:65'],
+      'rewind failure on a wrong host' => [65, FALSE, TRUE, 'host_mismatch'],
+    ];
+  }
+
+  /**
    * Rule 2.5: redirects are off, also outside sovereign mode.
    */
   public function testRedirectsAreOff(): void {
@@ -468,6 +537,34 @@ class ChatWithToolsTest extends UnitTestCase {
     $this->assertCount(1, $this->history);
     $this->assertFalse($this->history[0]['options']['allow_redirects']);
     $this->assertCount(1, $mock, 'The redirect target must not be requested.');
+  }
+
+  /**
+   * Overrides inherited redirects and debug while keeping proxy and TLS.
+   */
+  public function testTransportDefaultsCannotEnableRedirectsOrDebug(): void {
+    $debug = fopen('php://memory', 'w+');
+    $proxy = 'http://proxy.example.test:8080';
+    $service = $this->service(new MockHandler([self::toolAnswer()]), $this->factory('azure'), [
+      'allow_redirects' => TRUE,
+      'debug' => $debug,
+      'proxy' => $proxy,
+      'verify' => '/path/to/ca.pem',
+      'curl' => [\CURLOPT_FOLLOWLOCATION => TRUE, \CURLOPT_VERBOSE => TRUE, \CURLOPT_PROXY => $proxy],
+      'stream_context' => [
+        'http' => ['follow_location' => 1, 'proxy' => $proxy],
+        'ssl' => ['verify_peer' => TRUE],
+      ],
+    ]);
+    $service->chatWithTools([['role' => 'user', 'content' => 'x']], self::tools());
+    $options = $this->history[0]['options'];
+    $this->assertFalse($options['allow_redirects']);
+    $this->assertFalse($options['debug']);
+    $this->assertSame([\CURLOPT_PROXY => $proxy], $options['curl']);
+    $this->assertSame(['http' => ['proxy' => $proxy], 'ssl' => ['verify_peer' => TRUE]], $options['stream_context']);
+    $this->assertSame($proxy, $options['proxy']);
+    $this->assertSame('/path/to/ca.pem', $options['verify']);
+    fclose($debug);
   }
 
   /**
@@ -579,6 +676,9 @@ class ChatWithToolsTest extends UnitTestCase {
     $this->assertSame('no_stats', $e->reason);
 
     $e = $this->failure($this->service($this->reportingHandler('/v1/chat/completions', $response)));
+    $this->assertSame('no_stats', $e->reason);
+
+    $e = $this->failure($this->service($this->reportingHandler('https://openai.example.test/v1/chat/completions', $response)));
     $this->assertSame('no_stats', $e->reason);
   }
 
@@ -718,7 +818,7 @@ class ChatWithToolsTest extends UnitTestCase {
   public function testSovereignCheckRightBeforeSending(string $address, ?string $reason): void {
     putenv('MARKASPOT_AI_SOVEREIGN=ionos');
     putenv('IONOS_AI_API_KEY=' . self::KEY);
-    $stack = HandlerStack::create($reason === NULL ? new MockHandler([self::toolAnswer()]) : $this->nothingSent());
+    $stack = HandlerStack::create($reason === NULL ? self::withMockUrlStats(new MockHandler([self::toolAnswer()])) : $this->nothingSent());
     $this->history = [];
     $stack->push(Middleware::history($this->history));
     $loggers = $this->createMock(LoggerChannelFactoryInterface::class);
@@ -776,6 +876,21 @@ class ChatWithToolsTest extends UnitTestCase {
     putenv('OPENAI_API_KEY=' . self::KEY);
     $e = $this->failure($this->service(new MockHandler([$answer])), ['temperature' => 0.2]);
     $this->assertSame($reason, $e->reason);
+    $this->assertNoLeak($e);
+  }
+
+  /**
+   * A stream read failure cannot leak its underlying exception.
+   */
+  public function testUnreadableResponseBodyHasFixedReason(): void {
+    $answer = self::toolAnswer();
+    $body = FnStream::decorate($answer->getBody(), [
+      '__toString' => static function (): never {
+        throw new \RuntimeException(self::PROVIDER_TEXT . ' ' . self::KEY);
+      },
+    ]);
+    $e = $this->failure($this->service(new MockHandler([$answer->withBody($body)])));
+    $this->assertSame('no_message', $e->reason);
     $this->assertNoLeak($e);
   }
 

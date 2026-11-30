@@ -12,12 +12,14 @@ use Drupal\markaspot_ai\Service\TokenTrackingService;
 use Drupal\markaspot_ai\Utility\SovereignPolicy;
 use Drupal\Tests\UnitTestCase;
 use GuzzleHttp\Client;
-use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\TransferStats;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
+use Psr\Http\Message\RequestInterface;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -43,13 +45,13 @@ class ChatWithToolsResolutionTest extends UnitTestCase {
   ];
 
   /**
-   * The legacy variable per configured provider.
+   * Legacy variables in precedence order per configured provider.
    */
   private const LEGACY = [
-    'openai' => 'OPENAI_API_KEY',
-    'azure' => 'AZURE_OPENAI_API_KEY',
-    'ionos' => 'IONOS_AI_API_KEY',
-    'anthropic' => 'ANTHROPIC_API_KEY',
+    'openai' => ['OPENAI_API_KEY', 'MARKASPOT_AI_OPENAI_KEY'],
+    'azure' => ['AZURE_OPENAI_API_KEY', 'MARKASPOT_AI_AZURE_KEY'],
+    'ionos' => ['IONOS_AI_API_KEY', 'MARKASPOT_AI_IONOS_KEY'],
+    'anthropic' => ['ANTHROPIC_API_KEY', 'MARKASPOT_AI_ANTHROPIC_KEY'],
   ];
 
   /**
@@ -90,20 +92,24 @@ class ChatWithToolsResolutionTest extends UnitTestCase {
       $providers = $sovereign === 'off' ? ['openai', 'azure', 'ionos'] : ['openai', 'azure', 'ionos', 'anthropic'];
       foreach ($providers as $provider) {
         foreach (['env', 'config'] as $address) {
-          foreach (['canonical env', 'legacy env', 'config'] as $key) {
+          foreach ([
+            'canonical env', 'first legacy env', 'second legacy env',
+            'both legacy envs', 'all sources', 'config',
+          ] as $key) {
             $label = "$provider, sovereign $sovereign, address from $address, key from $key";
             yield $label => [$provider, $sovereign, $address, $key];
           }
         }
       }
     }
+    yield 'sovereign image uses the vision model' => ['ionos', 'settings', 'config', 'config', TRUE];
   }
 
   /**
    * Both methods send to the same place with the same credentials.
    */
   #[DataProvider('configurations')]
-  public function testChatAndChatWithToolsResolveIdentically(string $provider, string $sovereign, string $address, string $key): void {
+  public function testChatAndChatWithToolsResolveIdentically(string $provider, string $sovereign, string $address, string $key, bool $image = FALSE): void {
     if ($sovereign === 'env') {
       putenv('MARKASPOT_AI_SOVEREIGN=ionos');
     }
@@ -114,14 +120,23 @@ class ChatWithToolsResolutionTest extends UnitTestCase {
       putenv('MARKASPOT_AI_API_URL=https://env-address.example.test/v1');
       putenv('MARKASPOT_AI_API_VERSION=2025-01-01-envtest');
     }
-    if ($key === 'canonical env') {
+    if (in_array($key, ['canonical env', 'all sources'], TRUE)) {
       putenv('MARKASPOT_AI_API_KEY=placeholder-canonical-env');
     }
-    elseif ($key === 'legacy env') {
-      putenv(self::LEGACY[$provider] . '=placeholder-legacy-' . $provider);
+    if (in_array($key, ['first legacy env', 'both legacy envs', 'all sources'], TRUE)) {
+      putenv(self::LEGACY[$provider][0] . '=placeholder-first-legacy-' . $provider);
+    }
+    if (in_array($key, ['second legacy env', 'both legacy envs', 'all sources'], TRUE)) {
+      putenv(self::LEGACY[$provider][1] . '=placeholder-second-legacy-' . $provider);
     }
     $factory = $this->factory($provider);
     $messages = [['role' => 'user', 'content' => 'Synthetic report']];
+    if ($image) {
+      $messages[0]['content'] = [
+        ['type' => 'text', 'text' => 'Synthetic report'],
+        ['type' => 'image_url', 'image_url' => ['url' => 'data:image/png;base64,AA==']],
+      ];
+    }
 
     [$chat_client, $chat_history] = $this->recordedClient();
     $permissive = $this->createMock(TokenTrackingService::class);
@@ -170,7 +185,8 @@ class ChatWithToolsResolutionTest extends UnitTestCase {
     }
     $expected_host = $sovereign !== 'off' ? parse_url(SovereignPolicy::API_URL, PHP_URL_HOST) : ($address === 'env' ? 'env-address.example.test' : parse_url($this->configuredUrl($provider), PHP_URL_HOST));
     $this->assertSame($expected_host, $out['host']);
-    $this->assertSame($sovereign !== 'off' ? 'sovereign-chat-model' : $provider . '-configured-model', $out['model']);
+    $expected_model = $image ? 'sovereign-vision-model' : 'sovereign-chat-model';
+    $this->assertSame($sovereign !== 'off' ? $expected_model : $provider . '-configured-model', $out['model']);
   }
 
   /**
@@ -179,11 +195,19 @@ class ChatWithToolsResolutionTest extends UnitTestCase {
   private function expectedKey(string $provider, string $sovereign, string $key): string {
     if ($sovereign !== 'off') {
       // Sovereign mode reads only IONOS credentials.
-      return $key === 'legacy env' && $provider === 'ionos' ? 'placeholder-legacy-ionos' : 'placeholder-config-ionos';
+      if ($provider !== 'ionos') {
+        return 'placeholder-config-ionos';
+      }
+      return match ($key) {
+        'first legacy env', 'both legacy envs', 'all sources' => 'placeholder-first-legacy-ionos',
+        'second legacy env' => 'placeholder-second-legacy-ionos',
+        default => 'placeholder-config-ionos',
+      };
     }
     return match ($key) {
-      'canonical env' => 'placeholder-canonical-env',
-      'legacy env' => 'placeholder-legacy-' . $provider,
+      'canonical env', 'all sources' => 'placeholder-canonical-env',
+      'first legacy env', 'both legacy envs' => 'placeholder-first-legacy-' . $provider,
+      'second legacy env' => 'placeholder-second-legacy-' . $provider,
       default => 'placeholder-config-' . $provider,
     };
   }
@@ -224,7 +248,10 @@ class ChatWithToolsResolutionTest extends UnitTestCase {
         'default_provider' => $provider,
         'providers' => $providers,
       ],
-      'markaspot_ai.sovereign' => ['chat_model' => 'sovereign-chat-model'],
+      'markaspot_ai.sovereign' => [
+        'chat_model' => 'sovereign-chat-model',
+        'vision_model' => 'sovereign-vision-model',
+      ],
     ]);
   }
 
@@ -233,9 +260,13 @@ class ChatWithToolsResolutionTest extends UnitTestCase {
    */
   private function recordedClient(): array {
     $history = new \ArrayObject();
-    $stack = HandlerStack::create(new MockHandler([
-      new Response(200, ['Content-Type' => 'application/json'], '{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}'),
-    ]));
+    $stack = HandlerStack::create(static function (RequestInterface $request, array $options) {
+      $response = new Response(200, ['Content-Type' => 'application/json'], '{"choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}');
+      if (isset($options['on_stats'])) {
+        $options['on_stats'](new TransferStats($request, $response, 0.0, NULL, ['url' => (string) $request->getUri()]));
+      }
+      return Create::promiseFor($response);
+    });
     $stack->push(Middleware::history($history));
     return [new Client(['handler' => $stack]), $history];
   }

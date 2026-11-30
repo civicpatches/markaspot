@@ -20,11 +20,13 @@ namespace Drupal\markaspot_ai\Exception;
  * - host_mismatch: the resolved address has no host, or a host the transfer
  *   reported (the request's or the URL it ended at) differs from it; this
  *   reason also wins over a transport failure.
- * - no_stats: the transfer reported no called host.
+ * - no_stats: the handler did not establish the final host.
  * - transport:<class>:<errno>: the request failed before a response.
+ *   CurlFactory identifies a cURL retry stopped before a second attempt.
  * - http:<status>: the provider answered with a status of 300 or above; the
  *   status is also the exception code.
- * - no_message: the answer carried no first choice message.
+ * - no_message: the response body was unreadable or carried no first choice
+ *   message.
  */
 final class ToolChatException extends \RuntimeException {
 
