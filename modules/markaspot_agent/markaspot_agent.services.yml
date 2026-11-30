@@ -34,7 +34,7 @@ services:
     arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\Session\AgentSessionRunner', '@queue']
 
   Drupal\markaspot_agent\Hook\AgentAttemptHooks:
-    arguments: ['@Drupal\markaspot_agent\AgentAttemptRunner']
+    arguments: [!service_closure '@Drupal\markaspot_agent\AgentAttemptRunner']
 
   markaspot_agent.budget_connection:
     class: Drupal\Core\Database\Connection

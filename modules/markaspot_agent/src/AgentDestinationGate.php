@@ -160,7 +160,9 @@ final class AgentDestinationGate {
     $timeoutMs = NULL;
     $dispatchedAt = NULL;
     $expected = NULL;
-    $probeRefused = NULL;
+    $dispatchRefused = NULL;
+    $remaining = 0;
+    $reservedAt = NULL;
     try {
       // Only the installation row is locked during I/O. Report preparation
       // has committed, and a replacement registration cannot overtake send.
@@ -202,12 +204,24 @@ final class AgentDestinationGate {
           $timeout = $timeoutMs / 1_000;
         }
         $beforeTransport = NULL;
-        if ($disruption !== NULL) {
-          $beforeTransport = function () use ($disruption, &$probeRefused): void {
-            if (!$this->settings->claimDisruptionProbe($this->admissionConnection)) {
-              $probeRefused = $disruption;
+        if ($attempt !== NULL || $disruption !== NULL) {
+          $beforeTransport = function () use ($check, $attempt, $remaining, $reservedAt, $timeout, $disruption, &$timeoutMs, &$dispatchRefused): float {
+            if ($check !== NULL && $attempt !== NULL) {
+              if ($this->records->pendingToolCheck($check, $attempt) === NULL || !$this->records->renewAttempt($attempt)) {
+                $dispatchRefused = AttemptError::CheckUnavailable;
+                throw new AgentRequestPolicyException();
+              }
+              $timeoutMs = min((int) $timeoutMs, $remaining - $this->elapsedMs($reservedAt));
+              if ($timeoutMs <= 0) {
+                $dispatchRefused = AttemptError::NoResult;
+                throw new AgentRequestPolicyException();
+              }
+            }
+            if ($disruption !== NULL && !$this->settings->claimDisruptionProbe($this->admissionConnection)) {
+              $dispatchRefused = $disruption;
               throw new AgentRequestPolicyException();
             }
+            return $timeoutMs === NULL ? $timeout : $timeoutMs / 1_000;
           };
         }
         $dispatchedAt = $this->time->getCurrentMicroTime();
@@ -221,7 +235,7 @@ final class AgentDestinationGate {
         catch (ToolChatException $exception) {
           // A credential or policy refusal can happen before the HTTP stack.
           // Keep the same retry cadence for these refused probes.
-          if ($disruption !== NULL && $probeRefused === NULL && !$this->classifyFailure($exception)->sent) {
+          if ($disruption !== NULL && $dispatchRefused === NULL && !$this->classifyFailure($exception)->sent) {
             $this->settings->claimDisruptionProbe($this->admissionConnection);
           }
           throw $exception;
@@ -236,7 +250,7 @@ final class AgentDestinationGate {
         $this->budget->release($reservation);
         throw $exception;
       }
-      $failure = $probeRefused === NULL ? $this->classifyFailure($exception) : new AgentRequestException($probeRefused);
+      $failure = $dispatchRefused === NULL ? $this->classifyFailure($exception) : new AgentRequestException($dispatchRefused);
       if ($attempt !== NULL && $reservedGrant !== NULL) {
         $elapsed = $failure->error === AttemptError::Timeout ? ($timeoutMs ?? $reservedGrant) : $this->elapsedMs($dispatchedAt);
         $this->records->settleRequest($attempt, $reservedGrant, $elapsed, $failure->sent);

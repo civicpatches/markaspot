@@ -23,7 +23,7 @@ final class AgentRequestBound {
   /**
    * The timeout and optional admission callback for the current Stage 1 call.
    *
-   * @var array{float, ?\Fiber, ?\Closure}|null
+   * @var array{float, ?\Fiber, ?\Closure(): float}|null
    */
   private static ?array $dispatch = NULL;
 
@@ -46,8 +46,9 @@ final class AgentRequestBound {
    *   The timeout in seconds.
    * @param callable(): array $send
    *   The synchronous Stage 1 call.
-   * @param \Closure|null $beforeTransport
-   *   A final admission operation immediately before the HTTP handler.
+   * @param (\Closure(): float)|null $beforeTransport
+   *   Final admission immediately before the HTTP handler, returning the time
+   *   still available for this request in seconds.
    *
    * @return array
    *   The Stage 1 answer.
@@ -76,7 +77,7 @@ final class AgentRequestBound {
       if ($dispatch !== NULL && $dispatch[1] === \Fiber::getCurrent()) {
         [$timeout, , $beforeTransport] = $dispatch;
         if ($beforeTransport !== NULL) {
-          $beforeTransport();
+          $timeout = min($timeout, $beforeTransport());
         }
         $options['timeout'] = min($options['timeout'], $timeout);
         $options['connect_timeout'] = min($options['connect_timeout'], $timeout);

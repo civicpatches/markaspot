@@ -24,8 +24,17 @@ final class AgentDueCheckWorker extends QueueWorkerBase implements ContainerFact
 
   /**
    * Constructs the wake-up worker.
+   *
+   * @param array $configuration
+   *   The plugin configuration.
+   * @param string $plugin_id
+   *   The plugin ID.
+   * @param mixed $plugin_definition
+   *   The plugin definition.
+   * @param \Closure(): \Drupal\markaspot_agent\AgentAttemptRunner $attempts
+   *   Resolves the runner only while processing a valid queue item.
    */
-  public function __construct(array $configuration, $plugin_id, $plugin_definition, private readonly AgentAttemptRunner $attempts) {
+  public function __construct(array $configuration, $plugin_id, $plugin_definition, private readonly \Closure $attempts) {
     parent::__construct($configuration, $plugin_id, $plugin_definition);
   }
 
@@ -33,7 +42,7 @@ final class AgentDueCheckWorker extends QueueWorkerBase implements ContainerFact
    * {@inheritdoc}
    */
   public static function create(ContainerInterface $container, array $configuration, $plugin_id, $plugin_definition): static {
-    return new static($configuration, $plugin_id, $plugin_definition, $container->get(AgentAttemptRunner::class));
+    return new static($configuration, $plugin_id, $plugin_definition, static fn (): AgentAttemptRunner => $container->get(AgentAttemptRunner::class));
   }
 
   /**
@@ -42,7 +51,7 @@ final class AgentDueCheckWorker extends QueueWorkerBase implements ContainerFact
   public function processItem($data): void {
     if (is_int($data) && $data > 0) {
       try {
-        $this->attempts->wake($data);
+        ($this->attempts)()->wake($data);
       }
       catch (\Throwable) {
         // The next cron run recovers the attempt. Do not log provider data.

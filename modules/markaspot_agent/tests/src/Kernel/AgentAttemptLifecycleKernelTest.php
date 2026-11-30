@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Access\AccessResult;
+use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Queue\QueueFactory;
@@ -52,6 +53,22 @@ final class AgentAttemptLifecycleKernelTest extends AgentSessionTestBase {
   private ?\Closure $validateSend = NULL;
 
   /**
+   * Counts attempts to construct the unavailable runner.
+   */
+  private static int $runnerFactoryCalls = 0;
+
+  /**
+   * {@inheritdoc}
+   */
+  public function register(ContainerBuilder $container): void {
+    parent::register($container);
+    if ($this->name() === 'testCronSurvivesRunnerConstructionError') {
+      $container->getDefinition(AgentAttemptRunner::class)
+        ->setFactory([self::class, 'unavailableRunner'])->setArguments([]);
+    }
+  }
+
+  /**
    * {@inheritdoc}
    */
   protected function setUp(): void {
@@ -59,7 +76,9 @@ final class AgentAttemptLifecycleKernelTest extends AgentSessionTestBase {
     $this->clock = $this->container->get('datetime.time');
     $this->clock->now = 1_795_003_200;
     $this->clock->microTime = (float) $this->clock->now;
-    $this->attempts = $this->container->get(AgentAttemptRunner::class);
+    if ($this->name() !== 'testCronSurvivesRunnerConstructionError') {
+      $this->attempts = $this->container->get(AgentAttemptRunner::class);
+    }
     $this->assertTrue($this->settings->setDayLimit((int) $this->city->id(), AgentBudget::DEFAULT_DAY_LIMIT));
   }
 
@@ -112,6 +131,42 @@ final class AgentAttemptLifecycleKernelTest extends AgentSessionTestBase {
     $this->assertSame('matches', $this->checks()[0]['result']);
     $this->assertCount(1, $this->requestEvents('matches'));
     $this->assertCount(2, $this->outgoing);
+  }
+
+  /**
+   * Recovery during Stage 1 preparation prevents the old worker sending.
+   */
+  public function testRecoveryDuringRequestPreparationPreventsDispatch(): void {
+    $check = $this->waitingCheck();
+    $this->script($this->resultChoice());
+    $this->beforeResolution = function () use ($check): void {
+      $this->beforeResolution = NULL;
+      $this->advance(AgentRecords::ATTEMPT_LEASE);
+      $this->attempts->schedule();
+      $this->assertSame('aborted', $this->agentRows('attempt')[0]['error_code']);
+      $this->assertNotNull($this->records->beginAttempt($check));
+    };
+
+    $this->attempts->wake($check);
+    $this->assertCount(1, $this->calls);
+    $this->assertSame([], $this->outgoing);
+    $this->assertNull($this->checks()[0]['result']);
+    $this->assertCount(2, $this->agentRows('attempt'));
+  }
+
+  /**
+   * Stage 1 preparation reduces the time available to the HTTP handler.
+   */
+  public function testRequestPreparationReducesRemainingTransportTimeout(): void {
+    $check = $this->waitingCheck();
+    $this->script($this->resultChoice());
+    $this->validateSend = fn () => $this->advance(39);
+    $this->beforeResolution = fn () => $this->advance(2.5);
+
+    $this->attempts->wake($check);
+    $this->assertSame([18.5], array_column($this->outgoing, 'timeout'));
+    $this->assertSame([18.5], array_column($this->outgoing, 'connect_timeout'));
+    $this->assertSame('matches', $this->checks()[0]['result']);
   }
 
   /**
@@ -463,15 +518,41 @@ final class AgentAttemptLifecycleKernelTest extends AgentSessionTestBase {
     $check = $this->waitingCheck();
     $queues = $this->createMock(QueueFactory::class);
     $queues->expects($this->once())->method('get')->with(AgentAttemptRunner::QUEUE)->willThrowException(new \Error('Fixture queue unavailable.'));
-    $hook = new AgentAttemptHooks(new AgentAttemptRunner(
+    $runner = new AgentAttemptRunner(
       $this->records, $this->settings, $this->gate, $this->container->get(AgentTools::class),
       $this->container->get(AgentLoopRegistry::class), $this->container->get(AgentSessionRunner::class), $queues,
-    ));
+    );
+    $hook = new AgentAttemptHooks(static fn (): AgentAttemptRunner => $runner);
     $hook->cron();
     $this->assertSame((int) $this->city->id(), $this->records->dueCity($check));
     $this->script($this->resultChoice());
     $this->assertTrue($this->container->get('cron')->run());
     $this->assertSame('matches', $this->checks()[0]['result']);
+  }
+
+  /**
+   * The cron hook and the queue worker both handle runner factory errors.
+   */
+  public function testCronSurvivesRunnerConstructionError(): void {
+    $check = $this->waitingCheck();
+    $queue = $this->container->get('queue')->get(AgentAttemptRunner::QUEUE);
+    $queue->createItem($check);
+    $this->assertSame(1, (int) $queue->numberOfItems());
+
+    $this->assertTrue($this->container->get('cron')->run());
+    $this->assertSame(2, self::$runnerFactoryCalls);
+    $this->assertSame(0, (int) $queue->numberOfItems());
+    $this->assertSame((int) $this->city->id(), $this->records->dueCity($check));
+    $this->assertSame([], $this->agentRows('attempt'));
+    $this->assertSame([], $this->outgoing);
+  }
+
+  /**
+   * Simulates an unavailable dependency while constructing the runner.
+   */
+  public static function unavailableRunner(): never {
+    self::$runnerFactoryCalls++;
+    throw new \RuntimeException('Fixture runner unavailable.');
   }
 
   /**
