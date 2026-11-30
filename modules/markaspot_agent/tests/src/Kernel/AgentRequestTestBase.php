@@ -9,6 +9,7 @@ use Drupal\markaspot_agent\AgentDestinationGate;
 use Drupal\markaspot_agent\AgentRequestBound;
 use Drupal\markaspot_agent\AgentToolContract;
 use Drupal\markaspot_ai\Service\AiClientService;
+use Drupal\Tests\markaspot_agent\Stub\ScriptedAgentTransport;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\FulfilledPromise;
@@ -51,6 +52,11 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
   protected int $status = 200;
 
   /**
+   * Supplies a sequence of provider answers for session fixtures.
+   */
+  protected ?ScriptedAgentTransport $scriptedTransport = NULL;
+
+  /**
    * The gate with the synthetic Stage 1 transport.
    */
   protected AgentDestinationGate $gate;
@@ -70,8 +76,11 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
       if ($this->status === 0) {
         throw new ConnectException('Fixture timeout', $request, NULL, ['errno' => 28]);
       }
+      $choice = $this->scriptedTransport?->nextChoice() ?? [
+        'message' => ['role' => 'assistant', 'content' => 'Fixture answer'],
+      ];
       $response = new Response($this->status, [], json_encode([
-        'choices' => [['message' => ['role' => 'assistant', 'content' => 'Fixture answer']]],
+        'choices' => [$choice],
         'usage' => $this->usage,
       ], JSON_THROW_ON_ERROR));
       $options['on_stats'](new TransferStats($request, $response, 0.01, NULL, ['url' => (string) $request->getUri()]));

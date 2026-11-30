@@ -105,6 +105,18 @@ final class AgentReportVisibility {
   }
 
   /**
+   * Rechecks the effective AI setting for the report about to be sent.
+   */
+  public function allowsReportTextProcessing(NodeInterface $report, int $city): bool {
+    $area = $report->hasField('field_jurisdiction') ? (int) $report->get('field_jurisdiction')->target_id : 0;
+    $this->hierarchy->resetCache();
+    $this->publicHierarchy->resetCache();
+    $groups = $this->loadAreaChains([$area]);
+    return isset($groups[$area]) && $this->hierarchy->getRootJurisdictionId($area) === $city
+      && $this->features->isEnabledEffective('aiProcessing', $groups[$area], FALSE);
+  }
+
+  /**
    * Reads only the original-language body of a visible, open report.
    *
    * @return array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, text: ?string}

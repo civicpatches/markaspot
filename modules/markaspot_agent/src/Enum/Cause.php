@@ -23,6 +23,7 @@ enum Cause: string {
   case CategoryChanged = 'category_changed';
   case OperatorDisabled = 'operator_disabled';
   case TextChanged = 'text_changed';
+  case PromptVersionChanged = 'prompt_version_changed';
   case Unpublished = 'unpublished';
   case NoLongerVisible = 'no_longer_visible';
   case DifferentCity = 'different_city';
@@ -51,6 +52,7 @@ enum Cause: string {
       self::CategoryChanged => 'Kategorie geändert',
       self::OperatorDisabled => 'vom Betreiber abgeschaltet',
       self::TextChanged => 'Text geändert',
+      self::PromptVersionChanged => 'Auftrag geändert',
       self::Unpublished => 'nicht mehr veröffentlicht',
       self::NoLongerVisible => 'nicht mehr sichtbar',
       self::DifferentCity => 'andere Stadt',
@@ -68,7 +70,7 @@ enum Cause: string {
   public function supersedesCheck(): bool {
     return match ($this) {
       self::CategoryChanged, self::OperatorDisabled, self::TextChanged, self::Unpublished,
-      self::NoLongerVisible, self::DifferentCity, self::ReportClosed => TRUE,
+      self::NoLongerVisible, self::DifferentCity, self::ReportClosed, self::PromptVersionChanged => TRUE,
       default => FALSE,
     };
   }

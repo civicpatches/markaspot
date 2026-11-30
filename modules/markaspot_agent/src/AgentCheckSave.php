@@ -7,6 +7,7 @@ namespace Drupal\markaspot_agent;
 use Drupal\Core\KeyValueStore\KeyValueFactoryInterface;
 use Drupal\Core\KeyValueStore\KeyValueStoreInterface;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
+use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drupal\node\NodeInterface;
@@ -21,9 +22,6 @@ final class AgentCheckSave {
   // A check denied body access has no text fingerprint.
   public const UNREAD_TEXT = '0000000000000000000000000000000000000000000000000000000000000000';
 
-  // Slice 18 supplies the fixed prompt and its version.
-  private const PROMPT_VERSION = 'pending-loop';
-
   /**
    * Current publications observed while participating, on the save database.
    */
@@ -36,6 +34,7 @@ final class AgentCheckSave {
     KeyValueFactoryInterface $keyValue,
     private readonly AgentRecords $records,
     private readonly AgentCategoryCatalog $catalog,
+    private readonly AgentLoopRegistry $loops,
   ) {
     $this->publications = $keyValue->get(self::PUBLICATION_COLLECTION);
   }
@@ -84,10 +83,12 @@ final class AgentCheckSave {
    */
   public function input(NodeInterface $report, int $city, CheckTrigger $trigger, ModelIdentity $model, ?int $category, int $status, array $offices, ?string $text): CheckInput {
     $capability = ProposalStore::CATEGORY_CAPABILITY;
+    $loop = $this->loops->find($capability);
     return new CheckInput(
       (int) $report->id(), $city, $capability, $trigger, $category, $status ?: NULL,
       (int) $report->getRevisionId(), $text === NULL ? self::UNREAD_TEXT : hash('sha256', $text),
-      self::PROMPT_VERSION, $this->records->latestInstructionVersion($city, $capability, lock: TRUE),
+      $loop === NULL ? AgentLoopRegistry::UNBOUND_PROMPT : AgentLoopRegistry::version($loop),
+      $this->records->latestInstructionVersion($city, $capability, lock: TRUE),
       hash('sha256', json_encode($this->catalog->entries($report, $city), JSON_THROW_ON_ERROR)), $model, $offices, instructionBound: TRUE,
     );
   }

@@ -16,20 +16,23 @@ final class AgentToolContract {
   /**
    * Returns the OpenAI function definitions for chatWithTools().
    *
+   * @param \Drupal\markaspot_agent\AgentTextMask|null $mask
+   *   The outgoing text mask when building a provider payload.
+   *
    * @return list<array{type: string, function: array{name: string, description: string, parameters: array{type: string, properties: object, required: list<string>, additionalProperties: bool}}}>
    *   The tool definitions. Category IDs are validated against Drupal's list.
    */
-  public static function definitions(): array {
+  public static function definitions(?AgentTextMask $mask = NULL): array {
     $tools = [];
     foreach (self::functions() as $name => [$description, $properties]) {
       $tools[] = [
         'type' => 'function',
         'function' => [
           'name' => $name,
-          'description' => $description,
+          'description' => $mask?->outgoing($description) ?? $description,
           'parameters' => [
             'type' => 'object',
-            'properties' => (object) $properties,
+            'properties' => (object) ($mask?->payload($properties) ?? $properties),
             'required' => array_keys($properties),
             'additionalProperties' => FALSE,
           ],

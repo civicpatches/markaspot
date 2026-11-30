@@ -24,6 +24,12 @@ services:
   Drupal\markaspot_agent\RunLock:
     arguments: ['@database', '@Drupal\markaspot_agent\AgentRecords']
 
+  Drupal\markaspot_agent\Loop\AgentLoopRegistry:
+    arguments: [!tagged_iterator markaspot_agent.loop]
+
+  Drupal\markaspot_agent\Session\AgentSessionRunner:
+    arguments: ['@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\RunLock', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\AgentTextMask', '@datetime.time']
+
   markaspot_agent.budget_connection:
     class: Drupal\Core\Database\Connection
     factory: ['Drupal\markaspot_agent\AgentBudget', connect]
@@ -43,13 +49,13 @@ services:
       index_0: '@markaspot_agent.http_client'
 
   Drupal\markaspot_agent\AgentDestinationGate:
-    arguments: ['@markaspot_agent.tool_client', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentBudget', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentTools', '@database']
+    arguments: ['@markaspot_agent.tool_client', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentBudget', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentTools', '@database', '@markaspot_agent.budget_connection']
 
   Drupal\markaspot_agent\Hook\RunLockHooks:
     arguments: ['@Drupal\markaspot_agent\RunLock']
 
   Drupal\markaspot_agent\AgentCheckSave:
-    arguments: ['@keyvalue.database', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentCategoryCatalog']
+    arguments: ['@keyvalue.database', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\Loop\AgentLoopRegistry']
 
   Drupal\markaspot_agent\AgentCategoryCatalog:
     arguments: ['@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@markaspot_group.category_routing', '@Drupal\markaspot_agent\ProposalStore']

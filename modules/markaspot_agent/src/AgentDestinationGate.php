@@ -29,6 +29,7 @@ final class AgentDestinationGate {
     private readonly AgentRecords $records,
     private readonly AgentTools $tools,
     private readonly Connection $database,
+    private readonly Connection $admissionConnection,
   ) {}
 
   /**
@@ -48,6 +49,8 @@ final class AgentDestinationGate {
    *   Whether the caller authorizes one request to probe a disruption.
    * @param \Drupal\markaspot_agent\Enum\SystemPath $path
    *   The system path for any transition.
+   * @param int|null $attempt
+   *   The active attempt when a session sends this request.
    *
    * @return array
    *   The Stage 1 response and usage for the caller's attempt work log.
@@ -63,11 +66,12 @@ final class AgentDestinationGate {
     float $timeout = AgentRequestBound::REQUEST_TIMEOUT,
     bool $probe = FALSE,
     SystemPath $path = SystemPath::QueueWorker,
+    ?int $attempt = NULL,
   ): array {
     if ($this->database->inTransaction()) {
       throw new \LogicException('Commit report work before sending an agent request.');
     }
-    $binding = $this->records->pendingToolCheck($check);
+    $binding = $this->records->pendingToolCheck($check, $attempt);
     if ($binding === NULL) {
       throw new AgentRequestException(AttemptError::CheckUnavailable);
     }
@@ -77,14 +81,14 @@ final class AgentDestinationGate {
       $reservation = $this->budget->reserve($city, $path);
     }
     catch (AgentRequestException $exception) {
-      $this->applyOutcome($check, $exception, $probe);
+      $this->applyOutcome($check, $exception, $probe, $attempt);
       throw $exception;
     }
 
     try {
       // Re-read report permissions, visibility and all reused tool results
       // after obtaining the reservation and directly before transmission.
-      if ($this->tools->prepare($check, $earlierReads, $probe) === NULL) {
+      if ($this->tools->prepare($check, $earlierReads, $probe, $attempt) === NULL) {
         $this->preflight($city, $messages, $probe, $path);
         throw new AgentRequestException(AttemptError::CheckUnavailable);
       }
@@ -92,7 +96,7 @@ final class AgentDestinationGate {
     catch (\Throwable $exception) {
       $this->budget->release($reservation);
       if ($exception instanceof AgentRequestException) {
-        $this->applyOutcome($check, $exception, $probe);
+        $this->applyOutcome($check, $exception, $probe, $attempt);
       }
       throw $exception;
     }
@@ -101,9 +105,9 @@ final class AgentDestinationGate {
     try {
       // Only the installation row is locked during I/O. Report preparation
       // has committed, and a replacement registration cannot overtake send.
-      $admission = $this->database->startTransaction();
+      $admission = $this->admissionConnection->startTransaction();
       try {
-        ['model' => $expected, 'paused' => $paused, 'disruption' => $disruption] = $this->settings->requestInstallation(lock: TRUE);
+        ['model' => $expected, 'paused' => $paused, 'disruption' => $disruption] = $this->settings->requestInstallation($this->admissionConnection);
         $error = $this->settings->localRequestError($city);
         if ($error !== NULL) {
           throw new AgentRequestException($error);
@@ -113,6 +117,9 @@ final class AgentDestinationGate {
         }
         if (!$probe && $disruption !== NULL) {
           throw new AgentRequestException($disruption);
+        }
+        if ($attempt !== NULL && ($error = $this->tools->finalSendError($check, $attempt, $earlierReads)) !== NULL) {
+          throw new AgentRequestException($error);
         }
         $admitted = TRUE;
         $result = $this->client->chatWithTools($messages, $tools, [
@@ -127,7 +134,7 @@ final class AgentDestinationGate {
     }
     catch (AgentRequestException $exception) {
       $this->budget->release($reservation);
-      $this->applyOutcome($check, $exception, $probe);
+      $this->applyOutcome($check, $exception, $probe, $attempt);
       throw $exception;
     }
     catch (ToolChatException $exception) {
@@ -135,7 +142,7 @@ final class AgentDestinationGate {
       if ($failure->sent) {
         $this->records->recordRequestModel($check, $expected);
       }
-      $this->applyOutcome($check, $failure, $probe);
+      $this->applyOutcome($check, $failure, $probe, $attempt);
       throw $failure;
     }
     catch (\Throwable $exception) {
@@ -222,7 +229,7 @@ final class AgentDestinationGate {
   /**
    * Applies the single-request outcome without scheduling transient retries.
    */
-  private function applyOutcome(int $check, AgentRequestException $failure, bool $probe): void {
+  private function applyOutcome(int $check, AgentRequestException $failure, bool $probe, ?int $attempt): void {
     $error = $failure->error;
     if ($error === AttemptError::DailyLimit) {
       $this->records->setCheckProgress($check, CheckState::Deferred, $failure->retryAt, Cause::DailyLimit);
@@ -231,14 +238,14 @@ final class AgentDestinationGate {
       $this->records->setCheckProgress($check, CheckState::Waiting);
     }
     elseif (!$error->isTransient() && ($cause = AgentErrorClassification::resultCause($error)) !== NULL) {
-      $this->tools->recordRequestFailure($check, $cause, $probe);
+      $this->tools->recordRequestFailure($check, $cause, $probe, $attempt);
     }
   }
 
   /**
    * Accepts usage only when it accounts for both parts of a real request.
    */
-  private static function reportedUsage(?array $usage): ?int {
+  public static function reportedUsage(?array $usage): ?int {
     $total = $usage['total_tokens'] ?? NULL;
     $prompt = $usage['prompt_tokens'] ?? NULL;
     $completion = $usage['completion_tokens'] ?? NULL;

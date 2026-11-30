@@ -261,14 +261,17 @@ final class AgentSettings {
   /**
    * Reads the installation's registered target and persisted send blockers.
    *
+   * @param \Drupal\Core\Database\Connection|null $admission
+   *   The independent transaction that locks the installation during send.
+   *
    * @return array{model: ?\Drupal\markaspot_agent\Record\ModelIdentity, paused: bool, disruption: ?\Drupal\markaspot_agent\Enum\AttemptError}
    *   A fresh snapshot of the operator and provider state.
    */
-  public function requestInstallation(bool $lock = FALSE): array {
-    if ($lock && !$this->database->inTransaction()) {
+  public function requestInstallation(?Connection $admission = NULL): array {
+    if ($admission !== NULL && !$admission->inTransaction()) {
       throw new \LogicException('Installation admission requires a transaction.');
     }
-    $install = $this->installation($lock);
+    $install = $this->installation(lock: $admission !== NULL, connection: $admission);
     return [
       'model' => $this->registeredModel($install),
       'paused' => isset($install['paused_since']),
@@ -552,8 +555,8 @@ final class AgentSettings {
    * @return array<string, mixed>
    *   The installation row, or an empty array.
    */
-  private function installation(bool $lock = FALSE): array {
-    $query = $this->database->select('markaspot_agent_install', 'i')->fields('i')->condition('id', self::INSTALLATION);
+  private function installation(bool $lock = FALSE, ?Connection $connection = NULL): array {
+    $query = ($connection ?? $this->database)->select('markaspot_agent_install', 'i')->fields('i')->condition('id', self::INSTALLATION);
     if ($lock) {
       $query->forUpdate();
     }

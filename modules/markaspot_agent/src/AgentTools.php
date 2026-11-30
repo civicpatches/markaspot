@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\markaspot_agent;
 
 use Drupal\Component\Utility\Html;
+use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\ToolName;
@@ -45,6 +46,8 @@ final class AgentTools {
    *   The original masked results of read tools that will be reused.
    * @param bool $probe
    *   Whether this one request is probing a provider disruption.
+   * @param int|null $attempt
+   *   The active attempt if the request belongs to a session.
    *
    * @return array{instruction: ?string}|null
    *   The masked work instruction when a request may proceed.
@@ -52,13 +55,13 @@ final class AgentTools {
    * @throws \UnexpectedValueException
    *   The fixed refusal code when an earlier result cannot be reused.
    */
-  public function prepare(int $check, array $earlierReads = [], bool $probe = FALSE): ?array {
-    $binding = $this->records->pendingToolCheck($check);
+  public function prepare(int $check, array $earlierReads = [], bool $probe = FALSE, ?int $attempt = NULL): ?array {
+    $binding = $this->records->pendingToolCheck($check, $attempt);
     if ($binding === NULL) {
       return NULL;
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $earlierReads, $probe): ?array {
-      $binding = $this->records->pendingToolCheck($check);
+    return $this->records->withReportLock($binding['report'], function () use ($check, $earlierReads, $probe, $attempt): ?array {
+      $binding = $this->records->pendingToolCheck($check, $attempt);
       if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
         return NULL;
       }
@@ -79,13 +82,7 @@ final class AgentTools {
         return NULL;
       }
       $entries = $this->catalog->entries($report, $binding['city']);
-      $projections = [];
-      foreach ($earlierReads as ['tool' => $tool, 'result' => $result]) {
-        $projections[$tool->value] ??= $this->project($tool, $report, $text, $entries);
-        if ($projections[$tool->value] !== $result) {
-          throw new \UnexpectedValueException(self::STALE_TOOL_RESULT);
-        }
-      }
+      $this->checkEarlierReads($earlierReads, $report, $text, $entries);
       foreach ($entries as $id => $entry) {
         if ($this->catalog->isProposable($report, $id, $entry)) {
           $text = $this->settings->instruction($binding['city'], ProposalStore::CATEGORY_CAPABILITY, $binding['instruction']);
@@ -98,22 +95,74 @@ final class AgentTools {
   }
 
   /**
+   * Rechecks report text and reused projections once the send lock is held.
+   *
+   * @param int $check
+   *   The check being sent.
+   * @param int $attempt
+   *   The session's active attempt.
+   * @param list<array{tool: ToolName, result: array<mixed>}> $earlierReads
+   *   The masked read outputs about to leave the installation.
+   */
+  public function finalSendError(int $check, int $attempt, array $earlierReads): ?AttemptError {
+    $binding = $this->records->pendingToolCheck($check, $attempt);
+    if ($binding === NULL) {
+      return AttemptError::CheckUnavailable;
+    }
+    $read = $this->visibility->readReport($binding['report'], $binding['city']);
+    $report = $read['report'];
+    $text = $read['text'];
+    if ($report === NULL || $text === NULL || !$this->matches($binding, $report, $text)) {
+      return AttemptError::CheckUnavailable;
+    }
+    if ($earlierReads !== []) {
+      $this->checkEarlierReads($earlierReads, $report, $text, $this->catalog->entries($report, $binding['city']));
+    }
+    if (!$this->visibility->allowsReportTextProcessing($report, $binding['city'])) {
+      return AttemptError::CityAiOff;
+    }
+    return $this->settings->localRequestError($binding['city']);
+  }
+
+  /**
+   * Retrieves the immutable instruction associated with the active attempt.
+   */
+  public function sessionInstruction(int $check, int $attempt): ?string {
+    $binding = $this->records->pendingToolCheck($check, $attempt);
+    return $binding === NULL ? NULL : $this->settings->instruction($binding['city'], ProposalStore::CATEGORY_CAPABILITY, $binding['instruction']);
+  }
+
+  /**
+   * Checks work authority before entering even the tool argument validator.
+   */
+  public function workError(int $check, int $attempt): ?AttemptError {
+    $binding = $this->records->pendingToolCheck($check, $attempt);
+    if ($binding === NULL) {
+      return AttemptError::CheckUnavailable;
+    }
+    return $this->settings->localRequestError($binding['city'])
+      ?? ($this->settings->mayWork($binding['city']) ? NULL : AttemptError::CheckUnavailable);
+  }
+
+  /**
    * Records a request's terminal failure while the check is current.
    */
-  public function recordRequestFailure(int $check, Cause $cause, bool $probe): void {
-    $binding = $this->records->pendingToolCheck($check);
+  public function recordRequestFailure(int $check, Cause $cause, bool $probe, ?int $attempt = NULL): bool {
+    $binding = $this->records->pendingToolCheck($check, $attempt);
     if ($binding === NULL) {
-      return;
+      return FALSE;
     }
-    $this->records->withReportLock($binding['report'], function () use ($check, $binding, $cause, $probe): void {
-      if (!$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
-        return;
+    return $this->records->withReportLock($binding['report'], function () use ($check, $cause, $probe, $attempt): bool {
+      $binding = $this->records->pendingToolCheck($check, $attempt);
+      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
+        return FALSE;
       }
       $read = $this->visibility->readReport($binding['report'], $binding['city']);
       if ($read['report'] !== NULL && $this->matches($binding, $read['report'], $read['text'])) {
         $state = $cause === Cause::ReportTooLong ? CheckState::NotChecked : CheckState::Failed;
-        $this->records->recordCheckResult($check, $state, self::offices($read['report']), $cause);
+        return $this->records->recordCheckResult($check, $state, self::offices($read['report']), $cause);
       }
+      return FALSE;
     });
   }
 
@@ -124,10 +173,22 @@ final class AgentTools {
    *   The executor for this check and its active attempt.
    */
   public function bind(int $check, int $attempt): \Closure {
-    if ($this->records->pendingToolCheck($check, $attempt) === NULL) {
-      throw new \LogicException('The tool attempt does not belong to an unfinished category check.');
-    }
-    return fn (string $name, mixed $raw): array => $this->execute($check, $attempt, $name, $raw);
+    return $this->tryBind($check, $attempt)
+      ?? throw new \LogicException('The tool attempt does not belong to an unfinished category check.');
+  }
+
+  /**
+   * Binds a session's tool executor, or returns NULL if its check has ended.
+   *
+   * @return \Closure(string, mixed): array<mixed>|null
+   *   The executor for this check and its active attempt, when available.
+   *
+   * @phpstan-return (\Closure(string, mixed): array<mixed>)|null
+   */
+  public function tryBind(int $check, int $attempt): ?\Closure {
+    return $this->records->pendingToolCheck($check, $attempt) === NULL
+      ? NULL
+      : fn (string $name, mixed $raw): array => $this->execute($check, $attempt, $name, $raw);
   }
 
   /**
@@ -220,6 +281,28 @@ final class AgentTools {
   private function matches(array $binding, NodeInterface $report, ?string $text): bool {
     return $text !== NULL && hash('sha256', $text) === $binding['fingerprint']
       && AgentCategoryCatalog::current($report) === $binding['category'];
+  }
+
+  /**
+   * Confirms that retained tool outputs are still the public projections.
+   *
+   * @param list<array{tool: ToolName, result: array<mixed>}> $earlierReads
+   *   The earlier masked projections to verify.
+   * @param \Drupal\node\NodeInterface $report
+   *   The currently visible report.
+   * @param string $text
+   *   The original body, read with anonymous access.
+   * @param array<int, Entry> $entries
+   *   The current category catalog for the report.
+   */
+  private function checkEarlierReads(array $earlierReads, NodeInterface $report, string $text, array $entries): void {
+    $projections = [];
+    foreach ($earlierReads as ['tool' => $tool, 'result' => $result]) {
+      $projections[$tool->value] ??= $this->project($tool, $report, $text, $entries);
+      if ($projections[$tool->value] !== $result) {
+        throw new \UnexpectedValueException(self::STALE_TOOL_RESULT);
+      }
+    }
   }
 
   /**

@@ -17,10 +17,22 @@ final class AgentClock extends Time {
   public ?int $now = NULL;
 
   /**
+   * The optional fixture time for subsecond attempt metrics.
+   */
+  public ?float $microTime = NULL;
+
+  /**
    * {@inheritdoc}
    */
   public function getCurrentTime(): int {
     return $this->now ?? parent::getCurrentTime();
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  public function getCurrentMicroTime(): float {
+    return $this->microTime ?? parent::getCurrentMicroTime();
   }
 
 }

@@ -18,6 +18,7 @@ use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
+use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ModelIdentity;
@@ -205,6 +206,32 @@ final class AgentRecords {
   }
 
   /**
+   * Binds an unversioned check or supersedes one with a different prompt.
+   */
+  public function bindPromptVersion(int $check, string $capability, string $version): bool {
+    return $this->atomic(function () use ($check, $capability, $version): bool {
+      $row = $this->database->select('markaspot_agent_check', 'c')->fields('c')
+        ->condition('id', $check)->condition('capability', $capability)->condition('pending_slot', 1)
+        ->forUpdate()->execute()->fetchAssoc();
+      if ($row === FALSE) {
+        return FALSE;
+      }
+      if ($row['prompt_version'] === $version) {
+        return TRUE;
+      }
+      if ($row['prompt_version'] === AgentLoopRegistry::UNBOUND_PROMPT) {
+        return $this->database->update('markaspot_agent_check')->fields(['prompt_version' => $version])
+          ->condition('id', $check)->execute() === 1;
+      }
+      $this->writeSupersession(
+        $row, Cause::PromptVersionChanged, new EventActor(ActorKind::System, path: SystemPath::QueueWorker),
+        json_decode($row['offices'], TRUE, flags: JSON_THROW_ON_ERROR), NULL, NULL,
+      );
+      return FALSE;
+    });
+  }
+
+  /**
    * Records the freshly selected model on the unfinished check.
    */
   public function recordRequestModel(int $check, ModelIdentity $model): void {
@@ -362,8 +389,9 @@ final class AgentRecords {
       throw new \InvalidArgumentException('Invalid attempt metrics.');
     }
     return $this->atomic(function () use ($attempt, $requests, $usage, $durationMs, $error): bool {
-      $row = $this->loadRow('markaspot_agent_attempt', $attempt, lock: TRUE);
-      if ($row['ended_at'] !== NULL) {
+      $row = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['check_id', 'ended_at'])
+        ->condition('id', $attempt)->forUpdate()->execute()->fetchAssoc();
+      if ($row === FALSE || $row['ended_at'] !== NULL) {
         return FALSE;
       }
       $released = $error?->releasesSlot() ?? FALSE;
@@ -383,6 +411,9 @@ final class AgentRecords {
           ->condition('id', $row['check_id'])->condition('attempts', 0, '>')->execute();
         if ($updated !== 1) {
           throw new \LogicException('Attempt counter is unavailable.');
+        }
+        if ($error !== AttemptError::DailyLimit) {
+          $this->setCheckProgress((int) $row['check_id'], CheckState::Waiting);
         }
       }
       return TRUE;

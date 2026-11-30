@@ -94,6 +94,13 @@ final class RunLock {
   }
 
   /**
+   * Checks the attempt and execution context owning an active session.
+   */
+  public function owns(int $attempt): bool {
+    return self::$attempt === $attempt && self::$owner === \Fiber::getCurrent();
+  }
+
+  /**
    * Attributes any guard refusal during a tool call to its validated name.
    *
    * @param \Drupal\markaspot_agent\Enum\ToolName $tool
