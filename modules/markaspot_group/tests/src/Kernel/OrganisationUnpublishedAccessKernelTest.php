@@ -25,6 +25,7 @@ use Drupal\taxonomy\Entity\Vocabulary;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
 use Drupal\user\UserInterface;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\HttpFoundation\Request;
 
@@ -204,6 +205,38 @@ final class OrganisationUnpublishedAccessKernelTest extends KernelTestBase {
       $this->assertFalse($foreignOrg->get($field)->access($operation, $this->manager));
       $this->assertFalse($org->get($field)->access($operation, new AnonymousUserSession()));
     }
+  }
+
+  /**
+   * Organisation mail settings retain their scope after field grants merge.
+   */
+  #[DataProvider('organisationMailFields')]
+  public function testOrganisationMailFieldViewAccessIsUncacheable(string $field, string $type): void {
+    FieldStorageConfig::create([
+      'field_name' => $field,
+      'entity_type' => 'group',
+      'type' => $type,
+    ])->save();
+    FieldConfig::create([
+      'field_name' => $field,
+      'entity_type' => 'group',
+      'bundle' => 'org',
+      'label' => $field,
+    ])->save();
+
+    $org = Group::load($this->managedOrganisation->id());
+    $managerAccess = $org->get($field)->access('view', $this->manager, TRUE);
+    $this->assertTrue($managerAccess->isAllowed());
+    $this->assertTrue($org->get($field)->access('view', $this->foreignAccount, TRUE)->isForbidden());
+    $this->assertSame(0, $managerAccess->getCacheMaxAge());
+  }
+
+  /**
+   * Provides the organisation mail fields and their storage types.
+   */
+  public static function organisationMailFields(): iterable {
+    yield 'notification mailbox' => ['field_head_organisation_e_mail', 'email'];
+    yield 'assignment notifications' => ['field_assignment_notifications', 'boolean'];
   }
 
   /**

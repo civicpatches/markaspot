@@ -2227,7 +2227,18 @@ function markaspot_group_entity_field_access(string $operation, FieldDefinitionI
 function markaspot_group_entity_field_access_alter(array &$grants, array $context): void {
   $field = $context['field_definition'];
   $assignment_field = in_array($field->getName(), ['field_assignee', 'field_assigned_team', 'assignee_label'], TRUE);
-  if ($context['operation'] !== 'view'
+  if ($field->getTargetEntityTypeId() === 'group') {
+    $field_entity = ($context['items'] ?? NULL)?->getEntity();
+    $mail_fields = ['field_head_organisation_e_mail', 'field_assignment_notifications'];
+    $is_organisation_mail_setting = in_array($field->getName(), $mail_fields, TRUE)
+      && ($field->getTargetBundle() === _markaspot_group_get_org_group_type()
+        || ($field_entity instanceof GroupInterface
+          && $field_entity->bundle() === _markaspot_group_get_org_group_type()));
+    if (!$is_organisation_mail_setting || !in_array($context['operation'], ['view', 'edit'], TRUE)) {
+      return;
+    }
+  }
+  elseif ($context['operation'] !== 'view'
     || $field->getTargetEntityTypeId() !== 'node'
     || $field->getTargetBundle() !== 'service_request'
     || (!$assignment_field && !_markaspot_group_is_private_service_request_field($field))) {
