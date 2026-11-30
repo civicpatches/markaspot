@@ -6,6 +6,7 @@ namespace Drupal\markaspot_agent;
 
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Database\Connection;
+use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\markaspot_agent\Enum\ActorKind;
@@ -18,6 +19,7 @@ use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
+use Drupal\markaspot_agent\Exception\AgentRequestException;
 use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\EventActor;
@@ -29,6 +31,11 @@ use Drupal\node\NodeInterface;
  * Writes checks, work logs and proposal decisions with their invariants.
  */
 final class AgentRecords {
+
+  public const ATTEMPT_LEASE = 120;
+  private const MAX_ATTEMPTS = 2;
+  private const MAX_REQUESTS = 8;
+  private const MAX_REQUEST_MS = 60_000;
 
   /**
    * Constructs the record store.
@@ -103,11 +110,15 @@ final class AgentRecords {
    * @return array{report: int, city: int, category: ?int, fingerprint: string, instruction: int}|null
    *   The exact bindings used by the category tools.
    */
-  public function pendingToolCheck(int $check, ?int $attempt = NULL): ?array {
+  public function pendingToolCheck(int $check, ?int $attempt = NULL, bool $lock = FALSE): ?array {
     $query = $this->database->select('markaspot_agent_check', 'c');
     if ($attempt !== NULL) {
       $alias = $query->innerJoin('markaspot_agent_attempt', 'a', 'a.check_id = c.id');
-      $query->condition("$alias.id", $attempt)->isNull("$alias.ended_at");
+      $query->condition("$alias.id", $attempt)->isNull("$alias.ended_at")
+        ->condition("$alias.lease_until", $this->time->getCurrentTime(), '>');
+    }
+    if ($lock) {
+      $query->forUpdate();
     }
     $row = $query->fields('c', ['nid', 'root_jurisdiction', 'seen_category', 'text_fingerprint', 'instruction_version'])
       ->condition('c.id', $check)->condition('c.pending_slot', 1)
@@ -119,6 +130,114 @@ final class AgentRecords {
       'fingerprint' => $row['text_fingerprint'],
       'instruction' => (int) $row['instruction_version'],
     ];
+  }
+
+  /**
+   * Returns due checks in ID order, skipping checks with an active owner.
+   *
+   * @return array<int, int>
+   *   Check IDs keyed by check ID, mapped to the city.
+   */
+  public function dueChecks(int $after = 0): array {
+    $rows = $this->dueQuery()->fields('c', ['id', 'root_jurisdiction'])
+      ->condition('c.id', $after, '>')->orderBy('c.id')->range(0, 100)->execute()->fetchAllKeyed();
+    return array_map('intval', $rows);
+  }
+
+  /**
+   * Rechecks one wake-up against the work list before attempting admission.
+   */
+  public function dueCity(int $check): ?int {
+    $city = $this->dueQuery()->fields('c', ['root_jurisdiction'])
+      ->condition('c.id', $check)->execute()->fetchField();
+    return $city === FALSE ? NULL : (int) $city;
+  }
+
+  /**
+   * Selects only unfinished work that is due and has no owner.
+   */
+  private function dueQuery(): SelectInterface {
+    $query = $this->database->select('markaspot_agent_check', 'c');
+    $owner = $this->database->select('markaspot_agent_attempt', 'a');
+    $owner->addExpression('1');
+    $owner->where('a.check_id = c.id')->isNull('a.ended_at');
+    return $query->condition('c.capability', ProposalStore::CATEGORY_CAPABILITY)->condition('c.pending_slot', 1)
+      ->condition($query->orConditionGroup()->isNull('c.due_at')
+        ->condition('c.due_at', $this->time->getCurrentTime(), '<='))->notExists($owner);
+  }
+
+  /**
+   * Finds the attempts whose owner can no longer send or write a result.
+   *
+   * @return array<int, int>
+   *   Attempt IDs mapped to check IDs.
+   */
+  public function expiredAttempts(int $after = 0): array {
+    $attempts = $this->database->select('markaspot_agent_attempt', 'a')
+      ->fields('a', ['id', 'check_id'])->isNull('ended_at')
+      ->condition('id', $after, '>')->condition('lease_until', $this->time->getCurrentTime(), '<=')
+      ->orderBy('id')->range(0, 100)->execute()->fetchAllKeyed();
+    return array_map('intval', $attempts);
+  }
+
+  /**
+   * Renews a lease before its owner starts another bounded phase of work.
+   */
+  public function renewAttempt(int $attempt): bool {
+    $now = $this->time->getCurrentTime();
+    return $this->database->update('markaspot_agent_attempt')
+      ->fields(['lease_until' => $now + self::ATTEMPT_LEASE])
+      ->condition('id', $attempt)->isNull('ended_at')->condition('lease_until', $now, '>')
+      ->execute() === 1;
+  }
+
+  /**
+   * Bounds database lock waits on the shared connection during a session.
+   *
+   * @param callable(): T $work
+   *   The session and its finalization.
+   *
+   * @return T
+   *   The result of the session.
+   *
+   * @template T
+   */
+  public function withBoundedLockWait(callable $work): mixed {
+    return AgentLockWait::during($this->database, $work);
+  }
+
+  /**
+   * Returns the report for settling an attempt, including after supersession.
+   */
+  public function attemptReport(int $check): ?int {
+    $report = $this->database->select('markaspot_agent_check', 'c')->fields('c', ['nid'])
+      ->condition('id', $check)->execute()->fetchField();
+    return $report === FALSE ? NULL : (int) $report;
+  }
+
+  /**
+   * Returns a terminal failure still awaiting a guarded result write.
+   */
+  public function pendingFailure(int $check): ?Cause {
+    $query = $this->database->select('markaspot_agent_attempt', 'a');
+    $query->innerJoin('markaspot_agent_check', 'c', 'c.id = a.check_id');
+    $owner = $this->database->select('markaspot_agent_attempt', 'owner');
+    $owner->addExpression('1');
+    $owner->where('owner.check_id = c.id')->isNull('owner.ended_at');
+    $work = $query->fields('a', ['error_code'])->fields('c', ['attempts'])->condition('c.id', $check)
+      ->condition('c.pending_slot', 1)
+      ->condition('a.counted', 1)->isNotNull('a.ended_at')->notExists($owner)
+      ->orderBy('a.id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
+    if ($work === FALSE) {
+      return NULL;
+    }
+    $error = AttemptError::tryFrom((string) $work['error_code']);
+    if ((int) $work['attempts'] >= self::MAX_ATTEMPTS) {
+      return AgentErrorClassification::resultCause($error ?? AttemptError::Unexpected) ?? Cause::UnexpectedError;
+    }
+    return in_array($error, [AttemptError::Unexpected, AttemptError::NoResult, AttemptError::ReportTooLong], TRUE)
+      ? AgentErrorClassification::resultCause($error)
+      : NULL;
   }
 
   /**
@@ -219,6 +338,9 @@ final class AgentRecords {
       if ($row['prompt_version'] === $version) {
         return TRUE;
       }
+      if ((isset($row['due_at']) && (int) $row['due_at'] > $this->time->getCurrentTime()) || $this->hasActiveAttempt($check)) {
+        return FALSE;
+      }
       if ($row['prompt_version'] === AgentLoopRegistry::UNBOUND_PROMPT) {
         return $this->database->update('markaspot_agent_check')->fields(['prompt_version' => $version])
           ->condition('id', $check)->execute() === 1;
@@ -311,7 +433,11 @@ final class AgentRecords {
         ->condition('gid', $city)->forUpdate()->execute()->fetchField();
       $row = $this->database->select('markaspot_agent_check', 'c')->fields('c')
         ->condition('id', $check)->condition('pending_slot', 1)->forUpdate()->execute()->fetchAssoc();
-      if ($row === FALSE) {
+      $now = $this->time->getCurrentTime();
+      if ($row === FALSE || (isset($row['due_at']) && (int) $row['due_at'] > $now)) {
+        return NULL;
+      }
+      if ($this->hasActiveAttempt($check)) {
         return NULL;
       }
       $fields = ['state' => CheckState::Working->value, 'defer_code' => NULL, 'due_at' => NULL];
@@ -324,16 +450,140 @@ final class AgentRecords {
       $reserved = $this->database->update('markaspot_agent_check')
         ->fields($fields)
         ->expression('attempts', 'attempts + 1')
-        ->condition('id', $check)->condition('pending_slot', 1)->condition('attempts', 2, '<')->execute();
+        ->condition('id', $check)->condition('pending_slot', 1)->condition('attempts', self::MAX_ATTEMPTS, '<')->execute();
       if ($reserved !== 1) {
         return NULL;
       }
       return (int) $this->database->insert('markaspot_agent_attempt')->fields([
         'check_id' => $check,
-        'started_at' => $this->time->getCurrentTime(),
+        'started_at' => $now,
+        'lease_until' => $now + self::ATTEMPT_LEASE,
         'counted' => 1,
       ])->execute();
     });
+  }
+
+  /**
+   * Tests ownership while the caller holds the check row lock.
+   */
+  private function hasActiveAttempt(int $check): bool {
+    return $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['id'])
+      ->condition('check_id', $check)->isNull('ended_at')->range(0, 1)->forUpdate()->execute()->fetchField() !== FALSE;
+  }
+
+  /**
+   * Charges one request and its full timeout before admitting transport.
+   *
+   * The check lock serializes the grant with recovery and the next attempt.
+   * No result or report transaction can remain open after this method.
+   *
+   * @return array{grant: int, remaining: int, reserved_at: float}
+   *   The charged timeout and remaining time at the point of reservation.
+   */
+  public function reserveRequest(int $check, int $attempt, ModelIdentity $model, ?float $startedAt, float $timeout): array {
+    return $this->atomic(function () use ($check, $attempt, $model, $startedAt, $timeout): array {
+      $binding = $this->pendingToolCheck($check, $attempt, lock: TRUE);
+      if ($binding === NULL) {
+        throw new AgentRequestException(AttemptError::CheckUnavailable);
+      }
+      $current = $this->loadRow('markaspot_agent_attempt', $attempt);
+      [$usedRequests, $usedMs] = $this->usedRequestAllowance($check, $attempt);
+      $now = $this->time->getCurrentTime();
+      if ((int) $current['lease_until'] <= $now) {
+        throw new AgentRequestException(AttemptError::CheckUnavailable);
+      }
+      $reservedAt = $this->time->getCurrentMicroTime();
+      $elapsedMs = max(self::elapsedMs($startedAt ?? (float) $current['started_at'], $reservedAt), (int) $current['request_ms']);
+      $remaining = self::MAX_REQUEST_MS - $usedMs - $elapsedMs;
+      $grant = min((int) floor($timeout * 1_000), $remaining);
+      if ($grant <= 0 || $usedRequests + (int) $current['request_count'] >= self::MAX_REQUESTS) {
+        throw new AgentRequestException(AttemptError::NoResult);
+      }
+      $this->database->update('markaspot_agent_attempt')
+        ->fields([
+          'request_ms' => $elapsedMs + $grant,
+          'lease_until' => $now + self::ATTEMPT_LEASE,
+        ])
+        ->expression('request_count', 'request_count + 1')->condition('id', $attempt)->execute();
+      $this->recordRequestModel($check, $model);
+      return ['grant' => $grant, 'remaining' => $remaining, 'reserved_at' => $reservedAt];
+    });
+  }
+
+  /**
+   * Checks the remaining report request allowance across all attempts.
+   */
+  public function hasRequestAllowance(int $check): bool {
+    [$requests, $usedMs] = $this->usedRequestAllowance($check);
+    return $requests < self::MAX_REQUESTS && $usedMs < self::MAX_REQUEST_MS;
+  }
+
+  /**
+   * Checks the same cumulative time budget used for request admission.
+   */
+  public function deadlineReached(int $check, int $attempt, ?float $startedAt): bool {
+    [, $usedMs] = $this->usedRequestAllowance($check, $attempt);
+    $current = $this->loadRow('markaspot_agent_attempt', $attempt);
+    $elapsedMs = self::elapsedMs($startedAt ?? (float) $current['started_at'], $this->time->getCurrentMicroTime());
+    return $usedMs + max($elapsedMs, (int) $current['request_ms']) >= self::MAX_REQUEST_MS;
+  }
+
+  /**
+   * Rounds elapsed time up to avoid giving back a fraction already used.
+   */
+  public static function elapsedMs(?float $start, float $end): int {
+    return $start === NULL ? 0 : max(0, (int) ceil(($end - $start) * 1_000));
+  }
+
+  /**
+   * Persists final validation time independently of the transport grant.
+   */
+  public function chargeRequestValidation(int $attempt, int $elapsedMs, int $unusedGrant): void {
+    $now = $this->time->getCurrentTime();
+    $updated = $this->database->update('markaspot_agent_attempt')
+      ->fields(['lease_until' => $now + self::ATTEMPT_LEASE])
+      ->expression('request_ms', 'request_ms + :elapsed - :unused', [
+        ':elapsed' => $elapsedMs,
+        ':unused' => $unusedGrant,
+      ])
+      ->condition('id', $attempt)->isNull('ended_at')->condition('lease_until', $now, '>')->execute();
+    if ($updated !== 1) {
+      throw new AgentRequestException(AttemptError::CheckUnavailable);
+    }
+  }
+
+  /**
+   * Sums the allowance consumed by the check, including released attempts.
+   *
+   * @return array{int, int}
+   *   The request count and millisecond total.
+   */
+  private function usedRequestAllowance(int $check, ?int $exceptAttempt = NULL): array {
+    $query = $this->database->select('markaspot_agent_attempt', 'a')->condition('check_id', $check);
+    if ($exceptAttempt !== NULL) {
+      $query->condition('id', $exceptAttempt, '<>');
+    }
+    $query->addExpression('SUM(request_count)', 'requests');
+    $query->addExpression('SUM(request_ms)', 'used_ms');
+    $used = $query->execute()->fetchAssoc() ?: [];
+    return [(int) ($used['requests'] ?? 0), (int) ($used['used_ms'] ?? 0)];
+  }
+
+  /**
+   * Returns unused timeout after transport or the whole grant before send.
+   */
+  public function settleRequest(int $attempt, int $grant, int $elapsedMs, bool $sent): void {
+    $unused = $grant - ($sent ? min($grant, $elapsedMs) : 0);
+    $now = $this->time->getCurrentTime();
+    $query = $this->database->update('markaspot_agent_attempt')
+      ->fields(['lease_until' => $now + self::ATTEMPT_LEASE])
+      ->expression('request_ms', 'request_ms - :unused', [':unused' => $unused])
+      ->condition('id', $attempt)->isNull('ended_at')
+      ->condition('lease_until', $now, '>');
+    if (!$sent) {
+      $query->expression('request_count', 'request_count - 1');
+    }
+    $query->execute();
   }
 
   /**
@@ -384,21 +634,38 @@ final class AgentRecords {
   /**
    * Stores an attempt's counts or records a crash as aborted and counted.
    */
-  public function finishAttempt(int $attempt, int $requests, ?int $usage, ?int $durationMs, ?AttemptError $error = NULL): bool {
+  public function finishAttempt(
+    int $attempt,
+    int $requests,
+    ?int $usage,
+    ?int $durationMs,
+    ?AttemptError $error = NULL,
+    ?int $retryAt = NULL,
+    bool $recover = FALSE,
+    bool $releaseSlot = FALSE,
+  ): bool {
     if ($requests < 0 || ($usage !== NULL && $usage < 0) || ($durationMs !== NULL && $durationMs < 0)) {
       throw new \InvalidArgumentException('Invalid attempt metrics.');
     }
-    return $this->atomic(function () use ($attempt, $requests, $usage, $durationMs, $error): bool {
-      $row = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['check_id', 'ended_at'])
-        ->condition('id', $attempt)->forUpdate()->execute()->fetchAssoc();
-      if ($row === FALSE || $row['ended_at'] !== NULL) {
+    return $this->atomic(function () use ($attempt, $requests, $usage, $durationMs, $error, $retryAt, $recover, $releaseSlot): bool {
+      $check = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['check_id'])
+        ->condition('id', $attempt)->execute()->fetchField();
+      if ($check === FALSE) {
         return FALSE;
       }
-      $released = $error?->releasesSlot() ?? FALSE;
+      $check = (int) $check;
+      $row = $this->loadRow('markaspot_agent_check', $check, lock: TRUE);
+      $work = $this->loadRow('markaspot_agent_attempt', $attempt, lock: TRUE);
+      $now = $this->time->getCurrentTime();
+      if ($work['ended_at'] !== NULL || $recover !== ((int) $work['lease_until'] <= $now)) {
+        return FALSE;
+      }
+      $released = $releaseSlot || ($error?->releasesSlot() ?? FALSE);
       $ended = $this->database->update('markaspot_agent_attempt')->fields([
-        'ended_at' => $this->time->getCurrentTime(),
+        'ended_at' => $now,
         'counted' => (int) !$released,
-        'request_count' => $requests,
+        'request_count' => max($requests, (int) $work['request_count']),
+        'request_ms' => max($durationMs ?? 0, (int) $work['request_ms']),
         'usage' => $usage,
         'duration_ms' => $durationMs,
         'error_code' => $error?->value,
@@ -408,13 +675,19 @@ final class AgentRecords {
       }
       if ($released) {
         $updated = $this->database->update('markaspot_agent_check')->expression('attempts', 'attempts - 1')
-          ->condition('id', $row['check_id'])->condition('attempts', 0, '>')->execute();
+          ->condition('id', $check)->condition('attempts', 0, '>')->execute();
         if ($updated !== 1) {
           throw new \LogicException('Attempt counter is unavailable.');
         }
-        if ($error !== AttemptError::DailyLimit) {
-          $this->setCheckProgress((int) $row['check_id'], CheckState::Waiting);
-        }
+      }
+      if ($error === AttemptError::DailyLimit && $retryAt !== NULL) {
+        $this->setCheckProgress($check, CheckState::Deferred, $retryAt, Cause::DailyLimit);
+      }
+      elseif (!$released && $error?->isTransient() && (int) $row['attempts'] < self::MAX_ATTEMPTS && $retryAt !== NULL) {
+        $this->setCheckProgress($check, CheckState::Deferred, $retryAt, Cause::Retry);
+      }
+      elseif ($error !== AttemptError::DailyLimit) {
+        $this->setCheckProgress($check, CheckState::Waiting);
       }
       return TRUE;
     });

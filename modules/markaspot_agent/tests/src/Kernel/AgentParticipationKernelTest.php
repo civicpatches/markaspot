@@ -80,11 +80,13 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
     $this->assertFalse($settings->start($city, $this->operator));
     $this->assertTrue($settings->resume($city, $this->operator));
 
+    $timezone = 'Europe/Berlin';
+    $this->config('system.date')->set('timezone.default', $timezone)->save();
     $later = $this->container->get('datetime.time')->getCurrentTime() + 86400;
     $date = $this->container->get('date.formatter');
     $this->database->update('markaspot_agent_city')->fields(['limit_until' => $later])
       ->condition('gid', $city)->execute();
-    $this->assertState(CityState::DailyLimit, 'Tagesgrenze erreicht, weiter am ' . $date->format($later, 'custom', 'd.m.Y'), TRUE, TRUE);
+    $this->assertState(CityState::DailyLimit, 'Tagesgrenze erreicht, weiter am ' . $date->format($later, 'custom', 'd.m.Y', $timezone), TRUE, TRUE);
     $this->database->update('markaspot_agent_city')->fields(['limit_until' => NULL])
       ->condition('gid', $city)->execute();
 

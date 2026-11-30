@@ -58,6 +58,7 @@ function markaspot_agent_schema(): array {
         'paused_since' => $optional_id,
         'disturbed_since' => $optional_id,
         'disturbed_code' => $code,
+        'probe_after' => $optional_id,
       ] + $provider,
       'primary key' => ['id'],
     ],
@@ -143,6 +144,7 @@ function markaspot_agent_schema(): array {
       'unique keys' => ['unfinished_check' => ['nid', 'capability', 'pending_slot']],
       'indexes' => [
         'city_pending' => ['root_jurisdiction', 'pending_slot', 'due_at'],
+        'due' => ['capability', 'pending_slot', 'due_at', 'id'],
         'finished' => ['finished_at'],
       ],
     ],
@@ -152,15 +154,20 @@ function markaspot_agent_schema(): array {
         'id' => $serial,
         'check_id' => $id,
         'started_at' => $id,
+        'lease_until' => $id + ['default' => 0],
         'ended_at' => $optional_id,
         'counted' => ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE],
         'request_count' => $id + ['default' => 0],
+        'request_ms' => $id + ['default' => 0],
         'usage' => $optional_id,
         'duration_ms' => $optional_id,
         'error_code' => $code,
       ],
       'primary key' => ['id'],
-      'indexes' => ['check' => ['check_id']],
+      'indexes' => [
+        'check' => ['check_id'],
+        'expired' => ['ended_at', 'lease_until'],
+      ],
     ],
     'markaspot_agent_tool_call' => [
       'description' => 'Validated tool call outcomes with fixed codes.',
@@ -263,4 +270,31 @@ function markaspot_agent_schema(): array {
       'indexes' => ['report_category' => ['nid', 'category_id']],
     ],
   ];
+}
+
+/**
+ * Adds durable attempt leases and request allowance accounting.
+ */
+function markaspot_agent_update_11001(): void {
+  $schema = \Drupal::database()->schema();
+  $tables = markaspot_agent_schema();
+  foreach ([
+    'markaspot_agent_install' => ['probe_after'],
+    'markaspot_agent_attempt' => ['lease_until', 'request_ms'],
+  ] as $table => $fields) {
+    foreach ($fields as $field) {
+      if (!$schema->fieldExists($table, $field)) {
+        $schema->addField($table, $field, $tables[$table]['fields'][$field]);
+        if ($field === 'request_ms') {
+          \Drupal::database()->update($table)
+            ->expression($field, 'COALESCE(duration_ms, request_count * 20000)')->execute();
+        }
+      }
+    }
+  }
+  foreach (['markaspot_agent_check' => 'due', 'markaspot_agent_attempt' => 'expired'] as $table => $index) {
+    if (!$schema->indexExists($table, $index)) {
+      $schema->addIndex($table, $index, $tables[$table]['indexes'][$index], $tables[$table]);
+    }
+  }
 }

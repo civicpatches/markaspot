@@ -50,6 +50,7 @@ final class AgentErrorClassification {
   public static function resultCause(AttemptError $error): ?Cause {
     return match (TRUE) {
       $error->isTransient() => Cause::ProviderUnavailable,
+      $error === AttemptError::Aborted => Cause::Aborted,
       $error === AttemptError::ReportTooLong => Cause::ReportTooLong,
       $error === AttemptError::NoResult => Cause::NoResult,
       $error === AttemptError::Unexpected => Cause::UnexpectedError,

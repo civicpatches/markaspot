@@ -118,6 +118,11 @@ final class AgentSessionBoundaryKernelTest extends AgentSessionTestBase {
    */
   public function testStopBetweenTools(): void {
     $check = $this->waitingCheck();
+    $clock = $this->container->get('datetime.time');
+    $clock->microTime = 100.0;
+    $this->beforeResponse = static function () use ($clock): void {
+      $clock->microTime += 3.0;
+    };
     $this->script(Transport::choice(
       Transport::call('read_report'),
       Transport::call('record_result', '{"outcome":"passt","reason":"Ein Ast passt zur Kategorie."}'),
@@ -131,12 +136,22 @@ final class AgentSessionBoundaryKernelTest extends AgentSessionTestBase {
     $this->assertSame(['read_report'], array_column($this->agentRows('tool_call'), 'tool'));
     $this->assertSame(0, (int) $this->agentRows('attempt')[0]['counted']);
     $this->assertSame(1, (int) $this->agentRows('attempt')[0]['request_count']);
+    $this->assertSame(3_000, (int) $this->agentRows('attempt')[0]['request_ms']);
     $this->assertSame('waiting', $this->checks()[0]['state']);
     $this->assertSame(0, (int) $this->checks()[0]['attempts']);
     $this->assertNull($this->checks()[0]['result']);
     $this->assertSame([], $this->requestEvents('matches'));
     $this->assertSame([], $this->agentRows('proposal'));
     $this->assertCount(1, $this->outgoing);
+
+    $this->assertTrue($this->settings->resume((int) $this->city->id(), $this->operator));
+    $this->script(Transport::choice(
+      Transport::call('record_result', '{"outcome":"passt","reason":"Ein Ast passt zur Kategorie."}'),
+    ));
+    $this->assertTrue($this->container->get('cron')->run());
+    $this->assertSame('matches', $this->checks()[0]['result']);
+    $this->assertSame([0, 1], array_map('intval', array_column($this->agentRows('attempt'), 'counted')));
+    $this->assertCount(2, $this->outgoing);
   }
 
   /**

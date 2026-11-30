@@ -61,10 +61,12 @@ final class AgentInstructionVersionKernelTest extends AgentRecordTestBase {
     $this->assertSame(1, $settings->saveInstruction($city, $this->operator, 'First'));
     $waiting = $this->records->createCheck($this->input());
     $this->assertSame(2, $settings->saveInstruction($city, $this->operator, 'While waiting'));
-    $this->assertNotNull($this->records->beginAttempt($waiting));
+    $attempt = $this->records->beginAttempt($waiting);
+    $this->assertNotNull($attempt);
     $this->assertSame(2, (int) $this->stored('markaspot_agent_check', $waiting)['instruction_version']);
     $this->assertSame('While waiting', $settings->instruction($city, 'category', 2));
     $this->assertSame(3, $settings->saveInstruction($city, $this->operator, 'After the check began'));
+    $this->assertTrue($this->records->finishAttempt($attempt, 0, 0, 0));
     $this->assertNotNull($this->records->beginAttempt($waiting));
     $this->assertSame(2, (int) $this->stored('markaspot_agent_check', $waiting)['instruction_version']);
 

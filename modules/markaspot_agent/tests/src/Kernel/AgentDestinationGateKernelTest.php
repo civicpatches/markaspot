@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Access\AccessResult;
+use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountInterface;
@@ -13,6 +14,7 @@ use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Event\AgentInstallationSignal;
 use Drupal\markaspot_agent\Exception\AgentRequestException;
 use Drupal\markaspot_agent\Record\ModelIdentity;
+use Drupal\Tests\markaspot_agent\Stub\AgentClock;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
@@ -28,6 +30,14 @@ final class AgentDestinationGateKernelTest extends AgentRequestTestBase {
    * Runs after request preparation has verified the original combination.
    */
   private ?\Closure $duringBodyAccess = NULL;
+
+  /**
+   * {@inheritdoc}
+   */
+  public function register(ContainerBuilder $container): void {
+    parent::register($container);
+    $container->getDefinition('datetime.time')->setClass(AgentClock::class);
+  }
 
   /**
    * Every target field pauses before Stage 1 is called and wakes after entry.
@@ -183,6 +193,9 @@ final class AgentDestinationGateKernelTest extends AgentRequestTestBase {
     $this->assertSame([AttemptError::Unauthorized], $signals);
     $this->assertCount(1, $this->requestEvents('disruption_started'));
 
+    $clock = $this->container->get('datetime.time');
+    $clock->microTime = ceil($clock->getCurrentMicroTime()) + 60;
+    $clock->now = (int) $clock->microTime;
     $this->settings->setDayLimit($city, 30_000);
     $this->status = 200;
     $this->send($check, probe: TRUE);

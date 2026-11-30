@@ -30,6 +30,12 @@ services:
   Drupal\markaspot_agent\Session\AgentSessionRunner:
     arguments: ['@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\RunLock', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\AgentTextMask', '@datetime.time']
 
+  Drupal\markaspot_agent\AgentAttemptRunner:
+    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\Session\AgentSessionRunner', '@queue']
+
+  Drupal\markaspot_agent\Hook\AgentAttemptHooks:
+    arguments: ['@Drupal\markaspot_agent\AgentAttemptRunner']
+
   markaspot_agent.budget_connection:
     class: Drupal\Core\Database\Connection
     factory: ['Drupal\markaspot_agent\AgentBudget', connect]
@@ -49,7 +55,7 @@ services:
       index_0: '@markaspot_agent.http_client'
 
   Drupal\markaspot_agent\AgentDestinationGate:
-    arguments: ['@markaspot_agent.tool_client', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentBudget', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentTools', '@database', '@markaspot_agent.budget_connection']
+    arguments: ['@markaspot_agent.tool_client', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentBudget', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentTools', '@database', '@markaspot_agent.budget_connection', '@datetime.time']
 
   Drupal\markaspot_agent\Hook\RunLockHooks:
     arguments: ['@Drupal\markaspot_agent\RunLock']
@@ -63,7 +69,7 @@ services:
   Drupal\markaspot_agent\AgentTextMask: {}
 
   Drupal\markaspot_agent\AgentTools:
-    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentTextMask']
+    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentTextMask', '@datetime.time']
 
   Drupal\markaspot_agent\AgentSettings:
     arguments:

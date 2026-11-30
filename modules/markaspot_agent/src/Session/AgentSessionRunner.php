@@ -55,18 +55,26 @@ final class AgentSessionRunner {
     if ($attempt === NULL) {
       return NULL;
     }
-    $outcome = $this->lock->during($attempt, function () use ($check, $attempt, $loop, $probe): AgentSessionOutcome {
-      $execute = $this->tools->tryBind($check, $attempt);
-      if ($execute === NULL) {
-        return new AgentSessionOutcome(0, 0, 0, AttemptError::CheckUnavailable, NULL);
-      }
+    return $this->records->withBoundedLockWait(function () use ($check, $attempt, $loop, $probe): AgentSessionOutcome {
       $start = $this->time->getCurrentMicroTime();
-      $session = new AgentSession($check, $attempt, $this->lock, $this->destination, $this->tools, $this->mask, $probe, $execute);
-      $loop->run($session);
-      return $session->complete(max(0, (int) round(($this->time->getCurrentMicroTime() - $start) * 1_000)));
+      $outcome = $this->lock->during($attempt, function () use ($check, $attempt, $loop, $probe, $start): AgentSessionOutcome {
+        $execute = $this->tools->tryBind($check, $attempt, $start);
+        if ($execute === NULL) {
+          return new AgentSessionOutcome(0, 0, 0, AttemptError::CheckUnavailable, NULL);
+        }
+        $session = new AgentSession($check, $attempt, $this->lock, $this->destination, $this->tools, $this->records, $this->mask, $probe, $execute, $start);
+        $error = NULL;
+        try {
+          $loop->run($session);
+        }
+        catch (\Throwable) {
+          $error = $this->tools->workError($check, $attempt) ?? AttemptError::Unexpected;
+        }
+        return $session->complete(AgentRecords::elapsedMs($start, $this->time->getCurrentMicroTime()), $error);
+      });
+      $this->tools->finishRun($check, $attempt, $outcome);
+      return $outcome;
     });
-    $this->records->finishAttempt($attempt, $outcome->requests, $outcome->usage, $outcome->durationMs, $outcome->error);
-    return $outcome;
   }
 
 }

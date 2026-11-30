@@ -1,0 +1,112 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\markaspot_agent;
+
+use Drupal\Core\Queue\QueueFactory;
+use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\Exception\AgentRequestException;
+use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
+use Drupal\markaspot_agent\Session\AgentSessionRunner;
+
+/**
+ * Finds due work in the check table and runs it through the public session.
+ */
+final class AgentAttemptRunner {
+
+  public const QUEUE = 'markaspot_agent_due';
+
+  /**
+   * Constructs the runner with a queue for disposable wake-ups.
+   */
+  public function __construct(
+    private readonly AgentRecords $records,
+    private readonly AgentSettings $settings,
+    private readonly AgentDestinationGate $destination,
+    private readonly AgentTools $tools,
+    private readonly AgentLoopRegistry $loops,
+    private readonly AgentSessionRunner $sessions,
+    private readonly QueueFactory $queues,
+  ) {}
+
+  /**
+   * Recovers abandoned attempts and recreates wake-ups for all due work.
+   */
+  public function schedule(): void {
+    $after = 0;
+    while ($expired = $this->records->expiredAttempts($after)) {
+      foreach ($expired as $attempt => $check) {
+        try {
+          $this->tools->finishRun($check, $attempt, NULL);
+        }
+        catch (\Throwable) {
+          // This recovery can be retried independently on the next cron run.
+        }
+      }
+      $after = array_key_last($expired);
+    }
+
+    if ($this->loops->find(ProposalStore::CATEGORY_CAPABILITY) === NULL || $this->settings->requestInstallation()['paused']) {
+      return;
+    }
+    $queue = $this->queues->get(self::QUEUE);
+    $enabled = [];
+    $after = 0;
+    while ($due = $this->records->dueChecks($after)) {
+      foreach ($due as $check => $city) {
+        $enabled[$city] ??= $this->settings->localRequestError($city) === NULL;
+        if ($enabled[$city]) {
+          $queue->createItem($check);
+        }
+      }
+      $after = array_key_last($due);
+    }
+  }
+
+  /**
+   * Treats a queue item only as a hint and rechecks all admission facts.
+   */
+  public function wake(int $check): void {
+    $capability = ProposalStore::CATEGORY_CAPABILITY;
+    $city = $this->records->dueCity($check);
+    if ($city === NULL || $this->loops->find($capability) === NULL) {
+      return;
+    }
+    $installation = $this->settings->requestInstallation();
+    $probe = $installation['disruption'] !== NULL;
+    try {
+      $this->destination->preflight($city, [], $probe, SystemPath::QueueWorker);
+    }
+    catch (AgentRequestException) {
+      // The checks table will offer this check again when work is allowed.
+      return;
+    }
+    if ($probe && !$installation['probe_due']) {
+      return;
+    }
+    if (!$probe && ($cause = $this->records->pendingFailure($check)) !== NULL) {
+      $this->tools->finishPendingCheck($check, $cause);
+      return;
+    }
+    if (!$this->records->hasRequestAllowance($check)) {
+      if ($probe) {
+        try {
+          $this->destination->probeInstallation($city);
+        }
+        catch (AgentRequestException) {
+          return;
+        }
+      }
+      $this->tools->finishPendingCheck($check, Cause::NoResult);
+      return;
+    }
+    if ($this->tools->prepare($check, probe: $probe) === NULL) {
+      $this->tools->finishPendingCheck($check, NULL);
+      return;
+    }
+    $this->sessions->run($check, $capability, $this->records->beginAttempt(...), $probe);
+  }
+
+}

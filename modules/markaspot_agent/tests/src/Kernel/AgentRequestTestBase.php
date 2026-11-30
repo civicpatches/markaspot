@@ -8,6 +8,7 @@ use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\markaspot_agent\AgentDestinationGate;
 use Drupal\markaspot_agent\AgentRequestBound;
 use Drupal\markaspot_agent\AgentToolContract;
+use Drupal\markaspot_ai\Exception\ToolChatException;
 use Drupal\markaspot_ai\Service\AiClientService;
 use Drupal\Tests\markaspot_agent\Stub\ScriptedAgentTransport;
 use GuzzleHttp\Exception\ConnectException;
@@ -25,7 +26,7 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
   /**
    * Provider requests that passed the serialization guard.
    *
-   * @var list<array{host: string, body: string, timeout: float}>
+   * @var list<array{host: string, body: string, timeout: float, connect_timeout: float}>
    */
   protected array $outgoing = [];
 
@@ -40,6 +41,26 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
    * Runs immediately before the real transport method re-resolves its target.
    */
   protected ?\Closure $beforeResolution = NULL;
+
+  /**
+   * Runs after dispatch has been observed and before the fixture responds.
+   */
+  protected ?\Closure $beforeResponse = NULL;
+
+  /**
+   * Whether the synthetic provider access is present.
+   */
+  protected bool $hasFixtureAccess = TRUE;
+
+  /**
+   * Whether the fixture omits transport statistics.
+   */
+  protected bool $omitStats = FALSE;
+
+  /**
+   * Whether the fixture refuses target resolution under sovereign policy.
+   */
+  protected bool $blockTarget = FALSE;
 
   /**
    * Synthetic provider usage included in the fixture response if supplied.
@@ -72,7 +93,11 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
         'host' => $request->getUri()->getHost(),
         'body' => (string) $request->getBody(),
         'timeout' => $options['timeout'],
+        'connect_timeout' => $options['connect_timeout'],
       ];
+      if ($this->beforeResponse !== NULL) {
+        ($this->beforeResponse)();
+      }
       if ($this->status === 0) {
         throw new ConnectException('Fixture timeout', $request, NULL, ['errno' => 28]);
       }
@@ -83,7 +108,9 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
         'choices' => [$choice],
         'usage' => $this->usage,
       ], JSON_THROW_ON_ERROR));
-      $options['on_stats'](new TransferStats($request, $response, 0.01, NULL, ['url' => (string) $request->getUri()]));
+      if (!$this->omitStats) {
+        $options['on_stats'](new TransferStats($request, $response, 0.01, NULL, ['url' => (string) $request->getUri()]));
+      }
       return new FulfilledPromise($response);
     };
     $http = AgentRequestBound::client($this->container->get('http_client_factory'), HandlerStack::create($handler));
@@ -104,6 +131,26 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
       public \Closure $before;
 
       /**
+       * Resolves whether this fixture has synthetic access.
+       */
+      public \Closure $hasAccess;
+
+      /**
+       * Indicates a synthetic policy block during target resolution.
+       */
+      public \Closure $blocked;
+
+      /**
+       * {@inheritdoc}
+       */
+      public function toolChatTarget(array $messages = []): array {
+        if (($this->blocked)()) {
+          throw new ToolChatException('sovereign_blocked');
+        }
+        return parent::toolChatTarget($messages);
+      }
+
+      /**
        * {@inheritdoc}
        */
       public function chatWithTools(array $messages, array $tools, array $options = []): array {
@@ -115,11 +162,13 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
        * {@inheritdoc}
        */
       protected function resolveApiKey(string $provider, array $providerConfig): string {
-        return 'isolated-fixture';
+        return ($this->hasAccess)() ? 'isolated-fixture' : '';
       }
 
     };
     $client->before = $before;
+    $client->hasAccess = fn (): bool => $this->hasFixtureAccess;
+    $client->blocked = fn (): bool => $this->blockTarget;
     $this->container->set('markaspot_agent.tool_client', $client);
     $this->gate = $this->container->get(AgentDestinationGate::class);
     $this->createOffice('Fixture office', $this->target);

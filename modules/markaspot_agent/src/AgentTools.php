@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_agent;
 
+use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Component\Utility\Html;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
+use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
+use Drupal\markaspot_agent\Session\AgentSessionOutcome;
 use Drupal\node\NodeInterface;
 
 /**
@@ -22,6 +25,7 @@ use Drupal\node\NodeInterface;
 final class AgentTools {
 
   public const STALE_TOOL_RESULT = 'stale_tool_result';
+  private const RETRY_DELAY = 900;
 
   /**
    * Constructs the category capability's tools.
@@ -32,6 +36,7 @@ final class AgentTools {
     private readonly AgentReportVisibility $visibility,
     private readonly AgentCategoryCatalog $catalog,
     private readonly AgentTextMask $mask,
+    private readonly TimeInterface $time,
   ) {}
 
   /**
@@ -61,8 +66,8 @@ final class AgentTools {
       return NULL;
     }
     return $this->records->withReportLock($binding['report'], function () use ($check, $earlierReads, $probe, $attempt): ?array {
-      $binding = $this->records->pendingToolCheck($check, $attempt);
-      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
+      $binding = $this->activeUnderCityLock($check, $attempt, $probe);
+      if ($binding === NULL) {
         return NULL;
       }
       $read = $this->visibility->readReport($binding['report'], $binding['city']);
@@ -73,7 +78,7 @@ final class AgentTools {
       }
       if ($report === NULL) {
         $reason = $read['reason'];
-        if ($reason !== NULL && CheckState::NotChecked->allowsReason($reason)) {
+        if (!$probe && $attempt === NULL && $reason !== NULL && CheckState::NotChecked->allowsReason($reason)) {
           $this->records->recordCheckResult($check, CheckState::NotChecked, [], $reason);
         }
         return NULL;
@@ -89,7 +94,9 @@ final class AgentTools {
           return ['instruction' => $text === NULL ? NULL : $this->mask->outgoing($text)];
         }
       }
-      $this->records->recordCheckResult($check, CheckState::NotChecked, self::offices($report), Cause::NoEligibleCategory);
+      if (!$probe) {
+        $this->records->recordCheckResult($check, CheckState::NotChecked, self::offices($report), Cause::NoEligibleCategory);
+      }
       return NULL;
     });
   }
@@ -121,7 +128,8 @@ final class AgentTools {
     if (!$this->visibility->allowsReportTextProcessing($report, $binding['city'])) {
       return AttemptError::CityAiOff;
     }
-    return $this->settings->localRequestError($binding['city']);
+    return $this->settings->localRequestError($binding['city'])
+      ?? ($this->records->pendingToolCheck($check, $attempt) === NULL ? AttemptError::CheckUnavailable : NULL);
   }
 
   /**
@@ -153,17 +161,97 @@ final class AgentTools {
       return FALSE;
     }
     return $this->records->withReportLock($binding['report'], function () use ($check, $cause, $probe, $attempt): bool {
-      $binding = $this->records->pendingToolCheck($check, $attempt);
-      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
+      $binding = $this->activeUnderCityLock($check, $attempt, $probe);
+      if ($binding === NULL) {
         return FALSE;
       }
       $read = $this->visibility->readReport($binding['report'], $binding['city']);
-      if ($read['report'] !== NULL && $this->matches($binding, $read['report'], $read['text'])) {
+      if ($read['report'] !== NULL && $this->matches($binding, $read['report'], $read['text'])
+        && $this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
         $state = $cause === Cause::ReportTooLong ? CheckState::NotChecked : CheckState::Failed;
         return $this->records->recordCheckResult($check, $state, self::offices($read['report']), $cause);
       }
       return FALSE;
     });
+  }
+
+  /**
+   * Settles a session or an expired owner and schedules any remaining work.
+   */
+  public function finishRun(int $check, int $attempt, ?AgentSessionOutcome $outcome): void {
+    if ($outcome !== NULL && !$this->records->renewAttempt($attempt)) {
+      return;
+    }
+    $report = $this->records->attemptReport($check);
+    if ($report === NULL) {
+      return;
+    }
+    $this->records->withReportLock($report, function () use ($check, $attempt, $outcome): void {
+      $binding = $this->records->pendingToolCheck($check);
+      $mayWork = $binding !== NULL && $this->settings->mayWork($binding['city'], lock: TRUE);
+      $error = $outcome === NULL ? AttemptError::Aborted : $outcome->error;
+      if ($outcome !== NULL && $binding !== NULL && !$mayWork && !($error?->releasesSlot() ?? FALSE)) {
+        $error = $this->settings->localRequestError($binding['city']) ?? $error;
+      }
+      $retryAt = $error?->isTransient() ? $this->time->getCurrentTime() + self::RETRY_DELAY : $outcome?->retryAt;
+      $releaseSlot = $outcome !== NULL && $binding !== NULL && !$mayWork;
+      $finished = $this->records->finishAttempt(
+        $attempt, $outcome?->requests ?? 0, $outcome?->usage, $outcome?->durationMs,
+        $error, $retryAt, recover: $outcome === NULL, releaseSlot: $releaseSlot,
+      );
+      if (!$finished || !$mayWork) {
+        return;
+      }
+      $cause = $this->records->pendingFailure($check);
+      if ($cause !== NULL || $error === AttemptError::CheckUnavailable) {
+        $this->finishPendingCheck($check, $cause);
+      }
+    });
+  }
+
+  /**
+   * Finalizes a past failure or retires a check whose basis no longer exists.
+   */
+  public function finishPendingCheck(int $check, ?Cause $cause): void {
+    if ($cause !== NULL && $this->recordRequestFailure($check, $cause, FALSE)) {
+      return;
+    }
+    $binding = $this->records->pendingToolCheck($check);
+    if ($binding === NULL) {
+      return;
+    }
+    $this->records->withReportLock($binding['report'], function () use ($check): void {
+      $binding = $this->activeUnderCityLock($check, NULL, FALSE);
+      if ($binding === NULL) {
+        return;
+      }
+      $read = $this->visibility->readReport($binding['report'], $binding['city']);
+      $report = $read['report'];
+      $reason = match (TRUE) {
+        $report === NULL => $this->visibility->assessProposals([$binding['report']], $binding['city'])[$binding['report']]['reason']
+          ?? Cause::NoLongerVisible,
+        AgentCategoryCatalog::current($report) !== $binding['category'] => Cause::CategoryChanged,
+        !$this->matches($binding, $report, $read['text']) => Cause::TextChanged,
+        default => NULL,
+      };
+      if ($reason !== NULL) {
+        $this->records->supersedeCheck($check, $reason, SystemPath::QueueWorker, $report === NULL ? [] : self::offices($report));
+      }
+    });
+  }
+
+  /**
+   * Locks city authority, then fences the write against attempt recovery.
+   *
+   * @return Check|null
+   *   The current binding under both locks.
+   */
+  private function activeUnderCityLock(int $check, ?int $attempt, bool $probe): ?array {
+    $binding = $this->records->pendingToolCheck($check, $attempt);
+    if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE, probe: $probe)) {
+      return NULL;
+    }
+    return $this->records->pendingToolCheck($check, $attempt, lock: TRUE);
   }
 
   /**
@@ -185,10 +273,10 @@ final class AgentTools {
    *
    * @phpstan-return (\Closure(string, mixed): array<mixed>)|null
    */
-  public function tryBind(int $check, int $attempt): ?\Closure {
+  public function tryBind(int $check, int $attempt, ?float $startedAt = NULL): ?\Closure {
     return $this->records->pendingToolCheck($check, $attempt) === NULL
       ? NULL
-      : fn (string $name, mixed $raw): array => $this->execute($check, $attempt, $name, $raw);
+      : fn (string $name, mixed $raw): array => $this->execute($check, $attempt, $name, $raw, $startedAt);
   }
 
   /**
@@ -197,7 +285,7 @@ final class AgentTools {
    * @return array<mixed>
    *   Masked tool output, or a fixed refusal code.
    */
-  private function execute(int $check, int $attempt, string $name, mixed $raw): array {
+  private function execute(int $check, int $attempt, string $name, mixed $raw, ?float $startedAt): array {
     ['tool' => $tool, 'refusal' => $refusal, 'category' => $category, 'outcome' => $outcome, 'reason' => $reason] =
       AgentToolContract::validate($name, $raw);
     if ($refusal !== NULL) {
@@ -232,10 +320,10 @@ final class AgentTools {
     if ($sentence === NULL) {
       return $this->refuse($attempt, $tool, ToolRefusal::UnexpectedInput);
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $outcome, $sentence): array {
-      $binding = $this->records->pendingToolCheck($check, $attempt);
-      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE)) {
-        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $outcome, $sentence, $startedAt): array {
+      $binding = $this->activeUnderCityLock($check, $attempt, FALSE);
+      if ($binding === NULL) {
+        return ['refusal' => ToolRefusal::CheckUnavailable->value];
       }
       $read = $this->visibility->readReport($binding['report'], $binding['city']);
       $report = $read['report'];
@@ -244,6 +332,7 @@ final class AgentTools {
       }
 
       $offices = self::offices($report);
+      $source = $proposed = NULL;
       if ($tool === ToolName::ProposeCategory && $category !== NULL) {
         $target = $this->catalog->entries($report, $binding['city'], $category)[$category] ?? NULL;
         if ($target === NULL || !$this->catalog->isProposable($report, $category, $target)) {
@@ -255,11 +344,19 @@ final class AgentTools {
         }
         $source = $binding['category'] === NULL ? NULL
           : new ValueSnapshot($binding['category'], (string) $term?->label());
-        $recorded = $this->records->openProposal($check, $source, new ValueSnapshot($category, $target['name']), $offices, $sentence) !== NULL;
+        $proposed = new ValueSnapshot($category, $target['name']);
       }
-      else {
-        $recorded = $outcome !== NULL && $this->records->recordCheckResult($check, $outcome, $offices, sentence: $sentence);
+      // City consent and the attempt deadline can change during validation.
+      $mayWork = $this->settings->mayWork($binding['city'], lock: TRUE);
+      if ($this->records->pendingToolCheck($check, $attempt) === NULL) {
+        return ['refusal' => ToolRefusal::CheckUnavailable->value];
       }
+      if (!$mayWork || $this->records->deadlineReached($check, $attempt, $startedAt)) {
+        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+      }
+      $recorded = $proposed !== NULL
+        ? $this->records->openProposal($check, $source, $proposed, $offices, $sentence) !== NULL
+        : $outcome !== NULL && $this->records->recordCheckResult($check, $outcome, $offices, sentence: $sentence);
       if (!$recorded) {
         return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
       }

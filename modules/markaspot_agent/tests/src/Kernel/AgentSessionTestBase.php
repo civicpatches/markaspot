@@ -6,6 +6,7 @@ namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
+use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drupal\markaspot_agent\Session\AgentSessionOutcome;
@@ -40,6 +41,9 @@ abstract class AgentSessionTestBase extends AgentRequestTestBase {
    */
   protected function setUp(): void {
     parent::setUp();
+    // Group fixture setup can rebuild the container. Claims and cron must
+    // use the same clock as sessions in the rebuilt container.
+    $this->records = $this->container->get(AgentRecords::class);
     $this->settings->enterCombination((int) $this->city->id(), new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
   }
 

@@ -33,6 +33,7 @@ final class AgentSettings {
 
   private const CAPABILITY = ProposalStore::CATEGORY_CAPABILITY;
   private const INSTALLATION = 1;
+  private const PROBE_INTERVAL = 60;
 
   /**
    * Constructs the settings service.
@@ -264,7 +265,7 @@ final class AgentSettings {
    * @param \Drupal\Core\Database\Connection|null $admission
    *   The independent transaction that locks the installation during send.
    *
-   * @return array{model: ?\Drupal\markaspot_agent\Record\ModelIdentity, paused: bool, disruption: ?\Drupal\markaspot_agent\Enum\AttemptError}
+   * @return array{model: ?\Drupal\markaspot_agent\Record\ModelIdentity, paused: bool, disruption: ?\Drupal\markaspot_agent\Enum\AttemptError, probe_due: bool}
    *   A fresh snapshot of the operator and provider state.
    */
   public function requestInstallation(?Connection $admission = NULL): array {
@@ -278,7 +279,24 @@ final class AgentSettings {
       'disruption' => isset($install['disturbed_since'])
         ? (AttemptError::tryFrom($install['disturbed_code'] ?? '') ?? AttemptError::HostMismatch)
         : NULL,
+      'probe_due' => !isset($install['probe_after']) || (int) $install['probe_after'] <= $this->time->getCurrentTime(),
     ];
+  }
+
+  /**
+   * Advances the probe window immediately before dispatch under admission.
+   */
+  public function claimDisruptionProbe(Connection $admission): bool {
+    if (!$admission->inTransaction()) {
+      throw new \LogicException('Probe admission requires a transaction.');
+    }
+    $now = $this->time->getCurrentTime();
+    $next = (int) ceil($this->time->getCurrentMicroTime()) + self::PROBE_INTERVAL;
+    $query = $admission->update('markaspot_agent_install')
+      ->fields(['probe_after' => $next])
+      ->condition('id', self::INSTALLATION)->isNotNull('disturbed_since')->isNull('paused_since');
+    return $query->condition($query->orConditionGroup()->isNull('probe_after')
+      ->condition('probe_after', $now, '<='))->execute() === 1;
   }
 
   /**
@@ -316,6 +334,7 @@ final class AgentSettings {
       $this->database->update('markaspot_agent_install')->fields([
         'disturbed_since' => $error === NULL ? NULL : $now,
         'disturbed_code' => $error?->value,
+        'probe_after' => NULL,
       ])->condition('id', self::INSTALLATION)->execute();
       $kind = $error === NULL ? EventKind::DisruptionEnded : EventKind::DisruptionStarted;
       $this->operationalEvent($kind, $city, $model, $path, $error !== NULL, $now);

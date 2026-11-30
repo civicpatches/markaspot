@@ -6,6 +6,7 @@ namespace Drupal\markaspot_agent\Session;
 
 use Drupal\markaspot_agent\AgentBudget;
 use Drupal\markaspot_agent\AgentDestinationGate;
+use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentTextMask;
 use Drupal\markaspot_agent\AgentToolContract;
 use Drupal\markaspot_agent\AgentTools;
@@ -83,9 +84,11 @@ final class AgentSession implements AgentSessionInterface {
     private readonly RunLock $lock,
     private readonly AgentDestinationGate $destination,
     private readonly AgentTools $tools,
+    private readonly AgentRecords $records,
     private readonly AgentTextMask $mask,
     private readonly bool $probe,
     private readonly \Closure $execute,
+    private readonly float $startedAt,
   ) {
     $this->requireOwner();
     $this->issuer = new \stdClass();
@@ -122,9 +125,12 @@ final class AgentSession implements AgentSessionInterface {
     }
 
     try {
+      if (!$this->records->renewAttempt($this->attempt)) {
+        throw new AgentRequestException(AttemptError::CheckUnavailable);
+      }
       $answer = $this->destination->send(
         $this->check, $this->outgoingMessages(), AgentToolContract::definitions($this->mask), $this->earlierReads,
-        probe: $this->probe && $this->requests === 0, attempt: $this->attempt,
+        probe: $this->probe && $this->requests === 0, attempt: $this->attempt, startedAt: $this->startedAt,
       );
     }
     catch (AgentRequestException $failure) {
@@ -186,6 +192,10 @@ final class AgentSession implements AgentSessionInterface {
       $this->end($error);
       return FALSE;
     }
+    if (!$this->records->renewAttempt($this->attempt)) {
+      $this->end(AttemptError::CheckUnavailable);
+      return FALSE;
+    }
 
     unset($this->pendingCalls[$id]);
     $tool = $call->tool();
@@ -195,7 +205,8 @@ final class AgentSession implements AgentSessionInterface {
       return FALSE;
     }
     if (($output['refusal'] ?? NULL) === ToolRefusal::CheckUnavailable->value) {
-      $this->end($this->tools->workError($this->check, $this->attempt) ?? AttemptError::CheckUnavailable);
+      $this->end($this->tools->workError($this->check, $this->attempt)
+        ?? ($this->records->deadlineReached($this->check, $this->attempt, $this->startedAt) ? AttemptError::NoResult : AttemptError::CheckUnavailable));
       return FALSE;
     }
     if (!isset($output['refusal'])) {
@@ -208,9 +219,12 @@ final class AgentSession implements AgentSessionInterface {
   /**
    * Closes a session that returned and reports only its fixed work metrics.
    */
-  public function complete(int $durationMs): AgentSessionOutcome {
+  public function complete(int $durationMs, ?AttemptError $error = NULL): AgentSessionOutcome {
     $this->requireOwner();
-    if (!$this->ended) {
+    if (!$this->ended && $error !== NULL) {
+      $this->end($error);
+    }
+    elseif (!$this->ended) {
       $this->finishWithoutResult();
     }
     return new AgentSessionOutcome($this->requests, $this->usage, $durationMs, $this->error, $this->retryAt);

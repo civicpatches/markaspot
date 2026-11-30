@@ -166,12 +166,14 @@ final class AgentRecordInvariantKernelTest extends AgentRecordTestBase {
     $check = $this->records->createCheck($this->input());
     $attempt = $this->records->beginAttempt($check);
     $this->assertNotNull($attempt);
-    $this->assertNotNull($this->other->beginAttempt($check));
     $this->assertNull($this->other->beginAttempt($check));
     $this->assertTrue($this->other->finishAttempt($attempt, 1, NULL, 10, AttemptError::Unauthorized));
     $this->assertFalse($this->records->finishAttempt($attempt, 1, NULL, 10, AttemptError::Unauthorized));
-    $this->assertNotNull($this->records->beginAttempt($check));
+    $second = $this->records->beginAttempt($check);
+    $this->assertNotNull($second);
     $this->assertNull($this->other->beginAttempt($check));
+    $this->assertTrue($this->records->finishAttempt($second, 1, 100, 10, AttemptError::Timeout));
+    $this->assertNotNull($this->other->beginAttempt($check));
     $stored = $this->stored('markaspot_agent_attempt', $attempt);
     $this->assertSame(0, (int) $stored['counted']);
     $this->assertSame('http:401', $stored['error_code']);

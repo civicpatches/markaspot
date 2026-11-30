@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
+use Drupal\Core\Access\AccessResult;
+use Drupal\Core\Field\FieldDefinitionInterface;
+use Drupal\Core\Hook\Attribute\Hook;
+use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\SystemPath;
@@ -18,7 +22,17 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
  */
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
-final class AgentSessionResultKernelTest extends AgentSessionTestBase {
+final class AgentResultRaceKernelTest extends AgentSessionTestBase {
+
+  /**
+   * Whether the fixture revokes city consent during the final body read.
+   */
+  private bool $turnOffAiAtResultRead = FALSE;
+
+  /**
+   * Whether terminal validation uses the last second of the work budget.
+   */
+  private bool $expireAtResultRead = FALSE;
 
   /**
    * Races a current attempt against changes after the model has answered.
@@ -30,6 +44,7 @@ final class AgentSessionResultKernelTest extends AgentSessionTestBase {
     $report->save();
     $id = (int) $report->id();
     $check = (int) $this->checks($report)[0]['id'];
+    $this->container->get('datetime.time')->microTime = 100.0;
     $this->script(Transport::choice($this->terminalCall($proposal)));
     $this->loop()->beforeTool = function () use ($change, $closed, $check, $id): void {
       // Change the fixture directly to simulate a writer outside the guarded
@@ -43,19 +58,26 @@ final class AgentSessionResultKernelTest extends AgentSessionTestBase {
         'text' => $this->database->update('node__body')->fields(['body_value' => 'Fresh replacement text.'])
           ->condition('entity_id', $id)->execute(),
         'stop' => $this->assertTrue($this->settings->stop((int) $this->city->id(), $this->operator)),
+        'ai_off' => $this->turnOffAiAtResultRead = TRUE,
+        'deadline' => $this->expireAtResultRead = TRUE,
         'supersede' => $this->assertTrue($this->records->supersedeCheck($check, Cause::TextChanged, SystemPath::ReportSave, [])),
       };
     };
 
-    $expected = $change === 'stop' ? AttemptError::Stopped : AttemptError::CheckUnavailable;
+    $expected = match ($change) {
+      'stop' => AttemptError::Stopped,
+      'ai_off' => AttemptError::CityAiOff,
+      'deadline' => AttemptError::NoResult,
+      default => AttemptError::CheckUnavailable,
+    };
     $this->assertSame($expected, $this->runSession($check)?->error);
     $this->assertCount(1, $this->outgoing);
-    $this->assertNull($this->checks($report)[0]['result']);
+    $this->assertSame($change === 'deadline' ? 'failed' : NULL, $this->checks($report)[0]['result']);
     $this->assertNull($this->checks($report)[0]['result_sentence']);
     $this->assertSame([], $this->agentRows('proposal'));
     $this->assertSame([], $this->requestEvents('matches'));
     $this->assertSame([], $this->requestEvents('proposed'));
-    $this->assertSame([], $this->requestEvents('failed'));
+    $this->assertCount((int) ($change === 'deadline'), $this->requestEvents('failed'));
     $toolRows = $this->agentRows('tool_call');
     if (in_array($change, ['stop', 'supersede'], TRUE)) {
       $this->assertSame([], $toolRows);
@@ -67,16 +89,39 @@ final class AgentSessionResultKernelTest extends AgentSessionTestBase {
       $this->assertNotNull($this->checks($report)[0]['superseded_at']);
       $this->assertCount(1, $this->requestEvents('superseded'));
     }
+    if ($change === 'ai_off') {
+      $this->assertFalse($this->turnOffAiAtResultRead);
+      $this->assertSame(0, (int) $this->agentRows('attempt')[0]['counted']);
+    }
   }
 
   /**
    * Supplies report and city races for each of the terminal tools.
    */
   public static function terminalRaces(): iterable {
-    foreach (['close', 'unpublish', 'delete', 'text', 'stop', 'supersede'] as $change) {
+    foreach (['close', 'unpublish', 'delete', 'text', 'stop', 'ai_off', 'deadline', 'supersede'] as $change) {
       yield "$change before result" => [$change, FALSE];
       yield "$change before proposal" => [$change, TRUE];
     }
+  }
+
+  /**
+   * Revokes consent after the terminal tool takes its first city snapshot.
+   */
+  #[Hook('entity_field_access')]
+  public function resultBodyRead(string $operation, FieldDefinitionInterface $definition, AccountInterface $account): AccessResult {
+    if ($this->expireAtResultRead && $operation === 'view' && $definition->getName() === 'body' && $account->isAnonymous()) {
+      $this->expireAtResultRead = FALSE;
+      $this->container->get('datetime.time')->microTime += 60;
+    }
+    if ($this->turnOffAiAtResultRead && $operation === 'view' && $definition->getName() === 'body' && $account->isAnonymous()) {
+      $this->turnOffAiAtResultRead = FALSE;
+      $changed = $this->database->update('group__field_nuxt_config')
+        ->fields(['field_nuxt_config_value' => '{"features":{"aiProcessing":false}}'])
+        ->condition('entity_id', $this->city->id())->execute();
+      $this->assertSame(1, $changed);
+    }
+    return AccessResult::neutral();
   }
 
   /**
@@ -118,6 +163,8 @@ final class AgentSessionResultKernelTest extends AgentSessionTestBase {
     $this->assertNull($outcome->usage);
     $this->assertNull($this->checks()[0]['result']);
 
+    $clock = $this->container->get('datetime.time');
+    $clock->now = (int) $this->checks()[0]['due_at'];
     $this->status = 200;
     $this->script(Transport::choice($this->terminalCall(FALSE)));
     if ($changeVersion) {
