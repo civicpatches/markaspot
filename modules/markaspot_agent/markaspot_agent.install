@@ -53,14 +53,3 @@ function markaspot_agent_schema(): array {
     ],
   ];
 }
-
-/**
- * Adds the proposal's recorded root jurisdiction for the private list.
- */
-function markaspot_agent_update_11001(): void {
-  $schema = \Drupal::database()->schema();
-  $definition = markaspot_agent_schema()['markaspot_agent_proposal'];
-  $schema->addField('markaspot_agent_proposal', 'root_jurisdiction', $definition['fields']['root_jurisdiction'], [
-    'indexes' => ['root_open' => $definition['indexes']['root_open']],
-  ]);
-}

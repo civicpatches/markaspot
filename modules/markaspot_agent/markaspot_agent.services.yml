@@ -24,4 +24,4 @@ services:
     arguments: ['@markaspot_agent.group_permissions_cache_context.inner', '@request_stack', '@Drupal\markaspot_agent\ReportListRequest']
 
   Drupal\markaspot_agent\Hook\ReportListQuery:
-    arguments: ['@request_stack', '@current_user', '@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@Drupal\markaspot_agent\ReportListRequest', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface']
+    arguments: ['@request_stack', '@current_user', '@entity_type.manager', '@markaspot_group.organisation_hierarchy_resolver', '@Drupal\markaspot_agent\ReportListRequest', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface']

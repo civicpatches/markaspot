@@ -14,6 +14,7 @@ use Drupal\services_api_key_auth\Entity\ApiKey;
 use Drupal\user\Entity\Role;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpKernel\KernelEvents;
 
 /**
  * Proves server-side narrowing on the shipped report collection.
@@ -127,6 +128,61 @@ final class AgentReportListProofKernelTest extends AgentReportListTestBase {
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing() + $sort, $this->moderatorB), [$b], 1);
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing() + $sort, $this->contractor), [], 0);
     $this->assertPage($this->get(self::COLLECTION, $this->narrowing($this->otherCity) + $sort, $this->moderatorA), [], 0);
+  }
+
+  /**
+   * A deleted city cannot match either the report or the proposal root.
+   */
+  public function testDanglingJurisdictionReturnsEmptyPage(): void {
+    $report = $this->report('Dangling jurisdiction');
+    $root = (int) $this->otherCity->id();
+    $query = $this->narrowing($this->otherCity);
+    $this->propose($report, $this->otherCity);
+    $this->otherCity->delete();
+    // Simulate a legacy dangling reference. Group prevents creating one by
+    // deleting a city that still has reports.
+    $this->database->update('node__field_jurisdiction')
+      ->fields(['field_jurisdiction_target_id' => $root])
+      ->condition('entity_id', $report->id())
+      ->execute();
+    $reports = $this->container->get('entity_type.manager')->getStorage('node');
+    $reports->resetCache([$report->id()]);
+    $reloaded = $reports->load($report->id());
+    $this->assertSame($root, (int) $reloaded->get('field_jurisdiction')->target_id);
+    $this->assertNull($reloaded->get('field_jurisdiction')->entity);
+    $this->assertPage($this->get(self::COLLECTION, actor: $this->operator), [$report], 1);
+    $this->assertPage($this->get(self::COLLECTION, $query, $this->operator), [], 0);
+  }
+
+  /**
+   * A secondary paged OR query keeps its own rows and total.
+   */
+  public function testSecondaryPagedOrQueryKeepsItsResults(): void {
+    $first = $this->report('First', $this->officeA);
+    $second = $this->report('Second', $this->officeA);
+    $proposal = $this->report('Proposal', $this->officeA);
+    $this->propose($proposal);
+
+    $expectedIds = [$first->id(), $second->id()];
+    $results = [];
+    $this->container->get('event_dispatcher')->addListener(KernelEvents::RESPONSE, function () use ($expectedIds, &$results): void {
+      // Isolate the fixture query's conditions from node grant rewrites.
+      $query = $this->container->get('entity_type.manager')->getStorage('node')->getQuery('OR')
+        ->accessCheck(FALSE)
+        ->condition('nid', $expectedIds[0])
+        ->condition('nid', $expectedIds[1])
+        ->sort('nid')
+        ->pager(10, 1)
+        ->addMetaData('pager_size', 10);
+      $ids = array_values($query->execute());
+      $total = $this->container->get('pager.manager')->getPager(1)->getTotalItems();
+      $results[] = [$ids, $total];
+    });
+    $ordinary = $this->get(self::COLLECTION, ['sort' => 'created'], $this->moderatorA);
+    $this->assertPage($ordinary, [$first, $second, $proposal], 3);
+    $this->assertPage($this->get(self::COLLECTION, $this->narrowing(), $this->moderatorA), [$proposal], 1);
+    $this->assertSame([$expectedIds, 2], $results[0]);
+    $this->assertSame($results[0], $results[1]);
   }
 
   /**

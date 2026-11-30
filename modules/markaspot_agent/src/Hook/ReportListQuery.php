@@ -6,12 +6,14 @@ namespace Drupal\markaspot_agent\Hook;
 
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Entity\Query\QueryInterface;
+use Drupal\Core\Entity\Query\Sql\Query as SqlQuery;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Session\AccountProxyInterface;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\ReportListRequest;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
+use Drupal\markaspot_nuxt\JsonApi\CandidateEntityQuery;
 use Drupal\node\NodeInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
@@ -48,7 +50,9 @@ final class ReportListQuery {
    */
   #[Hook('entity_query_node_alter')]
   public function narrow(QueryInterface $query): void {
-    if ($query->getMetaData('pager_size') === NULL) {
+    // Appending a condition to an OR group would broaden the query.
+    if (!$query instanceof SqlQuery || $query->getMetaData('pager_size') === NULL
+      || CandidateEntityQuery::readCondition($query)->getConjunction() !== 'AND') {
       return;
     }
     $request = $this->requests->getCurrentRequest();
