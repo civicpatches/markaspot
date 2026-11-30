@@ -279,14 +279,18 @@ class ArchiveService implements ArchiveServiceInterface {
       );
     }
     $nids = [];
+    $skipped_categories = [];
     if ($log) {
       $this->logger->notice('Processing @count categories in this run', ['@count' => count($categories)]);
     }
     foreach ($categories as $category_tid) {
       // Determine archive threshold days: term override or default.
-      $term = $term_storage->load($category_tid);
       $retention = $this->getArchiveRetentionForCategory((int) $category_tid, $default_days);
       $day = $retention['days'];
+      if ($day <= 0) {
+        $skipped_categories[$category_tid] = $category_tid;
+        continue;
+      }
       // Calculate cutoff timestamp.
       $date = strtotime('-' . $day . ' days');
 
@@ -301,6 +305,7 @@ class ArchiveService implements ArchiveServiceInterface {
 
       // Debug the query.
       if ($log) {
+        $term = $term_storage->load($category_tid);
         $this->logger->notice(
           'Category @cat (@term): days=@days, cutoff=@cutoff, status_tids=@status, potential_matches=@count',
           [
@@ -336,6 +341,12 @@ class ArchiveService implements ArchiveServiceInterface {
           ]);
         }
       }
+    }
+
+    if ($log && $skipped_categories !== []) {
+      $this->logger->warning('Archiving is disabled for categories without a positive retention period: @categories', [
+        '@categories' => implode(', ', $skipped_categories),
+      ]);
     }
 
     // Return a limited number of nodes to process this run.
@@ -447,6 +458,11 @@ class ArchiveService implements ArchiveServiceInterface {
           'Node ID @nid is no longer in an archivable status (current: @current) and was left as it is.',
           ['@nid' => $nid, '@current' => $current]
         );
+        return self::ARCHIVE_NOT_ARCHIVABLE;
+      }
+
+      // A queued request can outlive its category's retention period setting.
+      if ($this->getArchiveRetention($node)['days'] <= 0) {
         return self::ARCHIVE_NOT_ARCHIVABLE;
       }
 
@@ -2051,7 +2067,7 @@ class ArchiveService implements ArchiveServiceInterface {
   }
 
   /**
-   * Returns the active retention period for a category.
+   * Returns the configured retention period for a category.
    *
    * @param int $category_tid
    *   Service category term ID.
@@ -2065,13 +2081,10 @@ class ArchiveService implements ArchiveServiceInterface {
     if ($category_tid > 0) {
       $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($category_tid);
       if ($term && $term->hasField('field_archive_days') && !$term->get('field_archive_days')->isEmpty()) {
-        $override = (int) $term->get('field_archive_days')->value;
-        if ($override > 0) {
-          return [
-            'days' => $override,
-            'source' => 'term override',
-          ];
-        }
+        return [
+          'days' => (int) $term->get('field_archive_days')->value,
+          'source' => 'term override',
+        ];
       }
     }
 

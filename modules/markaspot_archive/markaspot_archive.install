@@ -5,8 +5,10 @@
  * Install, update and uninstall functions for the Mark‑a‑Spot Archive module.
  */
 
-use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\field\Entity\FieldConfig;
+use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\taxonomy\Entity\Vocabulary;
+use Drupal\taxonomy\TermInterface;
 
 /**
  * Implements hook_requirements().
@@ -36,7 +38,7 @@ function markaspot_archive_requirements($phase) {
 }
 
 /**
- * Adds an integer field 'field_archive_days' to the 'service_category' vocabulary.
+ * Adds the field_archive_days integer field to service category terms.
  *
  * @return bool
  *   TRUE on success, FALSE on failure.
@@ -166,5 +168,56 @@ function markaspot_archive_update_9003() {
   $config->set('anonymize_fields', $explicit)->save();
   return (string) t('Replaced legacy numeric anonymize_fields entries with explicit contact fields: @fields', [
     '@fields' => implode(', ', array_keys($explicit)),
+  ]);
+}
+
+/**
+ * Copies legacy per-category archive periods into empty term fields.
+ */
+function markaspot_archive_update_9004() {
+  $entity_type_manager = \Drupal::entityTypeManager();
+  if (
+    !$entity_type_manager->hasDefinition('taxonomy_vocabulary')
+    || !Vocabulary::load('service_category')
+    || !FieldConfig::loadByName('taxonomy_term', 'service_category', 'field_archive_days')
+  ) {
+    return t('Legacy archive periods could not be migrated because the service category vocabulary or archive period field is missing.');
+  }
+
+  $legacy = (array) \Drupal::config('markaspot_archive.settings')->get('days');
+  $term_storage = $entity_type_manager->getStorage('taxonomy_term');
+  $migrated = $kept = $unknown = 0;
+  foreach ($legacy as $tid => $value) {
+    if (!is_int($value) && !is_string($value)) {
+      continue;
+    }
+    $days = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    if ($days === FALSE) {
+      continue;
+    }
+
+    $term = is_int($tid) && $tid > 0 ? $term_storage->load($tid) : NULL;
+    if (!$term instanceof TermInterface || $term->bundle() !== 'service_category') {
+      $unknown++;
+      continue;
+    }
+    if (!$term->hasField('field_archive_days')) {
+      continue;
+    }
+    if (!$term->get('field_archive_days')->isEmpty()) {
+      $kept++;
+      continue;
+    }
+
+    $term->set('field_archive_days', $days);
+    $term->setNewRevision(FALSE);
+    $term->save();
+    $migrated++;
+  }
+
+  return t('Legacy archive periods: @migrated migrated, @kept kept, @unknown skipped for unknown category terms.', [
+    '@migrated' => $migrated,
+    '@kept' => $kept,
+    '@unknown' => $unknown,
   ]);
 }

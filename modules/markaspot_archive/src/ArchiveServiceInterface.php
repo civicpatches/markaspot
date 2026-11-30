@@ -21,7 +21,7 @@ interface ArchiveServiceInterface {
   public const ARCHIVE_ALREADY = 'already_archived';
 
   /**
-   * Result of ::archiveRequest(): the stored status is not archivable.
+   * Result of ::archiveRequest(): the request is ineligible for archiving.
    */
   public const ARCHIVE_NOT_ARCHIVABLE = 'not_archivable';
 
@@ -38,7 +38,7 @@ interface ArchiveServiceInterface {
    * @param bool $advance_rotation
    *   TRUE to persist the next category rotation index.
    * @param bool $log
-   *   TRUE to write operational notices.
+   *   TRUE to write operational notices and warnings.
    *
    * @return \Drupal\Core\Entity\EntityInterface[]
    *   Eligible service request nodes.
@@ -73,8 +73,8 @@ interface ArchiveServiceInterface {
    * Archives one service request in a single save, or not at all.
    *
    * Used by the archive queue worker. Locks the request as the catch-up
-   * does, so a concurrent staff save waits, and rechecks its stored status:
-   * only a request in an archivable status is archived. The archived status,
+   * does, so a concurrent staff save waits, and rechecks its stored status
+   * and effective retention period. The archived status,
    * the unpublishing and the anonymization of the contact fields (as
    * configured) go into one save; previous revisions, revision logs and
    * derived data follow (::anonymizeRevisions()), all in one transaction.
@@ -293,7 +293,7 @@ interface ArchiveServiceInterface {
    *   The service request node.
    *
    * @return array{days: int, source: string}
-   *   Retention days and source label.
+   *   Retention days and source label. Non-positive days disable archiving.
    */
   public function getArchiveRetention(NodeInterface $node): array;
 

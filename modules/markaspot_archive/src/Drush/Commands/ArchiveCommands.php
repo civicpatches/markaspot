@@ -133,6 +133,9 @@ final class ArchiveCommands extends DrushCommands {
         continue;
       }
       $retention = $this->archiveService->getArchiveRetention($node);
+      if ($retention['days'] <= 0) {
+        continue;
+      }
       $fields = $this->archiveService->previewAnonymizeFields(
         $node,
         $anonymize_fields
