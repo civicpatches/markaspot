@@ -305,7 +305,7 @@ final class AgentReportListValidityFixture implements ProposalValidityInterface 
   /**
    * {@inheritdoc}
    */
-  public function isValid(NodeInterface $report, int $target): bool {
+  public function isValid(NodeInterface $report, int $target, int $city): bool {
     return (int) $report->id() !== $this->staleReport;
   }
 

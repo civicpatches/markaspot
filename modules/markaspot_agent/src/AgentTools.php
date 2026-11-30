@@ -1,0 +1,238 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\markaspot_agent;
+
+use Drupal\Component\Utility\Html;
+use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\CheckState;
+use Drupal\markaspot_agent\Enum\ToolName;
+use Drupal\markaspot_agent\Enum\ToolRefusal;
+use Drupal\markaspot_agent\Record\ValueSnapshot;
+use Drupal\node\NodeInterface;
+
+/**
+ * Prepares model inputs and binds tools to a recorded attempt and check.
+ *
+ * @phpstan-type Check array{report: int, city: int, category: ?int, fingerprint: string, instruction: int}
+ * @phpstan-import-type Entry from AgentCategoryCatalog
+ */
+final class AgentTools {
+
+  /**
+   * Constructs the category capability's tools.
+   */
+  public function __construct(
+    private readonly AgentRecords $records,
+    private readonly AgentSettings $settings,
+    private readonly AgentReportVisibility $visibility,
+    private readonly AgentCategoryCatalog $catalog,
+    private readonly AgentTextMask $mask,
+  ) {}
+
+  /**
+   * Prepares a check for a request, or signals that no request may be sent.
+   *
+   * Call before reserving the first attempt and immediately before sending
+   * each request, including requests containing earlier tool results.
+   *
+   * @return array{instruction: ?string}|null
+   *   The masked work instruction when a request may proceed.
+   */
+  public function prepare(int $check): ?array {
+    $binding = $this->records->pendingToolCheck($check);
+    if ($binding === NULL) {
+      return NULL;
+    }
+    return $this->records->withReportLock($binding['report'], function () use ($check): ?array {
+      $binding = $this->records->pendingToolCheck($check);
+      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE)) {
+        return NULL;
+      }
+      $read = $this->visibility->readReport($binding['report'], $binding['city']);
+      $report = $read['report'];
+      if ($report === NULL) {
+        $reason = $read['reason'];
+        if ($reason !== NULL && CheckState::NotChecked->allowsReason($reason)) {
+          $this->records->recordCheckResult($check, CheckState::NotChecked, [], $reason);
+        }
+        return NULL;
+      }
+      if (!$this->matches($binding, $report, $read['text'])) {
+        return NULL;
+      }
+      foreach ($this->catalog->entries($report, $binding['city']) as $id => $entry) {
+        if ($this->catalog->isProposable($report, $id, $entry)) {
+          $text = $this->settings->instruction($binding['city'], ProposalStore::CATEGORY_CAPABILITY, $binding['instruction']);
+          return ['instruction' => $text === NULL ? NULL : $this->mask->outgoing($text)];
+        }
+      }
+      $this->records->recordCheckResult($check, CheckState::NotChecked, self::offices($report), Cause::NoEligibleCategory);
+      return NULL;
+    });
+  }
+
+  /**
+   * Returns an executor whose only inputs are a tool name and JSON arguments.
+   *
+   * @return \Closure(string, mixed): array<mixed>
+   *   The executor for this check and its active attempt.
+   */
+  public function bind(int $check, int $attempt): \Closure {
+    if ($this->records->pendingToolCheck($check, $attempt) === NULL) {
+      throw new \LogicException('The tool attempt does not belong to an unfinished category check.');
+    }
+    return fn (string $name, mixed $raw): array => $this->execute($check, $attempt, $name, $raw);
+  }
+
+  /**
+   * Dispatches one call and masks every text value returned to the model.
+   *
+   * @return array<mixed>
+   *   Masked tool output, or a fixed refusal code.
+   */
+  private function execute(int $check, int $attempt, string $name, mixed $raw): array {
+    ['tool' => $tool, 'refusal' => $refusal, 'category' => $category, 'outcome' => $outcome, 'reason' => $reason] =
+      AgentToolContract::validate($name, $raw);
+    if ($refusal !== NULL) {
+      return $this->refuse($attempt, $tool, $refusal);
+    }
+    $binding = $this->records->pendingToolCheck($check, $attempt);
+    if ($binding === NULL) {
+      return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+    }
+
+    if ($tool === ToolName::ReadReport || $tool === ToolName::ReadCategories) {
+      if (!$this->settings->mayWork($binding['city'])) {
+        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+      }
+      $read = $this->visibility->readReport($binding['report'], $binding['city']);
+      $report = $read['report'];
+      $text = $read['text'];
+      if ($report === NULL || $text === NULL || !$this->matches($binding, $report, $text)) {
+        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+      }
+      if ($tool === ToolName::ReadReport) {
+        $current = $binding['category'];
+        $entry = $current === NULL ? NULL : ($this->catalog->entries($report, $binding['city'], $current)[$current] ?? NULL);
+        $output = [
+          'body' => $text,
+          'created' => gmdate('c', (int) $report->getCreatedTime()),
+          'current_category' => $entry['name'] ?? NULL,
+        ];
+      }
+      else {
+        $output = ['categories' => $this->tree($report, $this->catalog->entries($report, $binding['city']))];
+      }
+      $this->records->recordToolCall($attempt, $tool);
+      return $this->mask->payload($output);
+    }
+
+    $sentence = $reason === NULL ? NULL : $this->mask->sentence($reason);
+    if ($sentence === NULL) {
+      return $this->refuse($attempt, $tool, ToolRefusal::UnexpectedInput);
+    }
+    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $outcome, $sentence): array {
+      $binding = $this->records->pendingToolCheck($check, $attempt);
+      if ($binding === NULL || !$this->settings->mayWork($binding['city'], lock: TRUE)) {
+        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+      }
+      $read = $this->visibility->readReport($binding['report'], $binding['city']);
+      $report = $read['report'];
+      if ($report === NULL || !$this->matches($binding, $report, $read['text'])) {
+        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+      }
+
+      $offices = self::offices($report);
+      if ($tool === ToolName::ProposeCategory && $category !== NULL) {
+        $target = $this->catalog->entries($report, $binding['city'], $category)[$category] ?? NULL;
+        if ($target === NULL || !$this->catalog->isProposable($report, $category, $target)) {
+          return $this->refuse($attempt, $tool, ToolRefusal::IneligibleCategory);
+        }
+        $term = $report->hasField('field_category') ? $report->get('field_category')->entity : NULL;
+        if ($binding['category'] !== NULL && $term === NULL) {
+          return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+        }
+        $source = $binding['category'] === NULL ? NULL
+          : new ValueSnapshot($binding['category'], (string) $term?->label());
+        $recorded = $this->records->openProposal($check, $source, new ValueSnapshot($category, $target['name']), $offices, $sentence) !== NULL;
+      }
+      else {
+        $recorded = $outcome !== NULL && $this->records->recordCheckResult($check, $outcome, $offices, sentence: $sentence);
+      }
+      if (!$recorded) {
+        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+      }
+      $this->records->recordToolCall($attempt, $tool);
+      return ['recorded' => TRUE];
+    });
+  }
+
+  /**
+   * Checks the category and text against what the check originally saw.
+   *
+   * @param Check $binding
+   *   The check's original inputs.
+   * @param \Drupal\node\NodeInterface $report
+   *   The freshly loaded default report.
+   * @param string|null $text
+   *   The original body read with anonymous access.
+   */
+  private function matches(array $binding, NodeInterface $report, ?string $text): bool {
+    return $text !== NULL && hash('sha256', $text) === $binding['fingerprint']
+      && AgentCategoryCatalog::current($report) === $binding['category'];
+  }
+
+  /**
+   * Projects the published tree using parent IDs for the public nodes.
+   *
+   * @param \Drupal\node\NodeInterface $report
+   *   The report being checked.
+   * @param array<int, Entry> $entries
+   *   The city's published categories.
+   *
+   * @return list<array{category_id: int, parent_ids: list<int>, name: string, description: ?string, office: ?string, current: bool, proposable: bool}>
+   *   The available category information and its two selection markers.
+   */
+  private function tree(NodeInterface $report, array $entries): array {
+    $current = AgentCategoryCatalog::current($report);
+    $tree = [];
+    foreach ($entries as $id => $entry) {
+      $tree[] = [
+        'category_id' => $id,
+        'parent_ids' => array_values(array_filter($entry['parents'], static fn (int $parent): bool => isset($entries[$parent]))),
+        'name' => $entry['name'],
+        'description' => $entry['description'] === NULL ? NULL : trim(Html::decodeEntities(strip_tags($entry['description']))),
+        'office' => $entry['office_name'],
+        'current' => $current === $id,
+        'proposable' => $this->catalog->isProposable($report, $id, $entry),
+      ];
+    }
+    return $tree;
+  }
+
+  /**
+   * Records a refusal without retaining or returning any supplied argument.
+   *
+   * @return array{refusal: string}
+   *   The fixed model-facing refusal code.
+   */
+  private function refuse(int $attempt, ToolName $tool, ToolRefusal $refusal): array {
+    $this->records->recordToolCall($attempt, $tool, $refusal);
+    return ['refusal' => $this->mask->outgoing($refusal->value)];
+  }
+
+  /**
+   * Gets the report's current offices for the event, in field order.
+   *
+   * @return list<int>
+   *   The assigned office IDs.
+   */
+  private static function offices(NodeInterface $report): array {
+    return $report->hasField('field_organisation')
+      ? array_map('intval', array_column($report->get('field_organisation')->getValue(), 'target_id'))
+      : [];
+  }
+
+}

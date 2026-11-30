@@ -4,17 +4,12 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_agent;
 
-use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\KeyValueStore\KeyValueFactoryInterface;
 use Drupal\Core\KeyValueStore\KeyValueStoreInterface;
-use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\ModelIdentity;
-use Drupal\markaspot_group\Service\CategoryRouting;
-use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\node\NodeInterface;
-use Drupal\taxonomy\TermInterface;
 
 /**
  * Captures check inputs and the participation of each publication.
@@ -39,10 +34,8 @@ final class AgentCheckSave {
    */
   public function __construct(
     KeyValueFactoryInterface $keyValue,
-    private readonly EntityTypeManagerInterface $entities,
-    private readonly JurisdictionHierarchyResolverInterface $hierarchy,
     private readonly AgentRecords $records,
-    private readonly CategoryRouting $routing,
+    private readonly AgentCategoryCatalog $catalog,
   ) {
     $this->publications = $keyValue->get(self::PUBLICATION_COLLECTION);
   }
@@ -95,38 +88,8 @@ final class AgentCheckSave {
       (int) $report->id(), $city, $capability, $trigger, $category, $status ?: NULL,
       (int) $report->getRevisionId(), $text === NULL ? self::UNREAD_TEXT : hash('sha256', $text),
       self::PROMPT_VERSION, $this->records->latestInstructionVersion($city, $capability, lock: TRUE),
-      $this->catalogVersion($report, $city), $model, $offices, instructionBound: TRUE,
+      hash('sha256', json_encode($this->catalog->entries($report, $city), JSON_THROW_ON_ERROR)), $model, $offices, instructionBound: TRUE,
     );
-  }
-
-  /**
-   * Fingerprints the root city's published category tree and selection.
-   */
-  private function catalogVersion(NodeInterface $report, int $city): string {
-    $terms = $this->entities->getStorage('taxonomy_term')->loadByProperties([
-      'vid' => 'service_category',
-      'status' => 1,
-      'field_jurisdiction' => $city,
-    ]);
-    $allowed = $this->hierarchy->getAllowedCategoryIds($city);
-    ksort($terms, SORT_NUMERIC);
-    $tree = [];
-    foreach ($terms as $id => $term) {
-      if ($term instanceof TermInterface) {
-        $officeId = $this->routing->forCategory($report, (int) $id)['category_organisation'];
-        $office = $officeId === NULL ? NULL : $this->entities->getStorage('group')->load($officeId);
-        $tree[$id] = [
-          'allowed' => $allowed === NULL || in_array((int) $id, $allowed, TRUE),
-          'parents' => array_column($term->get('parent')->getValue(), 'target_id'),
-          'weight' => $term->getWeight(),
-          'name' => $term->getName(),
-          'description' => $term->getDescription(),
-          'office' => $officeId,
-          'office_name' => $office instanceof GroupInterface ? $office->label() : NULL,
-        ];
-      }
-    }
-    return hash('sha256', json_encode($tree, JSON_THROW_ON_ERROR));
   }
 
 }

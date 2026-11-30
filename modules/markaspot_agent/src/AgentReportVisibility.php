@@ -111,6 +111,17 @@ final class AgentReportVisibility {
    *   The city, failure reason, and text when processing can read it.
    */
   public function readText(int $report, int $city): array {
+    $result = $this->readReport($report, $city);
+    return ['city' => $result['city'], 'reason' => $result['reason'], 'text' => $result['text']];
+  }
+
+  /**
+   * Returns the same fresh report used for the anonymous body read.
+   *
+   * @return array{city: ?int, reason: ?\Drupal\markaspot_agent\Enum\Cause, text: ?string, report: ?\Drupal\node\NodeInterface}
+   *   The report and text when accessible, or a visibility or status cause.
+   */
+  public function readReport(int $report, int $city): array {
     $result = $this->inspect([$report], $city)[$report];
     $reason = $result['reason'];
     $node = $result['report'];
@@ -135,7 +146,12 @@ final class AgentReportVisibility {
         }
       }
     }
-    return ['city' => $result['city'], 'reason' => $reason, 'text' => $text];
+    return [
+      'city' => $result['city'],
+      'reason' => $reason,
+      'text' => $text,
+      'report' => $reason === NULL ? $node : NULL,
+    ];
   }
 
   /**

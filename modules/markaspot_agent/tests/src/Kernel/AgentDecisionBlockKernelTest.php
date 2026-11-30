@@ -131,6 +131,7 @@ final class AgentDecisionBlockKernelTest extends AgentRecordTestBase {
     $this->assertSame($oldRevision, (int) $row['source_revision']);
     $this->assertSame('Paving at capture', $row['source_category_name']);
     $this->assertSame('Trees at capture', $row['proposed_category_name']);
+    $this->assertNull($row['reasoning']);
     $this->assertSame('Third category at save', $row['chosen_category_name']);
     $this->assertSame('set_manually', $row['end_kind']);
     $this->assertSame(1700000000, (int) $row['ended_at']);

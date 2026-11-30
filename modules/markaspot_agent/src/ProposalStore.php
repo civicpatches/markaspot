@@ -80,6 +80,14 @@ final class ProposalStore {
   }
 
   /**
+   * Checks for a reason that can outlive its originating check.
+   */
+  public function hasStoredReason(int $report): bool {
+    return $this->database->select('markaspot_agent_proposal', 'proposal')->fields('proposal', ['id'])
+      ->condition('nid', $report)->isNotNull('reasoning')->range(0, 1)->execute()->fetchField() !== FALSE;
+  }
+
+  /**
    * Finds open proposals recorded for the addressed root.
    *
    * @param int $root
@@ -89,22 +97,30 @@ final class ProposalStore {
    * @param list<int|string>|null $reportIds
    *   The requested report IDs, or NULL for the whole root.
    *
-   * @return array<int, int>
-   *   Proposed category IDs keyed by report ID.
+   * @return array<int, array{target: int, source: ?int, fingerprint: ?string}>
+   *   Open proposal inputs keyed by report ID.
    */
-  public function openTargets(int $root, string $capability, ?array $reportIds = NULL): array {
+  public function openInputs(int $root, string $capability, ?array $reportIds = NULL): array {
     if ($reportIds === []) {
       return [];
     }
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
-      ->fields('proposal', ['nid', 'proposed_category'])
+      ->fields('proposal', ['nid', 'proposed_category', 'source_category', 'text_fingerprint'])
       ->condition('root_jurisdiction', $root)
       ->condition('capability', $capability)
       ->condition('open_slot', 1);
     if ($reportIds !== NULL) {
       $query->condition('nid', $reportIds, 'IN');
     }
-    return array_map('intval', $query->execute()->fetchAllKeyed());
+    $inputs = [];
+    foreach ($query->execute() as $row) {
+      $inputs[(int) $row->nid] = [
+        'target' => (int) $row->proposed_category,
+        'source' => $row->source_category === NULL ? NULL : (int) $row->source_category,
+        'fingerprint' => $row->text_fingerprint,
+      ];
+    }
+    return $inputs;
   }
 
   /**

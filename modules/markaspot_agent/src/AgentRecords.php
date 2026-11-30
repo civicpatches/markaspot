@@ -96,6 +96,60 @@ final class AgentRecords {
   }
 
   /**
+   * Reads the pending category check and optionally verifies its live attempt.
+   *
+   * @return array{report: int, city: int, category: ?int, fingerprint: string, instruction: int}|null
+   *   The exact bindings used by the category tools.
+   */
+  public function pendingToolCheck(int $check, ?int $attempt = NULL): ?array {
+    $query = $this->database->select('markaspot_agent_check', 'c');
+    if ($attempt !== NULL) {
+      $alias = $query->innerJoin('markaspot_agent_attempt', 'a', 'a.check_id = c.id');
+      $query->condition("$alias.id", $attempt)->isNull("$alias.ended_at");
+    }
+    $row = $query->fields('c', ['nid', 'root_jurisdiction', 'seen_category', 'text_fingerprint', 'instruction_version'])
+      ->condition('c.id', $check)->condition('c.pending_slot', 1)
+      ->condition('c.capability', ProposalStore::CATEGORY_CAPABILITY)->execute()->fetchAssoc();
+    return $row === FALSE ? NULL : [
+      'report' => (int) $row['nid'],
+      'city' => (int) $row['root_jurisdiction'],
+      'category' => isset($row['seen_category']) ? (int) $row['seen_category'] : NULL,
+      'fingerprint' => $row['text_fingerprint'],
+      'instruction' => (int) $row['instruction_version'],
+    ];
+  }
+
+  /**
+   * Runs a result decision under the same report lock used for product saves.
+   *
+   * @param int $report
+   *   The report ID read from the check.
+   * @param callable(): T $write
+   *   The fresh validation and write to perform while locked.
+   *
+   * @return T
+   *   The outcome of the callback.
+   *
+   * @template T
+   */
+  public function withReportLock(int $report, callable $write): mixed {
+    return $this->atomic(function () use ($report, $write) {
+      $this->lockReport($report);
+      return $write();
+    });
+  }
+
+  /**
+   * Clears all model sentences when a report's text basis is no longer valid.
+   */
+  public function clearResultText(int $report): void {
+    $this->database->update('markaspot_agent_check')->fields(['result_sentence' => NULL])
+      ->condition('nid', $report)->isNotNull('result_sentence')->execute();
+    $this->database->update('markaspot_agent_proposal')->fields(['reasoning' => NULL])
+      ->condition('nid', $report)->isNotNull('reasoning')->execute();
+  }
+
+  /**
    * Reuses the same unfinished input or atomically supersedes and replaces it.
    *
    * @param \Drupal\markaspot_agent\Record\CheckInput $input

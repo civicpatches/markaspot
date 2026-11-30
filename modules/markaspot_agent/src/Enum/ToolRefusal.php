@@ -14,6 +14,7 @@ enum ToolRefusal: string {
   case IneligibleCategory = 'ineligible_category';
   case ReasoningTooLong = 'reasoning_too_long';
   case InvalidResult = 'invalid_result';
+  case CheckUnavailable = 'check_unavailable';
   case RunLock = 'run_lock';
 
 }

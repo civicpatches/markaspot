@@ -159,6 +159,9 @@ abstract class AgentReportListTestBase extends AgentReportTestBase {
     }
     $this->officeA = $this->group('org', 'Office A', $this->city);
     $this->officeB = $this->group('org', 'Office B', $this->city);
+    if (static::START_AGENT) {
+      $this->officeA->set('field_service_categories', $this->target->id())->save();
+    }
     $this->moderatorA = $this->staff('office-a-moderator', 'moderator', $this->officeA);
     $this->moderatorB = $this->staff('office-b-moderator', 'moderator', $this->officeB);
     $this->contractor = $this->staff('office-a-contractor', 'contractor', $this->officeA);

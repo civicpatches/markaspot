@@ -62,17 +62,20 @@ final class ReportProposalEligibility {
     if (!$this->canAddressRoot($root, $account)) {
       return [];
     }
-    $targets = $this->proposals->openTargets($root, $capability, $ids);
+    $inputs = $this->proposals->openInputs($root, $capability, $ids);
     $eligible = [];
-    foreach ($this->visibility->assessProposals(array_keys($targets), $root) as $id => $decision) {
+    foreach ($this->visibility->assessProposals(array_keys($inputs), $root) as $id => $decision) {
       $report = $decision['report'];
-      $target = $targets[$id];
+      $input = $inputs[$id];
       if ($report !== NULL
         && $report->access('update', $account)
         && $report->hasField('field_category')
         && $report->get('field_category')->access('edit', $account)
-        && $this->validity->isValid($report, $target)) {
-        $eligible[$id] = ['report' => $report, 'target' => $target];
+        && $input['source'] === AgentCategoryCatalog::current($report)
+        && $this->visibility->canViewBody($report)
+        && $input['fingerprint'] === hash('sha256', AgentReportVisibility::bodyText($report))
+        && $this->validity->isValid($report, $input['target'], $root)) {
+        $eligible[$id] = ['report' => $report, 'target' => $input['target']];
       }
     }
     return $eligible;

@@ -96,8 +96,8 @@ final class AgentSettings {
   /**
    * Checks fresh permission to send. Budget is reserved separately.
    */
-  public function mayWork(int $city): bool {
-    $status = $this->evaluate($city);
+  public function mayWork(int $city, bool $lock = FALSE): bool {
+    $status = $this->evaluate($city, $lock ? $this->city($city, lock: TRUE) : NULL);
     return $status['state']->participates()
       && $status['tested']
       && !$status['paused']

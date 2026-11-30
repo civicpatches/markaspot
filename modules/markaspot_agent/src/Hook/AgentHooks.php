@@ -104,11 +104,12 @@ final class AgentHooks {
           $before = $this->categorySnapshot($category, $proposal['source_category_name']);
           $decision = $this->categoryActor($original, $proposal['city'], $this->offices($original));
         }
-        if (!$hasWork) {
+        if (!$hasWork && $check === NULL) {
           $marked = $this->checkSave->publicationCity($nid) !== NULL;
           $unpublication = $marked && !$submitted->isPublished();
           $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
-          if (!$unpublication && (!$mayTrigger || !$this->settings->hasEnabledCity())) {
+          if (!$unpublication && (!$mayTrigger || !$this->settings->hasEnabledCity())
+              && !$this->proposals->hasStoredReason($nid)) {
             return;
           }
         }
@@ -232,8 +233,9 @@ final class AgentHooks {
     }
     $capability = ProposalStore::CATEGORY_CAPABILITY;
     $check = $original === NULL ? NULL : $this->records->latestCheckForSave($nid, $capability);
-    $hasWork = $update['proposal'] !== NULL || ($check !== NULL && !$check['superseded']);
-    if (($original === NULL && !$published) || (!$hasWork && !$this->settings->hasEnabledCity())) {
+    $hasPrior = $original !== NULL
+      && ($update['proposal'] !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid));
+    if (($original === NULL && !$published) || (!$hasPrior && !$this->settings->hasEnabledCity())) {
       return;
     }
     $category = $this->category($report);
@@ -241,6 +243,8 @@ final class AgentHooks {
     $categoryChanged = $original !== NULL && $previousCategory !== $category;
     $publication = $published && !$wasPublished;
     $mayTrigger = $published && ($publication || $publicationCity !== NULL);
+    // A category decision can be settled without a new visibility lookup
+    // when this publication cannot trigger another check.
     $scope = $categoryChanged && !$mayTrigger
       ? ['city' => NULL, 'reason' => NULL, 'body_denied' => FALSE]
       : $this->visibility->assessSavedReport($report);
@@ -250,7 +254,7 @@ final class AgentHooks {
     $markedHere = $publicationCity !== NULL && $publicationCity === $city;
     $lostVisibility = $scope['reason'] !== NULL
       && ($update['visible'] || ($markedHere && ($check['reason'] ?? NULL) !== Cause::NotPublic->value));
-    $model = $city !== NULL && $published && ($publication || $markedHere || $hasWork)
+    $model = $city !== NULL && $published && ($mayTrigger || $hasPrior)
       ? $this->settings->checkCreationModel($city) : NULL;
     if ($publication) {
       if ($model !== NULL) {
@@ -262,8 +266,8 @@ final class AgentHooks {
     }
     $text = NULL;
     $textChanged = FALSE;
-    if ($published && !$closed && $scope['reason'] === NULL) {
-      if ($wasPublished && $original !== NULL && ((!$categoryChanged && $hasWork) || ($markedHere && $model !== NULL))
+    if ($published && $city !== NULL && $scope['reason'] === NULL) {
+      if ($wasPublished && $original !== NULL && ($hasPrior || ($markedHere && $model !== NULL))
           && $this->visibility->canViewBody($original)) {
         $text = AgentReportVisibility::bodyText($report);
         $textChanged = AgentReportVisibility::bodyText($original) !== $text;
@@ -278,6 +282,10 @@ final class AgentHooks {
       default => NULL,
     };
     $notPublic = $publication && $scope['body_denied'];
+    // Inaccessible text cannot establish that an earlier sentence is current.
+    if ($hasPrior && ($textChanged || $text === NULL)) {
+      $this->records->clearResultText($nid);
+    }
     $officesBefore = $original === NULL ? [] : $this->offices($original);
     $officesAfter = $this->offices($report);
     $input = $model !== NULL && $city !== NULL && $trigger !== NULL && !$closed && ($text !== NULL || $notPublic)

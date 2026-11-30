@@ -14,6 +14,6 @@ interface ProposalValidityInterface {
   /**
    * Returns whether the proposed category is still valid for the report.
    */
-  public function isValid(NodeInterface $report, int $target): bool;
+  public function isValid(NodeInterface $report, int $target, int $city): bool;
 
 }
