@@ -28,6 +28,21 @@ final readonly class ModelIdentity {
   }
 
   /**
+   * Returns a resolved target only if it is safe to store in an audit record.
+   */
+  public static function fromTarget(?array $target): ?self {
+    if (!isset($target['model'], $target['host'])) {
+      return NULL;
+    }
+    try {
+      return new self($target['provider'], $target['model'], $target['host'], $target['api_version']);
+    }
+    catch (\InvalidArgumentException) {
+      return NULL;
+    }
+  }
+
+  /**
    * Returns the columns shared by check, proposal and event records.
    *
    * @return array{provider: string, model: string, host: string, api_version: ?string}

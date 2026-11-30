@@ -56,6 +56,13 @@ final class AgentBudget {
   }
 
   /**
+   * Converts a timestamp to the installation's budget day and time.
+   */
+  public static function localTime(ConfigFactoryInterface $config, int $now): \DateTimeImmutable {
+    return (new \DateTimeImmutable('@' . $now))->setTimezone(new \DateTimeZone(self::timezone($config)));
+  }
+
+  /**
    * Commits one full reservation before a request can be sent.
    *
    * The city lock serializes reservations and changes to the operator limit.
@@ -75,7 +82,7 @@ final class AgentBudget {
         return new AgentRequestException(AttemptError::Stopped);
       }
       $now = $this->time->getCurrentTime();
-      $local = (new \DateTimeImmutable('@' . $now))->setTimezone(new \DateTimeZone(self::timezone($this->config)));
+      $local = self::localTime($this->config, $now);
       $day = $local->format('Y-m-d');
       $tomorrow = $local->modify('tomorrow')->getTimestamp();
       $key = ['gid' => $city, 'day' => $day];

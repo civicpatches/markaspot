@@ -151,6 +151,63 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
   }
 
   /**
+   * Contradictory, zero and incomplete usage cannot refund a sent request.
+   */
+  public function testInconsistentUsageKeepsFullCharge(): void {
+    $city = (int) $this->city->id();
+    $this->settings->setDayLimit($city, 50_000);
+    $this->settings->enterCombination($city, new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
+    $check = $this->waitingCheck();
+
+    $invalid = [
+      ['total_tokens' => 0, 'prompt_tokens' => 20, 'completion_tokens' => 3],
+      ['total_tokens' => -1, 'prompt_tokens' => 20, 'completion_tokens' => 3],
+      ['total_tokens' => 3, 'prompt_tokens' => 0, 'completion_tokens' => 3],
+      ['total_tokens' => 23, 'prompt_tokens' => 20],
+      ['total_tokens' => 23, 'completion_tokens' => 3],
+      ['total_tokens' => 23],
+    ];
+    foreach ($invalid as $index => $usage) {
+      $this->usage = $usage;
+      $this->send($check);
+      $this->assertSame([($index + 1) * 6_000], array_values($this->dayCharges()));
+    }
+    $this->assertCount(count($invalid), $this->outgoing);
+  }
+
+  /**
+   * Neither limit changes nor re-enablement may undercut a reservation.
+   */
+  public function testLimitChangesRespectTheCurrentBalance(): void {
+    $city = (int) $this->city->id();
+    $budget = $this->container->get(AgentBudget::class);
+    $charged = $budget->reserve($city);
+    $budget->settle($charged, 100);
+    $reserved = $budget->reserve($city);
+    $this->assertRejectedLimit(fn () => $this->settings->setDayLimit($city, 6_099));
+    $this->assertTrue($this->settings->setDayLimit($city, 6_100));
+    $this->assertTrue($this->settings->disable($city));
+    $this->assertRejectedLimit(fn () => $this->settings->enable($city, 6_099));
+    $this->assertSame(CityState::Disabled, $this->settings->cityState($city)['state']);
+    $budget->release($reserved);
+    $this->assertTrue($this->settings->enable($city, 100));
+    $this->assertSame([100], array_values($this->dayCharges()));
+  }
+
+  /**
+   * Asserts the operator limit validation reports the balance conflict.
+   */
+  private function assertRejectedLimit(callable $change): void {
+    try {
+      $change();
+      $this->fail('The limit would undercut the current balance.');
+    }
+    catch (\DomainException $exception) {
+      $this->assertSame('The day limit is below the current charged and reserved balance.', $exception->getMessage());
+    }
+  }
+
+  /**
    * Checks the retry timestamp is local midnight and transport stays closed.
    */
   private function assertDailyLimit(callable $request, int $retryAt): void {

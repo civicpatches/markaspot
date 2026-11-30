@@ -114,6 +114,7 @@ abstract class AgentReportTestBase extends KernelTestBase {
       'markaspot_agent_install', 'markaspot_agent_city', 'markaspot_agent_instruction',
       'markaspot_agent_proposal', 'markaspot_agent_event', 'markaspot_agent_decision_block',
       'markaspot_agent_check', 'markaspot_agent_attempt', 'markaspot_agent_tool_call',
+      'markaspot_agent_budget_day', 'markaspot_agent_reservation',
     ]);
     markaspot_agent_install();
     $this->records = $this->container->get(AgentRecords::class);

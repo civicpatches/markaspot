@@ -73,7 +73,7 @@ final class AgentDestinationGate {
     }
     $city = $binding['city'];
     try {
-      $expected = $this->preflight($city, $messages, $probe, $path);
+      $this->preflight($city, $messages, $probe, $path);
       $reservation = $this->budget->reserve($city, $path);
     }
     catch (AgentRequestException $exception) {
@@ -82,7 +82,6 @@ final class AgentDestinationGate {
     }
 
     try {
-      $this->records->recordRequestModel($check, $expected);
       // Re-read report permissions, visibility and all reused tool results
       // after obtaining the reservation and directly before transmission.
       if ($this->tools->prepare($check, $earlierReads, $probe) === NULL) {
@@ -98,27 +97,66 @@ final class AgentDestinationGate {
       throw $exception;
     }
 
+    $admitted = FALSE;
     try {
-      $result = $this->client->chatWithTools($messages, $tools, [
-        'expect_target' => $expected->fields(),
-        'max_tokens' => AgentRequestBound::ANSWER_LIMIT,
-        'timeout' => min($timeout, AgentRequestBound::REQUEST_TIMEOUT),
-      ]);
+      // Only the installation row is locked during I/O. Report preparation
+      // has committed, and a replacement registration cannot overtake send.
+      $admission = $this->database->startTransaction();
+      try {
+        ['model' => $expected, 'paused' => $paused, 'disruption' => $disruption] = $this->settings->requestInstallation(lock: TRUE);
+        $error = $this->settings->localRequestError($city);
+        if ($error !== NULL) {
+          throw new AgentRequestException($error);
+        }
+        if ($expected === NULL || $paused) {
+          throw new AgentRequestException(AttemptError::Paused);
+        }
+        if (!$probe && $disruption !== NULL) {
+          throw new AgentRequestException($disruption);
+        }
+        $admitted = TRUE;
+        $result = $this->client->chatWithTools($messages, $tools, [
+          'expect_target' => $expected->fields(),
+          'max_tokens' => AgentRequestBound::ANSWER_LIMIT,
+          'timeout' => min($timeout, AgentRequestBound::REQUEST_TIMEOUT),
+        ]);
+      }
+      finally {
+        $admission->commitOrRelease();
+      }
+    }
+    catch (AgentRequestException $exception) {
+      $this->budget->release($reservation);
+      $this->applyOutcome($check, $exception, $probe);
+      throw $exception;
     }
     catch (ToolChatException $exception) {
       $failure = $this->handleFailure($city, $expected, $reservation, $exception, $path);
+      if ($failure->sent) {
+        $this->records->recordRequestModel($check, $expected);
+      }
       $this->applyOutcome($check, $failure, $probe);
       throw $failure;
     }
+    catch (\Throwable $exception) {
+      if ($admitted) {
+        $this->budget->settle($reservation, NULL);
+      }
+      else {
+        $this->budget->release($reservation);
+      }
+      throw $exception;
+    }
     $this->budget->settle($reservation, self::reportedUsage($result['usage'] ?? NULL));
+    $this->records->recordRequestModel($check, $expected);
     $this->settings->recordProviderHealth($city, $expected, NULL, $path);
     return $result;
   }
 
   /**
-   * Resolves the target without sending and returns the tested combination.
+   * Checks the resolved target against the tested combination without sending.
    */
-  private function preflight(int $city, array $messages, bool $probe, SystemPath $path): ModelIdentity {
+  private function preflight(int $city, array $messages, bool $probe, SystemPath $path): void {
     $local = $this->settings->localRequestError($city);
     if ($local !== NULL) {
       throw new AgentRequestException($local);
@@ -138,9 +176,7 @@ final class AgentDestinationGate {
       throw new AgentRequestException(AttemptError::UnsupportedProvider);
     }
     if ($registered === NULL || !$registered->matches($target)) {
-      $observed = ($target['model'] !== NULL && $target['host'] !== NULL)
-        ? new ModelIdentity($target['provider'], $target['model'], $target['host'], $target['api_version'])
-        : $registered;
+      $observed = ModelIdentity::fromTarget($target) ?? $registered;
       if ($observed !== NULL) {
         $this->settings->pause($city, $registered, $observed, $path);
       }
@@ -152,7 +188,6 @@ final class AgentDestinationGate {
     if ($disruption !== NULL && !$probe) {
       throw new AgentRequestException($disruption);
     }
-    return $registered;
   }
 
   /**
@@ -201,18 +236,17 @@ final class AgentDestinationGate {
   }
 
   /**
-   * Uses a reported total or both components. A partial count is unknown.
+   * Accepts usage only when it accounts for both parts of a real request.
    */
   private static function reportedUsage(?array $usage): ?int {
     $total = $usage['total_tokens'] ?? NULL;
-    if (is_int($total) && $total >= 0) {
-      return $total;
-    }
     $prompt = $usage['prompt_tokens'] ?? NULL;
     $completion = $usage['completion_tokens'] ?? NULL;
-    return is_int($prompt) && $prompt >= 0 && is_int($completion) && $completion >= 0 && $prompt <= PHP_INT_MAX - $completion
-      ? $prompt + $completion
-      : NULL;
+    if (!is_int($prompt) || $prompt < 1 || !is_int($completion) || $completion < 0 || $prompt > PHP_INT_MAX - $completion) {
+      return NULL;
+    }
+    $parts = $prompt + $completion;
+    return $total === NULL ? $parts : (is_int($total) && $total >= $parts ? $total : NULL);
   }
 
 }

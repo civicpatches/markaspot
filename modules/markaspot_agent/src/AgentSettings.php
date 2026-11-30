@@ -92,11 +92,7 @@ final class AgentSettings {
     if (!$status['state']->participates()) {
       return NULL;
     }
-    $target = $status['target'];
-    if ($target === NULL || $target['model'] === NULL || $target['host'] === NULL) {
-      return $this->registeredModel($this->installation());
-    }
-    return new ModelIdentity($target['provider'], $target['model'], $target['host'], $target['api_version']);
+    return ModelIdentity::fromTarget($status['target']) ?? $this->registeredModel($this->installation());
   }
 
   /**
@@ -153,6 +149,7 @@ final class AgentSettings {
       }
       $existing = $this->city($city, lock: TRUE);
       $now = $this->time->getCurrentTime();
+      $this->requireDayBalance($city, $dayLimit, $now);
       $this->database->merge('markaspot_agent_city')->key('gid', $city)->fields([
         'enabled' => 1,
         'day_limit' => $dayLimit,
@@ -198,9 +195,11 @@ final class AgentSettings {
       if ((int) $row['day_limit'] === $dayLimit) {
         return FALSE;
       }
+      $now = $this->time->getCurrentTime();
+      $this->requireDayBalance($city, $dayLimit, $now);
       $this->database->update('markaspot_agent_city')->fields(['day_limit' => $dayLimit])
         ->condition('gid', $city)->execute();
-      $this->numericEvent(EventKind::DailyLimitChanged, $this->operator(), $city, (int) $row['day_limit'], $dayLimit, $this->time->getCurrentTime());
+      $this->numericEvent(EventKind::DailyLimitChanged, $this->operator(), $city, (int) $row['day_limit'], $dayLimit, $now);
       return TRUE;
     });
   }
@@ -265,8 +264,11 @@ final class AgentSettings {
    * @return array{model: ?\Drupal\markaspot_agent\Record\ModelIdentity, paused: bool, disruption: ?\Drupal\markaspot_agent\Enum\AttemptError}
    *   A fresh snapshot of the operator and provider state.
    */
-  public function requestInstallation(): array {
-    $install = $this->installation();
+  public function requestInstallation(bool $lock = FALSE): array {
+    if ($lock && !$this->database->inTransaction()) {
+      throw new \LogicException('Installation admission requires a transaction.');
+    }
+    $install = $this->installation($lock);
     return [
       'model' => $this->registeredModel($install),
       'paused' => isset($install['paused_since']),
@@ -528,11 +530,7 @@ final class AgentSettings {
    * Locks the singleton before reading or changing which city is enabled.
    */
   private function lockInstallation(): void {
-    $id = $this->database->select('markaspot_agent_install', 'i')->fields('i', ['id'])
-      ->condition('id', self::INSTALLATION)->forUpdate()->execute()->fetchField();
-    if ($id === FALSE) {
-      throw new \LogicException('The agent installation row is missing.');
-    }
+    $this->installation(lock: TRUE);
   }
 
   /**
@@ -554,9 +552,16 @@ final class AgentSettings {
    * @return array<string, mixed>
    *   The installation row, or an empty array.
    */
-  private function installation(): array {
-    return $this->database->select('markaspot_agent_install', 'i')
-      ->fields('i')->condition('id', self::INSTALLATION)->execute()->fetchAssoc() ?: [];
+  private function installation(bool $lock = FALSE): array {
+    $query = $this->database->select('markaspot_agent_install', 'i')->fields('i')->condition('id', self::INSTALLATION);
+    if ($lock) {
+      $query->forUpdate();
+    }
+    $row = $query->execute()->fetchAssoc();
+    if ($lock && $row === FALSE) {
+      throw new \LogicException('The agent installation row is missing.');
+    }
+    return $row ?: [];
   }
 
   /**
@@ -574,6 +579,19 @@ final class AgentSettings {
   private function validateLimit(int $limit): void {
     if ($limit <= 0 || $limit > 2147483647) {
       throw new \InvalidArgumentException('The day limit must be a positive integer up to 2147483647.');
+    }
+  }
+
+  /**
+   * Rejects a limit below today's settled charges and outstanding reserves.
+   */
+  private function requireDayBalance(int $city, int $limit, int $now): void {
+    // Both limit changes and new reservations hold the city row first.
+    $day = AgentBudget::localTime($this->config, $now)->format('Y-m-d');
+    $balance = $this->database->select('markaspot_agent_budget_day', 'b')->fields('b', ['tokens'])
+      ->condition('gid', $city)->condition('day', $day)->forUpdate()->execute()->fetchField();
+    if ((int) $balance > $limit) {
+      throw new \DomainException('The day limit is below the current charged and reserved balance.');
     }
   }
 

@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
+use Drupal\Core\Access\AccessResult;
+use Drupal\Core\Field\FieldDefinitionInterface;
+use Drupal\Core\Hook\Attribute\Hook;
+use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Event\AgentInstallationSignal;
@@ -19,6 +23,11 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentDestinationGateKernelTest extends AgentRequestTestBase {
+
+  /**
+   * Runs after request preparation has verified the original combination.
+   */
+  private ?\Closure $duringBodyAccess = NULL;
 
   /**
    * Every target field pauses before Stage 1 is called and wakes after entry.
@@ -90,6 +99,63 @@ final class AgentDestinationGateKernelTest extends AgentRequestTestBase {
     $this->assertCount(1, $this->requestEvents('paused'));
     $charged = $this->database->select('markaspot_agent_budget_day', 'b')->fields('b', ['tokens'])->execute()->fetchField();
     $this->assertSame(0, (int) $charged);
+  }
+
+  /**
+   * Final admission uses a replacement registration without provider drift.
+   */
+  public function testRegistrationReplacedAfterPreflight(): void {
+    $city = (int) $this->city->id();
+    $this->settings->enterCombination($city, new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
+    $check = $this->waitingCheck();
+    $replacement = new ModelIdentity('openai', 'replacement-model', 'save-fixture.invalid');
+    $this->duringBodyAccess = fn () => $this->settings->enterCombination($city, $replacement);
+
+    $this->assertRequestError($check, AttemptError::Paused);
+    $this->assertNull($this->duringBodyAccess);
+    $this->assertSame([$replacement->fields()], array_column($this->calls, 'expect_target'));
+    $this->assertSame([], $this->outgoing);
+    $this->assertSame('waiting', $this->checks()[0]['state']);
+    $this->assertSame(CityState::Paused, $this->settings->cityState($city)['state']);
+    $this->assertCount(1, $this->requestEvents('paused'));
+  }
+
+  /**
+   * An unsafe observed identity still records one pause using safe fields.
+   */
+  public function testUnrepresentableTargetPausesAndNewChecksWait(): void {
+    $city = (int) $this->city->id();
+    $registered = new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid');
+    $this->settings->enterCombination($city, $registered);
+    $check = $this->waitingCheck();
+    $signals = [];
+    $this->container->get('event_dispatcher')->addListener(AgentInstallationSignal::class, static function (AgentInstallationSignal $signal) use (&$signals): void {
+      $signals[] = $signal->error;
+    });
+    $this->config('markaspot_ai.settings')->set('providers.openai.chat_model', 'unsafe model')->save();
+
+    $this->assertRequestError($check, AttemptError::Paused);
+    $this->assertRequestError($check, AttemptError::Paused);
+    $this->assertSame([], $this->outgoing);
+    $events = $this->requestEvents('paused');
+    $this->assertCount(1, $events);
+    $this->assertSame($registered->model, $events[0]['model']);
+    $this->assertSame([AttemptError::Paused], $signals);
+    $this->waitingCheck();
+    $this->assertSame($registered->model, $this->checks()[1]['model']);
+  }
+
+  /**
+   * Replaces the registration at an anonymous read inside preparation.
+   */
+  #[Hook('entity_field_access')]
+  public function replaceRegistrationOnBodyAccess(string $operation, FieldDefinitionInterface $definition, AccountInterface $account): AccessResult {
+    if ($operation === 'view' && $definition->getName() === 'body' && $account->isAnonymous() && $this->duringBodyAccess !== NULL) {
+      $replace = $this->duringBodyAccess;
+      $this->duringBodyAccess = NULL;
+      $replace();
+    }
+    return AccessResult::neutral();
   }
 
   /**

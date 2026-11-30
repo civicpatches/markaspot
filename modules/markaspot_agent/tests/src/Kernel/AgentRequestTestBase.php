@@ -43,7 +43,7 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
   /**
    * Synthetic provider usage included in the fixture response if supplied.
    */
-  protected ?array $usage = ['total_tokens' => 120];
+  protected ?array $usage = ['prompt_tokens' => 100, 'completion_tokens' => 20, 'total_tokens' => 120];
 
   /**
    * The synthetic HTTP response status, or zero to simulate a timeout.
@@ -60,7 +60,6 @@ abstract class AgentRequestTestBase extends AgentSaveTriggerTestBase {
    */
   protected function setUp(): void {
     parent::setUp();
-    $this->installSchema('markaspot_agent', ['markaspot_agent_budget_day', 'markaspot_agent_reservation']);
     $this->assertInstanceOf(AiClientService::class, $this->container->get('markaspot_agent.tool_client'));
     $handler = function (RequestInterface $request, array $options): FulfilledPromise {
       $this->outgoing[] = [
