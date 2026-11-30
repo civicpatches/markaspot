@@ -1,5 +1,16 @@
 # Changelog
 
+## [11.9.262](https://github.com/civicpatches/markaspot/compare/11.9.261...11.9.262) (2026-11-30)
+
+### Bug Fixes
+
+* **group:** hide the refused visibility modes in the group form and tighten the restore exception ([46da969](https://github.com/civicpatches/markaspot/commit/46da9690e2e54d18d92e01e158b3ed99bf27a1cb))
+* **group:** keep the jurisdiction scope when caching organisation mail field access ([08daeb5](https://github.com/civicpatches/markaspot/commit/08daeb5d95022209897c09d1cde18648f35f55a6))
+* **group:** refuse private and submission-only visibility in self-service mode ([e98bc1f](https://github.com/civicpatches/markaspot/commit/e98bc1f7e8f851261bd161659063cda2e699e0c4))
+* hide out-of-scope providers and keep provider changes without a structured log in the request history ([f34e0c2](https://github.com/civicpatches/markaspot/commit/f34e0c2c68daa1dc66ee732bbaf87705e221178e))
+* include service provider changes in request revision history ([db0174e](https://github.com/civicpatches/markaspot/commit/db0174e3ebc76b8431b107c6dca42b963913e0d3))
+* scope organisation mailbox changes to jurisdiction managers ([0c9cc2a](https://github.com/civicpatches/markaspot/commit/0c9cc2ac3d8d2fb32765849faf3d23d3d8597eb2))
+
 ## [11.9.261](https://github.com/civicpatches/markaspot/compare/11.9.260...11.9.261) (2026-11-28)
 
 ### Bug Fixes
