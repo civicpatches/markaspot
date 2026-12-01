@@ -8,8 +8,8 @@ use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Site\Settings;
-use Drupal\group\Entity\GroupInterface;
-use Drupal\group\Entity\GroupMembership;
+use Drupal\markaspot_group\MembershipRoleNormalizer;
+use Drupal\markaspot_group\Service\WorkspaceVisibilityService;
 use Drupal\user\Entity\User;
 use Drupal\user\UserInterface;
 use Psr\Log\LoggerInterface;
@@ -293,24 +293,66 @@ class SsoIdentityLinker {
     if ((int) $user->id() !== 1) {
       $roles = $user->getRoles();
       $opt_in = ($provider['link_privileged_by_email'] ?? FALSE) === TRUE;
-      // Preserve legacy handling of api_user when the opt-in is disabled.
-      if (array_intersect($roles, self::PRIVILEGED_ROLES) === [] && !($opt_in && in_array('api_user', $roles, TRUE))) {
-        return FALSE;
+      try {
+        // Preserve legacy handling of api_user when the opt-in is disabled.
+        if (array_intersect($roles, self::PRIVILEGED_ROLES) === []
+          && !($opt_in && in_array('api_user', $roles, TRUE))
+          && !$this->hasStaffGroupRole($user)
+        ) {
+          return FALSE;
+        }
+        if ($opt_in
+          && ($provider['link_by_email'] ?? FALSE) === TRUE
+          && ($provider['protocol'] ?? NULL) === 'oidc'
+          && ($provider['oidc_idp_hint'] ?? '') === ''
+          && $verified_oidc_email !== NULL
+          && strcasecmp($email, $verified_oidc_email) === 0
+          && array_diff($roles, self::ALLOWED_PRIVILEGED_EMAIL_LINK_ROLES) === []
+          && $this->hasExclusiveJurisdictionMembership($user, $provider['jurisdiction_id'] ?? NULL)
+        ) {
+          return TRUE;
+        }
       }
-      if ($opt_in
-        && ($provider['link_by_email'] ?? FALSE) === TRUE
-        && ($provider['protocol'] ?? NULL) === 'oidc'
-        && ($provider['oidc_idp_hint'] ?? '') === ''
-        && $verified_oidc_email !== NULL
-        && strcasecmp($email, $verified_oidc_email) === 0
-        && array_diff($roles, self::ALLOWED_PRIVILEGED_EMAIL_LINK_ROLES) === []
-        && $this->hasExclusiveJurisdictionMembership($user, $provider['jurisdiction_id'] ?? NULL)
-      ) {
-        return TRUE;
+      catch (\Throwable) {
+        // Missing group definitions or failed membership reads refuse linking.
       }
     }
 
     throw new \RuntimeException(self::PRIVILEGED_LINK_REFUSAL);
+  }
+
+  /**
+   * Checks current staff group roles for the account being linked.
+   */
+  private function hasStaffGroupRole(UserInterface $user): bool {
+    $jurisdiction_type = $this->groupMembership->jurisdictionGroupType();
+    $group_types = $this->entityTypeManager->getStorage('group_type')->loadMultiple([$jurisdiction_type, 'org']);
+    if (!isset($group_types[$jurisdiction_type], $group_types['org'])) {
+      throw new \RuntimeException(self::PRIVILEGED_LINK_REFUSAL);
+    }
+
+    $role_ids = [];
+    foreach (WorkspaceVisibilityService::ELEVATED_JURISDICTION_ROLE_SUFFIXES as $suffix) {
+      $role_ids[] = $jurisdiction_type . '-' . $suffix;
+      $role_ids[] = 'jur-' . $suffix;
+    }
+
+    // Read stored assignments before the account has an authenticated session.
+    $query = $this->entityTypeManager->getStorage('group_relationship')->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('entity_id', $user->id())
+      ->condition('plugin_id', 'group_membership');
+    $jurisdiction_staff = $query->andConditionGroup()
+      ->condition('group_type', $jurisdiction_type)
+      ->condition('group_roles', array_unique($role_ids), 'IN');
+    $organisation_staff = $query->andConditionGroup()
+      ->condition('group_type', 'org')
+      ->condition('group_roles', MembershipRoleNormalizer::EDITORIAL_ORG_ROLE_ID);
+    $staff = $query->orConditionGroup()
+      ->condition($jurisdiction_staff)
+      ->condition($organisation_staff);
+
+    return $query->condition($staff)->range(0, 1)->execute() !== [];
   }
 
   /**
@@ -322,19 +364,16 @@ class SsoIdentityLinker {
       return FALSE;
     }
 
-    $group_type = $this->groupMembership->jurisdictionGroupType();
-    $member = FALSE;
-    foreach (GroupMembership::loadByUser($user) as $membership) {
-      $group = $membership->getGroup();
-      if ($group instanceof GroupInterface && $group->bundle() === $group_type) {
-        if ((int) $group->id() !== $group_id) {
-          return FALSE;
-        }
-        $member = TRUE;
-      }
-    }
+    $memberships = $this->entityTypeManager->getStorage('group_relationship')->getAggregateQuery()
+      ->accessCheck(FALSE)
+      ->condition('entity_id', $user->id())
+      ->condition('plugin_id', 'group_membership')
+      ->condition('gid.entity.type', $this->groupMembership->jurisdictionGroupType())
+      ->groupBy('gid')
+      ->range(0, 2)
+      ->execute();
 
-    return $member;
+    return array_map('intval', array_column($memberships, 'gid')) === [$group_id];
   }
 
   /**

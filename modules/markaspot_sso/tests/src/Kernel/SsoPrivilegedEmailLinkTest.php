@@ -8,6 +8,7 @@ use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\markaspot_group\MembershipRoleNormalizer;
 use Drupal\markaspot_sso\Service\OidcClaims;
 use Drupal\markaspot_sso\Service\SsoIdentityLinker;
 use Drupal\user\Entity\Role;
@@ -54,6 +55,11 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
   private Group $otherJurisdiction;
 
   /**
+   * An organisation with an editorial group role.
+   */
+  private Group $organisation;
+
+  /**
    * {@inheritdoc}
    */
   protected function setUp(): void {
@@ -75,6 +81,12 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
       'group_type' => 'jur',
       'scope' => 'individual',
     ])->save();
+    GroupRole::create([
+      'id' => 'jur-moderator',
+      'label' => 'Moderator',
+      'group_type' => 'jur',
+      'scope' => 'individual',
+    ])->save();
     $relationship_types = $this->container->get('entity_type.manager')->getStorage('group_relationship_type');
     if (!$relationship_types->load('jur-group_membership')) {
       $relationship_types->createFromPlugin($group_type, 'group_membership')->save();
@@ -83,6 +95,19 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
     $this->jurisdiction->save();
     $this->otherJurisdiction = Group::create(['type' => 'jur', 'label' => 'Other jurisdiction']);
     $this->otherJurisdiction->save();
+    $type = GroupType::create(['id' => 'org', 'label' => 'Organisation']);
+    $type->save();
+    if (!$relationship_types->load('org-group_membership')) {
+      $relationship_types->createFromPlugin($type, 'group_membership')->save();
+    }
+    GroupRole::create([
+      'id' => MembershipRoleNormalizer::EDITORIAL_ORG_ROLE_ID,
+      'label' => 'Editorial',
+      'group_type' => 'org',
+      'scope' => 'individual',
+    ])->save();
+    $this->organisation = Group::create(['type' => 'org', 'label' => 'Organisation']);
+    $this->organisation->save();
   }
 
   /**
@@ -155,11 +180,82 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
   }
 
   /**
+   * Requires opt-in when an account's only staff role is in a jurisdiction.
+   */
+  public function testRefusesGroupModeratorWithoutOptIn(): void {
+    $user = $this->createAccount([]);
+    $this->jurisdiction->addMember($user, ['group_roles' => ['jur-moderator']]);
+
+    $this->assertPrivilegedLinkRefused($this->provider(['link_privileged_by_email' => FALSE]));
+  }
+
+  /**
+   * Applies the privileged-link requirements to group-only moderators.
+   */
+  #[DataProvider('refusedGroupModeratorLinks')]
+  public function testRefusesIneligibleGroupModeratorLink(string $protocol, ?string $verified_oidc_email, bool $same_jurisdiction = TRUE): void {
+    $user = $this->createAccount([]);
+    $this->jurisdiction->addMember($user, ['group_roles' => ['jur-moderator']]);
+    $jurisdiction = $same_jurisdiction ? $this->jurisdiction : $this->otherJurisdiction;
+    $provider = $this->provider([
+      'protocol' => $protocol,
+      'jurisdiction_id' => (int) $jurisdiction->id(),
+    ]);
+
+    $this->assertPrivilegedLinkRefused($provider, ['email' => [self::EMAIL]], $verified_oidc_email);
+  }
+
+  /**
+   * Supplies provider settings that must refuse a group-only moderator.
+   */
+  public static function refusedGroupModeratorLinks(): iterable {
+    yield 'other jurisdiction' => ['oidc', self::EMAIL, FALSE];
+    yield 'unverified OIDC email' => ['oidc', NULL];
+    yield 'SAML' => ['saml', self::EMAIL];
+  }
+
+  /**
+   * Requires opt-in when an account holds an editorial organisation role.
+   */
+  public function testRefusesOrganisationEditorWithoutOptIn(): void {
+    $user = $this->createAccount([]);
+    $this->organisation->addMember($user, ['group_roles' => [MembershipRoleNormalizer::EDITORIAL_ORG_ROLE_ID]]);
+
+    $this->assertPrivilegedLinkRefused($this->provider(['link_privileged_by_email' => FALSE]));
+  }
+
+  /**
+   * Allows ordinary email linking for a citizen with a member role.
+   */
+  public function testLinksCitizenWithMemberRole(): void {
+    $user = $this->createAccount(['member']);
+    $this->jurisdiction->addMember($user, ['group_roles' => ['jur-member']]);
+    $provider = $this->provider(['link_privileged_by_email' => FALSE]);
+    $result = $this->linker($this->createMock(LoggerInterface::class))
+      ->authenticate(self::PROVIDER, $provider, 'subject', ['email' => [self::EMAIL]], []);
+
+    $this->assertSame((int) $user->id(), $result['uid']);
+    $this->assertSame([(int) $user->id()], $this->linkedUids());
+  }
+
+  /**
+   * Refuses email linking if the configured jurisdiction type is missing.
+   */
+  public function testRefusesLinkWhenGroupTypeIsMissing(): void {
+    $user = $this->createAccount([]);
+    $this->jurisdiction->addMember($user, ['group_roles' => ['jur-member']]);
+    $this->container->get('config.storage')->write('markaspot_open311.settings', ['jurisdiction_group_type' => 'missing']);
+
+    $this->assertPrivilegedLinkRefused($this->provider());
+  }
+
+  /**
    * Refuses an account that also belongs to a second jurisdiction.
    */
-  public function testRefusesMembershipInTwoJurisdictions(): void {
-    $user = $this->createAccount(['moderator']);
-    $this->jurisdiction->addMember($user);
+  #[DataProvider('moderatorRoleAssignments')]
+  public function testRefusesMembershipInTwoJurisdictions(array $global_roles, array $group_roles): void {
+    $user = $this->createAccount($global_roles);
+    $this->jurisdiction->addMember($user, ['group_roles' => $group_roles]);
     $this->otherJurisdiction->addMember($user);
 
     $this->assertPrivilegedLinkRefused($this->provider());
@@ -168,9 +264,10 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
   /**
    * Refuses a second subject for an already linked provider and account.
    */
-  public function testRefusesSecondSubjectForSameProviderAndAccount(): void {
-    $user = $this->createAccount(['moderator']);
-    $this->jurisdiction->addMember($user);
+  #[DataProvider('moderatorRoleAssignments')]
+  public function testRefusesSecondSubjectForSameProviderAndAccount(array $global_roles, array $group_roles): void {
+    $user = $this->createAccount($global_roles);
+    $this->jurisdiction->addMember($user, ['group_roles' => $group_roles]);
     $provider = $this->provider();
     $attributes = ['email' => [self::EMAIL]];
     $linker = $this->linker($this->createMock(LoggerInterface::class));
@@ -188,6 +285,14 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
     finally {
       $this->assertSame([(int) $user->id()], $this->linkedUids());
     }
+  }
+
+  /**
+   * Supplies accounts with global or group-only moderator privileges.
+   */
+  public static function moderatorRoleAssignments(): iterable {
+    yield 'global moderator' => [['moderator'], []];
+    yield 'group-only moderator' => [[], ['jur-moderator']];
   }
 
   /**
@@ -219,17 +324,9 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
    */
   public function testRefusesNonJurisdictionGroup(): void {
     $user = $this->createAccount(['moderator']);
-    $type = GroupType::create(['id' => 'org', 'label' => 'Organisation']);
-    $type->save();
-    $relationship_types = $this->container->get('entity_type.manager')->getStorage('group_relationship_type');
-    if (!$relationship_types->load('org-group_membership')) {
-      $relationship_types->createFromPlugin($type, 'group_membership')->save();
-    }
-    $organisation = Group::create(['type' => 'org', 'label' => 'Organisation']);
-    $organisation->save();
-    $organisation->addMember($user);
+    $this->organisation->addMember($user);
 
-    $this->assertPrivilegedLinkRefused($this->provider(['jurisdiction_id' => (int) $organisation->id()]));
+    $this->assertPrivilegedLinkRefused($this->provider(['jurisdiction_id' => (int) $this->organisation->id()]));
   }
 
   /**
@@ -307,7 +404,7 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
   }
 
   /**
-   * Creates a staff account with the given global role IDs.
+   * Creates an account with the given global role IDs.
    */
   private function createAccount(array $roles, int $uid = 2): User {
     foreach ($roles as $role) {

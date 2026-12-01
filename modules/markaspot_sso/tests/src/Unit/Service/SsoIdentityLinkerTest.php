@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_sso\Unit\Service;
 
-use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
+use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Entity\Query\ConditionInterface;
+use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Site\Settings;
+use Drupal\group\Entity\GroupTypeInterface;
 use Drupal\markaspot_sso\Service\SsoGroupMembershipService;
 use Drupal\markaspot_sso\Service\SsoIdentityLinker;
 use Drupal\Tests\UnitTestCase;
@@ -85,8 +88,27 @@ final class SsoIdentityLinkerTest extends UnitTestCase {
     $user->method('id')->willReturn('9');
     $user->method('getRoles')->willReturn(['authenticated']);
 
-    $this->invokeEmailLinkGuard($user);
-    $this->addToAssertionCount(1);
+    $group_type = $this->createMock(GroupTypeInterface::class);
+    $group_types = $this->createMock(EntityStorageInterface::class);
+    $group_types->method('loadMultiple')->willReturn(['jur' => $group_type, 'org' => $group_type]);
+    $condition = $this->createMock(ConditionInterface::class);
+    $condition->method('condition')->willReturnSelf();
+    $query = $this->createMock(QueryInterface::class);
+    $query->method('accessCheck')->willReturnSelf();
+    $query->method('condition')->willReturnSelf();
+    $query->method('range')->willReturnSelf();
+    $query->method('andConditionGroup')->willReturn($condition);
+    $query->method('orConditionGroup')->willReturn($condition);
+    $query->method('execute')->willReturn([]);
+    $memberships = $this->createMock(EntityStorageInterface::class);
+    $memberships->method('getQuery')->willReturn($query);
+    $entity_type_manager = $this->createMock(EntityTypeManagerInterface::class);
+    $entity_type_manager->method('getStorage')->willReturnMap([
+      ['group_type', $group_types],
+      ['group_relationship', $memberships],
+    ]);
+
+    $this->assertFalse($this->invokeEmailLinkGuard($user, $entity_type_manager));
   }
 
   /**
@@ -132,10 +154,10 @@ final class SsoIdentityLinkerTest extends UnitTestCase {
   /**
    * Invokes the email-link guard.
    */
-  private function invokeEmailLinkGuard(UserInterface $user): void {
+  private function invokeEmailLinkGuard(UserInterface $user, ?EntityTypeManagerInterface $entity_type_manager = NULL): bool {
     $method = new \ReflectionMethod(SsoIdentityLinker::class, 'assertEmailLinkAllowed');
     $method->setAccessible(TRUE);
-    $method->invoke($this->linker(), $user, [], 'staff@example.test', NULL);
+    return $method->invoke($this->linker($entity_type_manager), $user, [], 'staff@example.test', NULL);
   }
 
   /**
@@ -150,16 +172,17 @@ final class SsoIdentityLinkerTest extends UnitTestCase {
   /**
    * Builds the identity linker with unused collaborators mocked.
    */
-  private function linker(): SsoIdentityLinker {
+  private function linker(?EntityTypeManagerInterface $entity_type_manager = NULL): SsoIdentityLinker {
+    $entity_type_manager ??= $this->createMock(EntityTypeManagerInterface::class);
     $groupMembership = new SsoGroupMembershipService(
-          $this->createMock(EntityTypeManagerInterface::class),
-          $this->createMock(ConfigFactoryInterface::class),
+          $entity_type_manager,
+          $this->getConfigFactoryStub(['markaspot_open311.settings' => []]),
           $this->createMock(LoggerInterface::class),
       );
 
     return new SsoIdentityLinker(
           $this->createMock(Connection::class),
-          $this->createMock(EntityTypeManagerInterface::class),
+          $entity_type_manager,
           $groupMembership,
           $this->createMock(LockBackendInterface::class),
           $this->createMock(LoggerInterface::class),
