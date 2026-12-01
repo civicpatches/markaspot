@@ -39,6 +39,7 @@ final class AgentBudget {
     private readonly Connection $database,
     private readonly TimeInterface $time,
     private readonly ConfigFactoryInterface $config,
+    private readonly AgentOperatorSignals $signals,
   ) {}
 
   /**
@@ -77,7 +78,8 @@ final class AgentBudget {
    *   If the day's budget cannot admit another request.
    */
   public function reserve(int $city, SystemPath $path = SystemPath::QueueWorker): int {
-    $result = $this->atomic(function () use ($city, $path): int|AgentRequestException {
+    $streakDay = NULL;
+    $result = $this->atomic(function () use ($city, $path, &$streakDay): int|AgentRequestException {
       $settings = $this->database->select('markaspot_agent_city', 'c')
         ->fields('c', ['enabled', 'stopped', 'day_limit'])->condition('gid', $city)
         ->forUpdate()->execute()->fetchAssoc();
@@ -113,9 +115,19 @@ final class AgentBudget {
           before: new ValueSnapshot(0, 'aus'), after: new ValueSnapshot(1, 'an'),
           cause: Cause::DailyLimit, recordedAt: $now,
         );
+        $previousDays = [$local->modify('-1 day')->format('Y-m-d'), $local->modify('-2 days')->format('Y-m-d')];
+        $consecutive = $this->database->select('markaspot_agent_budget_day', 'b')
+          ->condition('gid', $city)->condition('day', $previousDays, 'IN')->condition('limit_reached', 1)
+          ->countQuery()->execute()->fetchField();
+        if ((int) $consecutive === 2) {
+          $streakDay = (int) $local->format('Ymd');
+        }
       }
       return new AgentRequestException(AttemptError::DailyLimit, retryAt: $tomorrow);
     });
+    if ($streakDay !== NULL) {
+      $this->signals->consecutiveBudgetDays($city, $streakDay);
+    }
     if ($result instanceof AgentRequestException) {
       throw $result;
     }

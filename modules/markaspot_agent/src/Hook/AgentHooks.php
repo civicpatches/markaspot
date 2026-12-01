@@ -13,6 +13,7 @@ use Drupal\Core\Hook\Order\Order;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_agent\AgentAffiliation;
 use Drupal\markaspot_agent\AgentCheckSave;
+use Drupal\markaspot_agent\AgentOperatorSignals;
 use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentReportVisibility;
 use Drupal\markaspot_agent\AgentSettings;
@@ -59,6 +60,7 @@ final class AgentHooks {
     private readonly AgentRecords $records,
     private readonly AgentAffiliation $affiliation,
     private readonly LoggerInterface $logger,
+    private readonly AgentOperatorSignals $signals,
     private readonly AgentCheckSave $checkSave,
     private readonly AgentReportVisibility $visibility,
     private readonly AgentSettings $settings,
@@ -570,16 +572,7 @@ final class AgentHooks {
    * Logs one save failure signal using only fixed text and identifiers.
    */
   private function signalSaveFailure(NodeInterface $node, ?int $proposal = NULL, ?int $revision = NULL): void {
-    try {
-      $this->logger->warning('markaspot_agent.save_step_failed report=@report proposal=@proposal revision=@revision', [
-        '@report' => (int) $node->id(),
-        '@proposal' => $proposal ?? 0,
-        '@revision' => $revision ?? 0,
-      ]);
-    }
-    catch (\Throwable) {
-      // The logger must not interrupt the product save either.
-    }
+    $this->signals->saveStepFailed((int) $node->id(), $proposal ?? 0, $revision ?? 0);
   }
 
   /**

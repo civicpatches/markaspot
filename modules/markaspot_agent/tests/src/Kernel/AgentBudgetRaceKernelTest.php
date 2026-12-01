@@ -9,6 +9,7 @@ use Drupal\Core\Database\DatabaseException;
 use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\markaspot_agent\AgentBudget;
+use Drupal\markaspot_agent\AgentOperatorSignals;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Exception\AgentRequestException;
@@ -51,7 +52,7 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
       $independent = $this->container->get('markaspot_agent.budget_connection');
       $this->assertInstanceOf(Connection::class, $independent);
       $this->assertNotSame($this->database->getClientConnection(), $independent->getClientConnection());
-      $contender = new AgentBudget($this->database, $clock, $this->container->get('config.factory'));
+      $contender = new AgentBudget($this->database, $clock, $this->container->get('config.factory'), $this->container->get(AgentOperatorSignals::class));
 
       if ($independent->driver() === 'mysql') {
         $independent->query('SET SESSION innodb_lock_wait_timeout = 1');

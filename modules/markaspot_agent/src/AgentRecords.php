@@ -139,6 +139,18 @@ final class AgentRecords {
   }
 
   /**
+   * Measures the installation's oldest unfinished waiting or deferred check.
+   */
+  public function oldestWaitingAge(): ?int {
+    $query = $this->database->select('markaspot_agent_check', 'c')
+      ->condition('pending_slot', 1)
+      ->condition('state', [CheckState::Waiting->value, CheckState::Deferred->value], 'IN');
+    $query->addExpression('MIN(created_at)');
+    $oldest = $query->execute()->fetchField();
+    return $oldest === NULL || $oldest === FALSE ? NULL : max(0, $this->time->getCurrentTime() - (int) $oldest);
+  }
+
+  /**
    * Returns due checks in ID order, skipping checks with an active owner.
    *
    * @return array<int, int>

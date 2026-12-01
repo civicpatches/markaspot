@@ -13,8 +13,13 @@ services:
     parent: logger.channel_base
     arguments: ['markaspot_agent']
     calls:
-      # Save signals carry only their own codes and IDs.
+      # Operator signals omit request URLs and client metadata.
       - [setRequestStack, [null]]
+
+  Drupal\markaspot_agent\AgentOperatorSignals:
+    arguments: ['@logger.channel.markaspot_agent']
+    tags:
+      - { name: event_subscriber }
 
   Drupal\markaspot_agent\SaveActor:
     arguments: ['@request_stack', '@authentication_collector', '@current_user', '@session_handler.write_safe']
@@ -44,7 +49,7 @@ services:
     arguments: ['@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\RunLock', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\AgentTextMask', '@datetime.time']
 
   Drupal\markaspot_agent\AgentAttemptRunner:
-    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\Session\AgentSessionRunner', '@queue']
+    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\Session\AgentSessionRunner', '@queue', '@Drupal\markaspot_agent\AgentOperatorSignals']
 
   Drupal\markaspot_agent\Hook\AgentAttemptHooks:
     arguments: [!service_closure '@Drupal\markaspot_agent\AgentAttemptRunner']
@@ -58,7 +63,7 @@ services:
     arguments: ['@database']
 
   Drupal\markaspot_agent\AgentBudget:
-    arguments: ['@markaspot_agent.budget_connection', '@datetime.time', '@config.factory']
+    arguments: ['@markaspot_agent.budget_connection', '@datetime.time', '@config.factory', '@Drupal\markaspot_agent\AgentOperatorSignals']
 
   markaspot_agent.http_client:
     class: GuzzleHttp\ClientInterface
@@ -71,7 +76,7 @@ services:
       index_0: '@markaspot_agent.http_client'
 
   Drupal\markaspot_agent\AgentDestinationGate:
-    arguments: ['@markaspot_agent.tool_client', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentBudget', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentTools', '@database', '@markaspot_agent.budget_connection', '@datetime.time']
+    arguments: ['@markaspot_agent.tool_client', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentBudget', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentTools', '@database', '@markaspot_agent.budget_connection', '@datetime.time', '@Drupal\markaspot_agent\AgentOperatorSignals']
 
   Drupal\markaspot_agent\Hook\RunLockHooks:
     arguments: ['@Drupal\markaspot_agent\RunLock']
@@ -112,6 +117,7 @@ services:
       - '@Drupal\markaspot_agent\AgentRecords'
       - '@Drupal\markaspot_agent\AgentAffiliation'
       - '@logger.channel.markaspot_agent'
+      - '@Drupal\markaspot_agent\AgentOperatorSignals'
       - '@Drupal\markaspot_agent\AgentCheckSave'
       - '@Drupal\markaspot_agent\AgentReportVisibility'
       - '@Drupal\markaspot_agent\AgentSettings'

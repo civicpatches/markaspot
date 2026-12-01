@@ -9,6 +9,7 @@ use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Order\Order;
+use Drupal\markaspot_agent\AgentOperatorSignals;
 use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Hook\AgentHooks;
@@ -512,7 +513,7 @@ final class AgentSaveRecoveryKernelTest extends AgentRecordTestBase {
       ->fields('log', ['message', 'variables', 'location', 'referer', 'hostname'])
       ->condition('type', 'markaspot_agent')->execute()->fetchAll(FetchAs::Associative);
     $this->assertCount(1, $logs);
-    $this->assertSame('markaspot_agent.save_step_failed report=@report proposal=@proposal revision=@revision', $logs[0]['message']);
+    $this->assertSame(AgentOperatorSignals::SAVE_STEP_FAILED . ' report=@report proposal=@proposal revision=@revision', $logs[0]['message']);
     $this->assertSame([
       '@report' => (int) $this->report->id(),
       '@proposal' => $this->proposal,

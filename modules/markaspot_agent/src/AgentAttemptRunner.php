@@ -29,15 +29,21 @@ final class AgentAttemptRunner {
     private readonly AgentLoopRegistry $loops,
     private readonly AgentSessionRunner $sessions,
     private readonly QueueFactory $queues,
+    private readonly AgentOperatorSignals $signals,
   ) {}
 
   /**
    * Recovers abandoned attempts and recreates wake-ups for all due work.
    */
   public function schedule(): void {
+    $age = $this->records->oldestWaitingAge();
+    if ($age !== NULL) {
+      $this->signals->oldestWaiting($age);
+    }
     $after = 0;
     while ($expired = $this->records->expiredAttempts($after)) {
       foreach ($expired as $attempt => $check) {
+        $this->signals->hangingAttempt($check, $attempt);
         try {
           $this->tools->finishRun($check, $attempt, NULL);
         }

@@ -11,6 +11,7 @@ use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Queue\QueueFactory;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_agent\AgentAttemptRunner;
+use Drupal\markaspot_agent\AgentOperatorSignals;
 use Drupal\markaspot_agent\AgentBudget;
 use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentTools;
@@ -521,6 +522,7 @@ final class AgentAttemptLifecycleKernelTest extends AgentSessionTestBase {
     $runner = new AgentAttemptRunner(
       $this->records, $this->settings, $this->gate, $this->container->get(AgentTools::class),
       $this->container->get(AgentLoopRegistry::class), $this->container->get(AgentSessionRunner::class), $queues,
+      $this->container->get(AgentOperatorSignals::class),
     );
     $hook = new AgentAttemptHooks(static fn (): AgentAttemptRunner => $runner);
     $hook->cron();

@@ -33,6 +33,7 @@ final class AgentDestinationGate {
     private readonly Connection $database,
     private readonly Connection $admissionConnection,
     private readonly TimeInterface $time,
+    private readonly AgentOperatorSignals $signals,
   ) {}
 
   /**
@@ -362,6 +363,9 @@ final class AgentDestinationGate {
     }
     elseif ($error->isDisruption()) {
       $this->settings->recordProviderHealth($city, $model, $error, $path);
+    }
+    else {
+      $this->signals->providerError($city, $error);
     }
   }
 
