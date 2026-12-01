@@ -17,6 +17,8 @@ use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentReportVisibility;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Cache\UncachedReads;
+use Drupal\markaspot_agent\Enum\Affiliation;
+use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Exception\SettingsConflict;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\ActivityFilter;
@@ -24,6 +26,7 @@ use Drupal\markaspot_agent\Record\DashboardActivityPayload;
 use Drupal\markaspot_agent\Record\DashboardSettingsPayload;
 use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\markaspot_agent\SaveActor;
+use Drupal\user\UserInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -94,11 +97,32 @@ final class AgentDashboardController implements EventSubscriberInterface {
       if ($filter->eventsOnly) {
         return new JsonResponse($events);
       }
+      $status = $this->settings->cityState($root);
+      $stoppedBy = $status['state'] === CityState::Stopped && $status['word'] === CityState::Stopped->word()
+        ? $this->stoppedBy($status['account'], $reader)
+        : NULL;
       return new JsonResponse(DashboardActivityPayload::activity(
-        $this->settings->cityState($root), $this->activity->waiting($root),
+        $status, $stoppedBy, $this->activity->waiting($root),
         $this->eligibility->forActivity($root, ProposalStore::CATEGORY_CAPABILITY, $reader),
       ) + $events);
     });
+  }
+
+  /**
+   * Resolves the stopping account's label using the reader's product access.
+   */
+  private function stoppedBy(?int $id, AccountInterface $reader): string {
+    $person = $id > 0 ? $this->entities->getStorage('user')->load($id) : NULL;
+    if ($person instanceof UserInterface && $person->access('view label', $reader)) {
+      $name = (string) $person->getDisplayName();
+      if ($name !== '' && !str_contains($name, '@')) {
+        return $name;
+      }
+    }
+    // A stop transition records the actor as city administration.
+    return DashboardActivityPayload::affiliation(
+      $person instanceof UserInterface ? $id : NULL, Affiliation::CityAdministration->value,
+    );
   }
 
   /**

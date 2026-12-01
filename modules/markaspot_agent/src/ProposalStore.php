@@ -217,7 +217,7 @@ final class ProposalStore {
    * @param list<int|string>|null $reportIds
    *   The requested report IDs, or NULL for the whole root.
    *
-   * @return array<int, Basis&array{source_name: ?string, target_name: ?string}>
+   * @return array<int, Basis&array{source_name: ?string, target_name: ?string, reason: ?string, proposed_at: int}>
    *   Open proposal inputs keyed by report ID.
    */
   public function openInputs(int $root, string $capability, ?array $reportIds = NULL): array {
@@ -228,6 +228,7 @@ final class ProposalStore {
       ->fields('proposal', [
         'nid', 'id', 'proposed_category', 'source_category', 'source_revision',
         'text_fingerprint', 'source_category_name', 'proposed_category_name',
+        'reasoning', 'created_at',
       ])
       ->condition('root_jurisdiction', $root)
       ->condition('capability', $capability)
@@ -240,6 +241,8 @@ final class ProposalStore {
       $inputs[(int) $row->nid] = self::basis((array) $row) + [
         'source_name' => $row->source_category_name,
         'target_name' => $row->proposed_category_name,
+        'reason' => $row->reasoning,
+        'proposed_at' => (int) $row->created_at,
       ];
     }
     return $inputs;

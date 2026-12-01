@@ -8,6 +8,8 @@ use Drupal\Core\Session\AccountInterface;
 
 /**
  * Resolves the open proposals a person can decide in an addressed city.
+ *
+ * @phpstan-type OpenProposal array{report: \Drupal\node\NodeInterface, target: int, source_name: ?string, target_name: ?string, reason: ?string, proposed_at: int}
  */
 final class ReportProposalEligibility {
 
@@ -41,7 +43,7 @@ final class ReportProposalEligibility {
    * @param list<int>|null $ids
    *   The requested report IDs, or NULL for all reports in the root.
    *
-   * @return array<int, array{report: \Drupal\node\NodeInterface, target: int, source_name: ?string, target_name: ?string}>
+   * @return array<int, OpenProposal>
    *   The eligible reports and their proposed category IDs.
    */
   public function eligibleProposals(int $root, string $capability, AccountInterface $account, ?array $ids = NULL): array {
@@ -54,8 +56,8 @@ final class ReportProposalEligibility {
   /**
    * Finds valid open work visible under the city activity right.
    *
-   * @return array<int, array{report: \Drupal\node\NodeInterface, target: int, source_name: ?string, target_name: ?string}>
-   *   The open work and its category snapshots, keyed by report ID.
+   * @return array<int, OpenProposal>
+   *   The open work and its retained proposal data, keyed by report ID.
    */
   public function forActivity(int $root, string $capability, AccountInterface $account): array {
     if (!$this->access->canViewWork($account, $root) || !$this->settings->isEnabledRoot($root)) {
@@ -79,7 +81,7 @@ final class ReportProposalEligibility {
    * @param \Drupal\Core\Session\AccountInterface|null $editor
    *   The account whose product edit rights the list requires, if any.
    *
-   * @return array<int, array{report: \Drupal\node\NodeInterface, target: int, source_name: ?string, target_name: ?string}>
+   * @return array<int, OpenProposal>
    *   The eligible reports and their proposed category snapshots.
    */
   private function freshProposals(int $root, string $capability, ?array $ids, ?AccountInterface $editor): array {
@@ -96,6 +98,8 @@ final class ReportProposalEligibility {
           'target' => $input['proposed_category'],
           'source_name' => $input['source_name'],
           'target_name' => $input['target_name'],
+          'reason' => $input['reason'],
+          'proposed_at' => $input['proposed_at'],
         ];
       }
     }

@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_agent\Record;
 
+use Drupal\Core\Entity\EntityInterface;
+use Drupal\Core\Field\EntityReferenceFieldItemListInterface;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
-use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\node\NodeInterface;
@@ -18,43 +19,71 @@ use Drupal\node\NodeInterface;
  * Builds the dashboard's private activity and report audit projections.
  *
  * @phpstan-type ReportLink array{uuid: string, number: ?string}
- * @phpstan-type CityStatus array{state: CityState, word: string, changed_at: ?int, account: ?int}
+ * @phpstan-type CityStatus array{state: \Drupal\markaspot_agent\Enum\CityState, word: string, changed_at: ?int, account: ?int}
+ * @phpstan-import-type OpenProposal from \Drupal\markaspot_agent\ReportProposalEligibility
  */
 final class DashboardActivityPayload {
 
   /**
    * Builds the fields added to the event page for the first load.
    *
-   * Shape: cityState {code, word, changedAt, affiliation}, waiting
-   * {count, oldestSince}, needsAttention [{report, sourceName, targetName}].
+   * Shape: cityState {code, word, changedAt, affiliation, stoppedBy},
+   * waiting {count, oldestSince}, needsAttention [{report, sourceName,
+   * targetName, reason, offices, proposedAt}]. stoppedBy is the permitted
+   * display name, recorded affiliation or former account label for a stop,
+   * and null otherwise. reason is the retained reason or null, offices are
+   * the report's current [{id, name}], and proposedAt is the UTC ISO 8601
+   * time the proposal opened.
    * Use eventsOnly=1 for live search and cursor pages to omit these fields.
    *
    * @param CityStatus $status
    *   Current city state from AgentSettings.
+   * @param string|null $stoppedBy
+   *   The reader-specific label for a stop, if applicable.
    * @param array{count: int, oldest: ?int} $waiting
    *   Waiting report summary.
-   * @param array<int, array{report: NodeInterface, target: int, source_name: ?string, target_name: ?string}> $open
+   * @param array<int, OpenProposal> $open
    *   Freshly eligible proposals.
    *
    * @return array<string, mixed>
    *   The initial activity fields.
    */
-  public static function activity(array $status, array $waiting, array $open): array {
-    $stopped = $status['state'] === CityState::Stopped && $status['word'] === CityState::Stopped->word();
+  public static function activity(array $status, ?string $stoppedBy, array $waiting, array $open): array {
     return [
       'cityState' => [
         'code' => $status['state']->value,
         'word' => $status['word'],
-        'changedAt' => $stopped ? self::time($status['changed_at']) : NULL,
-        'affiliation' => $stopped ? self::affiliation($status['account'], Affiliation::CityAdministration->value) : NULL,
+        'changedAt' => $stoppedBy !== NULL ? self::time($status['changed_at']) : NULL,
+        'affiliation' => $stoppedBy !== NULL ? self::affiliation($status['account'], Affiliation::CityAdministration->value) : NULL,
+        'stoppedBy' => $stoppedBy,
       ],
       'waiting' => ['count' => $waiting['count'], 'oldestSince' => self::time($waiting['oldest'])],
       'needsAttention' => array_values(array_map(static fn (array $proposal): array => [
         'report' => self::link($proposal['report']),
         'sourceName' => $proposal['source_name'],
         'targetName' => $proposal['target_name'],
+        'reason' => $proposal['reason'],
+        'offices' => self::offices($proposal['report']),
+        'proposedAt' => self::time($proposal['proposed_at']),
       ], $open)),
     ];
+  }
+
+  /**
+   * Projects current office references in report field order.
+   *
+   * @return list<array{id: int, name: string}>
+   *   The existing office references and their labels.
+   */
+  private static function offices(NodeInterface $report): array {
+    $field = $report->hasField('field_organisation') ? $report->get('field_organisation') : NULL;
+    if (!$field instanceof EntityReferenceFieldItemListInterface) {
+      return [];
+    }
+    return array_values(array_map(static fn (EntityInterface $office): array => [
+      'id' => (int) $office->id(),
+      'name' => (string) $office->label(),
+    ], $field->referencedEntities()));
   }
 
   /**

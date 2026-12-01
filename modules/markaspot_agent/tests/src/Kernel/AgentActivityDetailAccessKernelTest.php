@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Component\Uuid\Php;
+use Drupal\Core\Access\AccessResult;
+use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\group\Entity\GroupRole;
 use Drupal\markaspot_agent\AgentDashboardAccess;
 use Drupal\markaspot_agent\AgentRecords;
@@ -14,6 +16,7 @@ use Drupal\markaspot_agent\Enum\ToolRefusal;
 use Drupal\node\Entity\Node;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
+use Drupal\user\UserInterface;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 
@@ -23,6 +26,62 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentActivityDetailAccessKernelTest extends AgentDashboardTestBase {
+
+  /**
+   * Actor whose label the fixture denies.
+   */
+  private ?int $deniedLabel = NULL;
+
+  /**
+   * Projects the stopping person according to account label access.
+   */
+  public function testStopActorDisclosure(): void {
+    $city = (int) $this->city->id();
+    $settings = $this->container->get(AgentSettings::class);
+    $this->assertNull($this->dashboardRead('activity', $this->operator)['cityState']['stoppedBy']);
+
+    $stopper = $this->dashboardAccount('Stopping administrator', 'tenant_admin');
+    $this->joinArea($this->city, $stopper, ['jur-tenant_admin']);
+    $this->assertTrue($settings->stop($city, $stopper));
+    $activity = $this->dashboardRead('activity', $this->operator, ['kind' => 'stopped']);
+    $this->assertSame('Stopping administrator', $activity['cityState']['stoppedBy']);
+    $this->assertSame('Mandanten-Verwaltung', $activity['events'][0]['affiliation']);
+    $this->assertStringNotContainsString('Stopping administrator', json_encode($activity['events'], JSON_THROW_ON_ERROR));
+
+    $this->deniedLabel = (int) $stopper->id();
+    $this->container->get('entity_type.manager')->getAccessControlHandler('user')->resetCache();
+    $this->assertFalse($stopper->access('view label', $this->operator));
+    $this->assertSame('Mandanten-Verwaltung', $this->dashboardRead('activity', $this->operator)['cityState']['stoppedBy']);
+
+    $this->deniedLabel = NULL;
+    $this->withFixtureRequest($stopper->set('name', 'stopper@example.invalid')->save(...));
+    $this->container->get('entity_type.manager')->getAccessControlHandler('user')->resetCache();
+    $this->assertTrue($stopper->access('view label', $this->operator));
+    $this->assertSame('Mandanten-Verwaltung', $this->dashboardRead('activity', $this->operator)['cityState']['stoppedBy']);
+
+    $this->withFixtureRequest($stopper->delete(...));
+    $this->assertSame('ehemaliges Konto', $this->dashboardRead('activity', $this->operator)['cityState']['stoppedBy']);
+    $this->database->update('markaspot_agent_city')->fields(['stop_uid' => $stopper->id()])
+      ->condition('gid', $city)->execute();
+    $this->assertSame('ehemaliges Konto', $this->dashboardRead('activity', $this->operator)['cityState']['stoppedBy']);
+
+    $this->assertTrue($settings->startOrResume($city, $this->operator));
+    $this->assertNull($this->dashboardRead('activity', $this->operator)['cityState']['stoppedBy']);
+
+    $this->assertTrue($settings->disable($city));
+    $this->assertTrue($settings->enable($city));
+    $neverStarted = $this->dashboardRead('activity', $this->operator)['cityState'];
+    $this->assertSame('noch nicht gestartet', $neverStarted['word']);
+    $this->assertNull($neverStarted['stoppedBy']);
+  }
+
+  /**
+   * Denies the fixture's account label through the product access check.
+   */
+  #[Hook('user_access')]
+  public function denyLabel(UserInterface $account, string $operation): AccessResult {
+    return AccessResult::forbiddenIf($operation === 'view label' && (int) $account->id() === $this->deniedLabel);
+  }
 
   /**
    * Requires both the permission and city-wide affiliation for the two reads.

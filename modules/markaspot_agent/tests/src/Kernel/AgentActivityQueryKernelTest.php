@@ -33,6 +33,29 @@ final class AgentActivityQueryKernelTest extends AgentDashboardTestBase {
   }
 
   /**
+   * Projects retained proposal data and the report's current offices.
+   */
+  public function testAttentionQueueFields(): void {
+    $report = $this->seedDashboardProposal();
+    $opened = 1782907200;
+    $this->database->update('markaspot_agent_proposal')->fields(['created_at' => $opened])
+      ->condition('id', $this->proposal)->execute();
+    $this->withFixtureRequest($this->officeA->set('label', 'Current office name')->save(...));
+    $withoutReason = $this->report('Report without offices');
+    $this->propose($withoutReason);
+
+    $activity = $this->dashboardRead('activity', $this->operator);
+    $this->assertCount(2, $activity['needsAttention']);
+    $items = array_combine(array_column(array_column($activity['needsAttention'], 'report'), 'uuid'), $activity['needsAttention']);
+    $item = $items[$report->uuid()];
+    $this->assertSame(self::REASON, $item['reason']);
+    $this->assertSame([['id' => (int) $this->officeA->id(), 'name' => 'Current office name']], $item['offices']);
+    $this->assertSame(gmdate('Y-m-d\TH:i:s\Z', $opened), $item['proposedAt']);
+    $this->assertNull($items[$withoutReason->uuid()]['reason']);
+    $this->assertSame([], $items[$withoutReason->uuid()]['offices']);
+  }
+
+  /**
    * Finds matches beyond page one and counts kinds across filtered pages.
    */
   public function testServerSideSearchAndFacets(): void {
