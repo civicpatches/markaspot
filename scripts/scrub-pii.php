@@ -73,12 +73,14 @@ const SCRUB_PURGE_TABLES = [
 // Where markaspot_vision keeps unblurred photo originals for staff.
 const SCRUB_ORIGINALS_DIRECTORY = 'private://markaspot_vision/originals';
 
-// Free-text columns holding model output derived from a report. The sentiment
-// reasoning can quote the description, and the storage sweep below rewrites
-// field tables without saving nodes, so no entity hook clears it. The columns
-// are set to NULL; the rows (category, score) stay for statistics.
+// Free-text columns that may hold personal data. Model output can quote the
+// description, and the storage sweep below bypasses entity save hooks. The
+// rows stay intact. Exact checks also catch text ignored by SQL collations.
 const SCRUB_DERIVED_TEXT_COLUMNS = [
-  'markaspot_ai_sentiment' => ['reasoning'],
+  'markaspot_ai_sentiment' => ['columns' => ['reasoning']],
+  'markaspot_agent_proposal' => ['columns' => ['reasoning'], 'exact' => TRUE],
+  'markaspot_agent_check' => ['columns' => ['result_sentence'], 'exact' => TRUE],
+  'markaspot_agent_instruction' => ['columns' => ['instruction'], 'exact' => TRUE, 'replacement' => ''],
 ];
 
 // Workspace lifecycle record on the jurisdiction group (markaspot_fastmap):
@@ -210,19 +212,7 @@ if ($verify) {
     print "ok   users_field_data\n";
   }
 
-  foreach (SCRUB_DERIVED_TEXT_COLUMNS as $table => $columns) {
-    $rows = scrub_count_derived_text($table, $columns);
-    if ($rows === NULL) {
-      continue;
-    }
-    if ($rows > 0) {
-      $residual += $rows;
-      printf("FAIL %s: %d rows still hold derived text in %s\n", $table, $rows, implode(', ', $columns));
-    }
-    else {
-      printf("ok   %s\n", $table);
-    }
-  }
+  $residual += scrub_verify_derived_text();
 
   foreach (scrub_operator_tables() as $table => [$field, $kind]) {
     $rows = scrub_operator_unscrubbed_rows($table, $field, $kind);
@@ -402,7 +392,7 @@ foreach ($fields as $field_name) {
 }
 
 // --- Derived free text ------------------------------------------------------
-foreach (SCRUB_DERIVED_TEXT_COLUMNS as $table => $columns) {
+foreach (SCRUB_DERIVED_TEXT_COLUMNS as $table => ['columns' => $columns]) {
   $rows = scrub_count_derived_text($table, $columns);
   if ($rows === NULL || $rows === 0) {
     continue;
@@ -926,6 +916,27 @@ function scrub_count_unscrubbed_accounts(bool $keep_admin): int {
 }
 
 /**
+ * Reports residue in registered text columns and returns its row count.
+ */
+function scrub_verify_derived_text(): int {
+  $residual = 0;
+  foreach (SCRUB_DERIVED_TEXT_COLUMNS as $table => ['columns' => $columns]) {
+    $rows = scrub_count_derived_text($table, $columns);
+    if ($rows === NULL) {
+      continue;
+    }
+    if ($rows > 0) {
+      $residual += $rows;
+      printf("FAIL %s: %d rows still hold derived text in %s\n", $table, $rows, implode(', ', $columns));
+    }
+    else {
+      printf("ok   %s\n", $table);
+    }
+  }
+  return $residual;
+}
+
+/**
  * Counts rows that still hold derived text in any of the given columns.
  *
  * @return int|null
@@ -938,22 +949,29 @@ function scrub_count_derived_text(string $table, array $columns): ?int {
   }
   $query = $database->select($table, 't');
   $any = $query->orConditionGroup();
+  $exact = SCRUB_DERIVED_TEXT_COLUMNS[$table]['exact'] ?? FALSE;
   foreach ($columns as $column) {
-    $any->condition($database->condition('AND')
-      ->isNotNull($column)
-      ->condition($column, '', '<>'));
+    $present = $database->condition('AND')->isNotNull($column);
+    if ($exact) {
+      $present->where('LENGTH(t.' . $database->escapeField($column) . ') > 0');
+    }
+    else {
+      $present->condition($column, '', '<>');
+    }
+    $any->condition($present);
   }
   return (int) $query->condition($any)->countQuery()->execute()->fetchField();
 }
 
 /**
- * Sets the given derived-text columns to NULL in every row.
+ * Clears the given derived-text columns in every row.
  */
 function scrub_clear_derived_text(string $table, array $columns): void {
   $database = \Drupal::database();
+  $replacement = SCRUB_DERIVED_TEXT_COLUMNS[$table]['replacement'] ?? NULL;
   foreach ($columns as $column) {
     $database->update($table)
-      ->fields([$column => NULL])
+      ->fields([$column => $replacement])
       ->isNotNull($column)
       ->execute();
   }
