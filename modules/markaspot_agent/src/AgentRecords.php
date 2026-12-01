@@ -37,6 +37,8 @@ final class AgentRecords {
   private const MAX_ATTEMPTS = 2;
   private const MAX_REQUESTS = 8;
   private const MAX_REQUEST_MS = 60_000;
+  private const RETENTION_BATCH_SIZE = 1000;
+  private const ORPHAN_REPORT_BATCH_SIZE = 100;
 
   /**
    * Constructs the record store.
@@ -730,39 +732,100 @@ final class AgentRecords {
   }
 
   /**
+   * Finds a batch of missing reports with retained agent data.
+   *
+   * @return list<int>
+   *   The missing report IDs.
+   */
+  public function orphanedReports(): array {
+    $reports = [];
+    $tables = [
+      'markaspot_agent_check',
+      'markaspot_agent_proposal',
+      'markaspot_agent_decision_block',
+      'markaspot_agent_event',
+      'key_value',
+    ];
+    foreach ($tables as $table) {
+      $query = $this->database->select($table, 'r');
+      $field = 'nid';
+      $join = 'r.nid';
+      if ($table === 'key_value') {
+        // Drupal creates this table on the first write.
+        if (!$this->database->schema()->tableExists($table)) {
+          break;
+        }
+        $field = 'name';
+        $join = 'CAST(r.name AS DECIMAL(20, 0))';
+        $query->condition('r.collection', AgentCheckSave::PUBLICATION_COLLECTION);
+      }
+      $query->leftJoin('node', 'n', "n.nid = $join");
+      $query->fields('r', [$field])->isNull('n.nid')->isNotNull('r.' . $field);
+      if ($reports !== []) {
+        $query->condition('r.' . $field, $reports, 'NOT IN');
+      }
+      $ids = $query->distinct()->orderBy('r.' . $field)
+        ->range(0, self::ORPHAN_REPORT_BATCH_SIZE - count($reports))->execute()->fetchCol();
+      $reports = array_merge($reports, array_map('intval', $ids));
+      if (count($reports) === self::ORPHAN_REPORT_BATCH_SIZE) {
+        break;
+      }
+    }
+    return $reports;
+  }
+
+  /**
    * Expires working records and events before the local calendar cutoff.
    */
   public function expireRecords(int $cutoff): void {
-    $this->database->delete('markaspot_agent_event')->condition('recorded_at', $cutoff, '<')->execute();
-    $after = 0;
-    do {
-      $checks = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['check_id'])
-        ->condition('started_at', $cutoff, '<')->isNotNull('ended_at')->condition('check_id', $after, '>')
-        ->distinct()->orderBy('check_id')->range(0, 100)->execute()->fetchCol();
-      foreach ($checks as $check) {
-        $after = (int) $check;
-        $this->expireAttempts($after, $cutoff);
-      }
-    } while (count($checks) === 100);
+    $events = $this->database->select('markaspot_agent_event', 'e')->fields('e', ['id'])
+      ->condition('recorded_at', $cutoff, '<')->orderBy('recorded_at')->orderBy('id')
+      ->range(0, self::RETENTION_BATCH_SIZE)->execute()->fetchCol();
+    if ($events !== []) {
+      $this->database->delete('markaspot_agent_event')->condition('id', $events, 'IN')->execute();
+    }
+
+    $expired = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['id', 'check_id'])
+      ->condition('started_at', $cutoff, '<')->isNotNull('ended_at')->orderBy('started_at')->orderBy('id')
+      ->range(0, self::RETENTION_BATCH_SIZE)->execute()->fetchAllKeyed();
+    $byCheck = [];
+    foreach ($expired as $attempt => $check) {
+      $byCheck[$check][] = $attempt;
+    }
+    foreach ($byCheck as $check => $attempts) {
+      $this->expireAttempts((int) $check, $attempts, $cutoff);
+    }
 
     // Keep a check while a retained attempt still needs its report binding.
     $attempts = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['check_id']);
-    $this->database->delete('markaspot_agent_check')->isNull('pending_slot')
-      ->condition('finished_at', $cutoff, '<')->condition('id', $attempts, 'NOT IN')->execute();
+    $checks = $this->database->select('markaspot_agent_check', 'c')->fields('c', ['id'])->isNull('pending_slot')
+      ->condition('finished_at', $cutoff, '<')->condition('id', $attempts, 'NOT IN')
+      ->orderBy('finished_at')->orderBy('id')->range(0, self::RETENTION_BATCH_SIZE)->execute()->fetchCol();
+    if ($checks !== []) {
+      $this->database->delete('markaspot_agent_check')->condition('id', $checks, 'IN')
+        ->condition('id', $attempts, 'NOT IN')->execute();
+    }
   }
 
   /**
    * Expires attempt logs without restoring a pending check's used allowance.
+   *
+   * @param int $check
+   *   The check ID.
+   * @param list<int|string> $ids
+   *   The selected attempt IDs for this check.
+   * @param int $cutoff
+   *   The local calendar cutoff timestamp.
    */
-  private function expireAttempts(int $check, int $cutoff): void {
-    $this->atomic(function () use ($check, $cutoff): void {
+  private function expireAttempts(int $check, array $ids, int $cutoff): void {
+    $this->atomic(function () use ($check, $ids, $cutoff): void {
       $row = $this->database->select('markaspot_agent_check', 'c')->fields('c', ['pending_slot'])
         ->condition('id', $check)->forUpdate()->execute()->fetchAssoc();
       if ($row === FALSE) {
         return;
       }
       $attempts = $this->database->select('markaspot_agent_attempt', 'a')
-        ->fields('a', ['id', 'request_count', 'request_ms'])->condition('check_id', $check)
+        ->fields('a', ['id', 'request_count', 'request_ms'])->condition('check_id', $check)->condition('id', $ids, 'IN')
         ->condition('started_at', $cutoff, '<')->isNotNull('ended_at')
         ->orderBy('id')->forUpdate()->execute()->fetchAll(FetchAs::Associative);
       if ($attempts !== [] && $row['pending_slot'] !== NULL) {

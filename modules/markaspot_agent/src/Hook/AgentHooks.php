@@ -126,7 +126,7 @@ final class AgentHooks {
             $original = $this->entityTypeManager->getStorage('node')->load($node->id());
           }
           if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
-            $this->discardUnverifiedFieldLines($node);
+            $this->discardUnverifiedSaveText($node);
             return;
           }
           $original = $original->getUntranslated();
@@ -185,7 +185,7 @@ final class AgentHooks {
     }
     catch (\Throwable) {
       // A failed capture leaves the proposal open without affecting the save.
-      $this->discardUnverifiedFieldLines($node);
+      $this->discardUnverifiedSaveText($node);
       $this->signalSaveFailure($node, $proposal['id'] ?? NULL);
     }
   }
@@ -205,7 +205,7 @@ final class AgentHooks {
     catch (\Throwable) {
       $update = $this->updates[$node] ?? NULL;
       unset($this->updates[$node]);
-      $this->discardUnverifiedFieldLines($node);
+      $this->discardUnverifiedSaveText($node);
       $this->signalSaveFailure($node, $update['proposal'] ?? NULL, $update['revision'] ?? NULL);
     }
   }
@@ -219,6 +219,7 @@ final class AgentHooks {
     $savepoint = NULL;
     $update = NULL;
     $failed = FALSE;
+    $clearText = TRUE;
     try {
       // Group can re-save the same node object while changing a relationship.
       if (!isset($this->updates[$node]) || $this->updates[$node]['relationship'] !== _markaspot_group_is_syncing()) {
@@ -234,13 +235,16 @@ final class AgentHooks {
       $savepoint = $this->database->startTransaction();
       $storage = $this->entityTypeManager->getStorage('node');
       $nid = (int) $node->id();
-      UncachedReads::run(function () use ($storage, $nid, $update): void {
+      UncachedReads::run(function () use ($storage, $nid, $update, &$clearText): void {
         // A later product hook may still roll the report transaction back.
         $stored = $storage->load($nid);
         if (!$stored instanceof NodeInterface) {
           throw new \UnexpectedValueException('The saved default report could not be loaded.');
         }
-        $this->applySave($stored->getUntranslated(), $update, $update['revision']);
+        $report = $stored->getUntranslated();
+        $clearText = $update['original'] !== NULL
+          && AgentReportVisibility::bodyText($update['original']) !== AgentReportVisibility::bodyText($report);
+        $this->applySave($report, $update, $update['revision'], $clearText);
       });
       $savepoint->commitOrRelease();
     }
@@ -264,7 +268,7 @@ final class AgentHooks {
         $failed = TRUE;
       }
       if ($failed) {
-        $this->discardUnverifiedFieldLines($node);
+        $this->discardUnverifiedSaveText($node, $clearText);
         $this->signalSaveFailure($node, $update['proposal'] ?? NULL, $update['revision'] ?? NULL);
       }
     }
@@ -312,8 +316,10 @@ final class AgentHooks {
    *   The captured report save.
    * @param int $revision
    *   The outer revision responsible for the transition.
+   * @param bool $savedTextChanged
+   *   Whether the default body differs from the original.
    */
-  private function applySave(NodeInterface $report, array $update, int $revision): void {
+  private function applySave(NodeInterface $report, array $update, int $revision, bool $savedTextChanged): void {
     $nid = (int) $report->id();
     $original = $update['original'];
     $capability = ProposalStore::CATEGORY_CAPABILITY;
@@ -321,7 +327,6 @@ final class AgentHooks {
     $category = $this->category($report);
     $previousCategory = $original === NULL ? NULL : $this->category($original);
     $categoryChanged = $original !== NULL && $previousCategory !== $category;
-    $savedTextChanged = $original !== NULL && AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($report);
     if ($original !== NULL && ($update['relationship'] || $this->proposals->hasFieldLine($nid, $capability))) {
       if ($categoryChanged || $savedTextChanged) {
         $this->proposals->hideFieldLines($nid, $capability);
@@ -331,6 +336,9 @@ final class AgentHooks {
       }
     }
     if ($update['relationship']) {
+      if ($savedTextChanged) {
+        $this->records->clearResultText($nid);
+      }
       return;
     }
 
@@ -504,8 +512,39 @@ final class AgentHooks {
   #[Hook('node_delete')]
   public function deleteReport(NodeInterface $node): void {
     if ($node->bundle() === 'service_request') {
-      $this->records->deleteReport((int) $node->id());
-      $this->checkSave->forgetPublication((int) $node->id());
+      $this->cleanupReport((int) $node->id());
+    }
+  }
+
+  /**
+   * Retries cleanup for reports whose deletion committed without it.
+   */
+  #[Hook('cron', order: Order::Last)]
+  public function cleanupDeletedReports(): void {
+    foreach ($this->records->orphanedReports() as $nid) {
+      $this->cleanupReport($nid);
+    }
+  }
+
+  /**
+   * Keeps cleanup atomic and isolates failure from the product transaction.
+   */
+  private function cleanupReport(int $nid): void {
+    $savepoint = NULL;
+    try {
+      $savepoint = $this->database->startTransaction();
+      $this->records->deleteReport($nid);
+      $this->checkSave->forgetPublication($nid);
+      $savepoint->commitOrRelease();
+    }
+    catch (\Throwable) {
+      $this->rollBackSavepoint($savepoint);
+      try {
+        $this->logger->warning('markaspot_agent.report_cleanup_failed');
+      }
+      catch (\Throwable) {
+        // The logger must not interrupt report deletion either.
+      }
     }
   }
 
@@ -526,13 +565,23 @@ final class AgentHooks {
   }
 
   /**
-   * Discards evidence that could still match after a failed in-place save.
+   * Erases stale text and hides field lines after a failed agent save step.
    */
-  private function discardUnverifiedFieldLines(NodeInterface $node): void {
-    try {
-      if (!$node->isNew() && $node->bundle() === 'service_request' && $node->isDefaultRevision()) {
-        $this->proposals->hideFieldLines((int) $node->id(), ProposalStore::CATEGORY_CAPABILITY);
+  private function discardUnverifiedSaveText(NodeInterface $node, bool $clearText = TRUE): void {
+    if ($node->isNew() || $node->bundle() !== 'service_request' || !$node->isDefaultRevision()) {
+      return;
+    }
+    $nid = (int) $node->id();
+    if ($clearText) {
+      try {
+        $this->records->withReportLock($nid, fn () => $this->records->clearResultText($nid));
       }
+      catch (\Throwable) {
+        // Still hide the field lines if the text could not be cleared.
+      }
+    }
+    try {
+      $this->proposals->hideFieldLines($nid, ProposalStore::CATEGORY_CAPABILITY);
     }
     catch (\Throwable) {
       // Product saves must succeed independently of the agent's writes.
@@ -556,7 +605,7 @@ final class AgentHooks {
           $transaction = NULL;
         }
         catch (\Throwable) {
-          if (!$this->rollBackRecovery($transaction)) {
+          if (!$this->rollBackSavepoint($transaction)) {
             // A failed rollback leaves the connection's state uncertain.
             return;
           }
@@ -641,7 +690,7 @@ final class AgentHooks {
   /**
    * Guards rollback and transaction destruction.
    */
-  private function rollBackRecovery(?Transaction &$transaction): bool {
+  private function rollBackSavepoint(?Transaction &$transaction): bool {
     $rolledBack = TRUE;
     try {
       $transaction?->rollBack();

@@ -46,13 +46,16 @@ final class AgentErasureHooks {
   }
 
   /**
-   * Recognizes the irreversible rename made by group member anonymization.
+   * Recognizes the combined account changes made by member anonymization.
    */
   #[Hook('user_update')]
   public function anonymizeAccount(UserInterface $account): void {
     $original = $account->getOriginal();
-    if ($original instanceof UserInterface && $account->getAccountName() !== $original->getAccountName()
-      && $account->getAccountName() === 'anonymized_' . $account->id()) {
+    $name = 'anonymized_' . $account->id();
+    $mail = $name . '@deleted.invalid';
+    if ($original instanceof UserInterface
+      && $account->getAccountName() === $name && $account->getEmail() === $mail && $account->isBlocked()
+      && ($original->getAccountName() !== $name || $original->getEmail() !== $mail || !$original->isBlocked())) {
       $this->deleteAccount($account);
     }
   }

@@ -9,6 +9,8 @@ use Drupal\Core\Database\Statement\FetchAs;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Order\Order;
+use Drupal\markaspot_agent\Enum\CheckState;
+use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Hook\AgentHooks;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\node\NodeInterface;
@@ -20,7 +22,7 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
  */
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
-final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
+final class AgentSaveRecoveryKernelTest extends AgentRecordTestBase {
 
   /**
    * Revision seen on the last outer report update.
@@ -396,6 +398,38 @@ final class AgentSaveRecoveryKernelTest extends AgentReportTestBase {
     $this->runCron();
     $this->assertNotNull($this->outerRevision);
     $this->assertLateEnd($this->outerRevision, (int) $this->target->id());
+  }
+
+  /**
+   * Erases derived text immediately after a failed capture of an in-place edit.
+   */
+  public function testInPlaceBodyEditErasesResultTextAfterFailedCapture(): void {
+    $nid = (int) $this->report->id();
+    $revision = (int) $this->report->getRevisionId();
+    $input = $this->input(report: $nid, text: 'Original text', revision: $revision);
+    $ended = $this->openProposal($this->records->createCheck($input), 'Fictional reason.');
+    $this->assertTrue($this->records->decideProposal($ended, ProposalEnd::Rejected, $this->person(), [8], lineRevision: $revision));
+    $result = $this->records->createCheck($input);
+    $this->assertTrue($this->records->recordCheckResult($result, CheckState::Matches, [8], sentence: 'Fictional result.'));
+    $this->proposal = $this->propose($this->report, target: $this->third);
+    $this->assertSame('Fictional reason.', $this->stored('markaspot_agent_proposal', $ended)['reasoning']);
+    $this->assertSame('Fictional result.', $this->stored('markaspot_agent_check', $result)['result_sentence']);
+
+    $this->overwriteRevision = TRUE;
+    $this->withCookieAccount(function (): void {
+      $provider = $this->createMock(AuthenticationProviderInterface::class);
+      $provider->expects($this->once())->method('applies')->willThrowException(new \RuntimeException('Fictional capture failure.'));
+      $this->container->get('authentication_collector')->addProvider($provider, 'fixture_failure', 100);
+      $this->report->set('body', ['value' => 'Edited text', 'format' => 'plain_text']);
+      $this->report->set('field_category', $this->target->id())->save();
+    });
+
+    $this->assertSame($revision, $this->outerRevision);
+    $this->assertSame('Edited text', $this->assertStoredCategory($this->target)->get('body')->value);
+    $this->assertSignal(0);
+    $this->assertOpen();
+    $this->assertNull($this->stored('markaspot_agent_proposal', $ended)['reasoning']);
+    $this->assertNull($this->stored('markaspot_agent_check', $result)['result_sentence']);
   }
 
   /**

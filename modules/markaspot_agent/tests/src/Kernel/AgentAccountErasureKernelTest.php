@@ -63,6 +63,11 @@ final class AgentAccountErasureKernelTest extends AgentDashboardTestBase {
           $actor->block()->save();
           break;
 
+        case 'rename-active':
+          $this->assertTrue($actor->isActive());
+          $actor->setUsername('anonymized_' . $uid)->save();
+          break;
+
         case 'delete':
           $actor->delete();
           break;
@@ -78,7 +83,7 @@ final class AgentAccountErasureKernelTest extends AgentDashboardTestBase {
       }
     });
 
-    $erased = $transition !== 'block-and-unblock';
+    $erased = !in_array($transition, ['block-and-unblock', 'rename-active'], TRUE);
     $this->assertAuthors($erased ? NULL : $uid);
     if ($erased) {
       $snapshot['end_actor_id'] = NULL;
@@ -107,6 +112,7 @@ final class AgentAccountErasureKernelTest extends AgentDashboardTestBase {
       ['delete'],
       ['anonymize'],
       ['block-and-unblock'],
+      ['rename-active'],
     ];
   }
 

@@ -10,6 +10,7 @@ use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
+use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Enum\ToolName;
@@ -45,6 +46,13 @@ final class AgentRetentionKernelTest extends AgentRecordTestBase {
     $clock = $this->container->get('datetime.time');
     $settings = $this->container->get(AgentSettings::class);
     $city = (int) $this->city->id();
+    $reports = [];
+    $revisions = [];
+    foreach ([91, 90, 89, 'open'] as $fixture) {
+      $this->createReport(['request_id' => '2026-' . $fixture], openProposal: FALSE);
+      $reports[$fixture] = (int) $this->report->id();
+      $revisions[$fixture] = (int) $this->report->getRevisionId();
+    }
     $this->assertTrue($settings->enable($city));
     if ($state === 'unreachable') {
       $this->assertTrue($settings->start($city, $this->operator));
@@ -57,19 +65,16 @@ final class AgentRetentionKernelTest extends AgentRecordTestBase {
       $this->assertTrue($settings->disable($city));
     }
 
-    $this->createReport(openProposal: FALSE);
-    $nid = (int) $this->report->id();
-    $revision = (int) $this->report->getRevisionId();
     foreach ([91 => '2025-12-31 23:59:59', 90 => '2026-01-01 00:00:00', 89 => '2026-01-02 00:00:00'] as $day => $date) {
       $clock->now = (new \DateTimeImmutable($date, $zone))->getTimestamp();
-      $check = $this->records->createCheck($this->input(report: $day === 91 ? $nid : $day, text: 'Original text', revision: $revision));
+      $check = $this->records->createCheck($this->input(report: $reports[$day], text: 'Original text', revision: $revisions[$day]));
       $attempt = $this->workLog($check);
       $this->assertTrue($this->records->finishAttempt($attempt, 1, 25, 30));
       $proposal = $this->openProposal($check, 'Retained reasoning.');
-      $this->assertTrue($this->records->decideProposal($proposal, ProposalEnd::Rejected, $this->person(), [8], lineRevision: $revision));
+      $this->assertTrue($this->records->decideProposal($proposal, ProposalEnd::Rejected, $this->person(), [8], lineRevision: $revisions[$day]));
       if ($day === 91) {
         $retainedProposal = $this->stored('markaspot_agent_proposal', $proposal);
-        $open = $this->records->createCheck($this->input(report: 101));
+        $open = $this->records->createCheck($this->input(report: $reports['open']));
         $attempt = $this->workLog($open);
         $this->assertTrue($this->records->finishAttempt($attempt, 8, 25, 30, AttemptError::NoResult));
         $this->assertFalse($this->records->hasRequestAllowance($open));
@@ -77,14 +82,10 @@ final class AgentRetentionKernelTest extends AgentRecordTestBase {
       }
     }
     $clock->now = (new \DateTimeImmutable('2026-04-01 00:30:00', $zone))->getTimestamp();
-    $this->container->get('module_handler')->invokeAllWith('cron', static function (callable $hook, string $module): void {
-      if ($module === 'markaspot_agent') {
-        $hook();
-      }
-    });
+    $this->runAgentCron();
 
     $checks = $this->rows('markaspot_agent_check');
-    $this->assertSame([101, 90, 89], array_map('intval', array_column($checks, 'nid')));
+    $this->assertSame([$reports['open'], $reports[90], $reports[89]], array_map('intval', array_column($checks, 'nid')));
     $this->assertSame(1, (int) $checks[0]['pending_slot']);
     $this->assertFalse($this->records->hasRequestAllowance($open));
     $this->assertSame(Cause::NoResult, $this->records->pendingFailure($open));
@@ -94,9 +95,9 @@ final class AgentRetentionKernelTest extends AgentRecordTestBase {
       $this->assertSame(array_map('intval', array_column($remainingAttempts, 'id')), array_map('intval', array_column($this->rows('markaspot_agent_' . $table), 'attempt_id')));
     }
     $reportEvents = array_filter($this->events(), static fn (array $event): bool => $event['nid'] !== NULL);
-    $this->assertSame([90, 90, 89, 89], array_values(array_map('intval', array_column($reportEvents, 'nid'))));
+    $this->assertSame([$reports[90], $reports[90], $reports[89], $reports[89]], array_values(array_map('intval', array_column($reportEvents, 'nid'))));
     $this->assertSame($retainedProposal, $this->stored('markaspot_agent_proposal', (int) $retainedProposal['id']));
-    $this->assertTrue($this->container->get(ProposalStore::class)->isTargetBlocked($nid, (int) $this->target->id(), 'category'));
+    $this->assertTrue($this->container->get(ProposalStore::class)->isTargetBlocked($reports[91], (int) $this->target->id(), 'category'));
   }
 
   /**
@@ -154,6 +155,105 @@ final class AgentRetentionKernelTest extends AgentRecordTestBase {
     $next = $this->records->createCheck($this->input(report: $other));
     $this->assertTrue($this->records->recordCheckResult($next, CheckState::Matches, [8]));
     $this->assertSame((int) $events[1]['id'] + 1, (int) $this->events()[2]['id']);
+  }
+
+  /**
+   * A cleanup failure leaves the delete committed and cron removes the residue.
+   */
+  public function testFailedDeleteCleanupRetriesWithoutAnEvent(): void {
+    $this->enableModules(['dblog']);
+    $this->installSchema('dblog', ['watchdog']);
+    $this->createReport(openProposal: FALSE);
+    $nid = (int) $this->report->id();
+    $city = (int) $this->city->id();
+    $publication = $this->container->get(AgentCheckSave::class);
+    $publication->rememberPublication($nid, $city);
+    $publication->rememberPublication($nid + 100, $city);
+    $check = $this->records->createCheck($this->input(report: $nid));
+    $attempt = $this->workLog($check);
+    $proposal = $this->openProposal($check);
+    $this->assertTrue($this->records->decideProposal($proposal, ProposalEnd::Rejected, $this->person(), [8]));
+    $events = $this->events();
+    $schema = $this->database->schema();
+    $schema->renameTable('markaspot_agent_event', 'fixture_agent_event');
+    try {
+      $this->report->delete();
+    }
+    finally {
+      $schema->renameTable('fixture_agent_event', 'markaspot_agent_event');
+    }
+
+    $this->assertNull($this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($nid));
+    $this->assertSame($city, $publication->publicationCity($nid));
+    $this->assertSame($events, $this->events());
+    $this->assertSame($nid, (int) $this->stored('markaspot_agent_check', $check)['nid']);
+    $this->assertSame($check, (int) $this->stored('markaspot_agent_attempt', $attempt)['check_id']);
+    $this->assertSame($nid, (int) $this->stored('markaspot_agent_proposal', $proposal)['nid']);
+    $this->assertSame(['markaspot_agent.report_cleanup_failed'], $this->database->select('watchdog', 'w')
+      ->fields('w', ['message'])->condition('type', 'markaspot_agent')->execute()->fetchCol());
+
+    $this->runAgentCron();
+
+    $this->assertNull($publication->publicationCity($nid));
+    $this->assertNull($publication->publicationCity($nid + 100));
+    foreach (['check', 'proposal', 'decision_block', 'attempt', 'request', 'tool_call', 'event'] as $table) {
+      $this->assertSame(0, (int) $this->database->select('markaspot_agent_' . $table)->countQuery()->execute()->fetchField(), $table);
+    }
+    $next = $this->records->createCheck($this->input(report: $nid + 100));
+    $this->assertTrue($this->records->recordCheckResult($next, CheckState::Matches, [8]));
+    $this->assertSame((int) $events[1]['id'] + 1, (int) $this->events()[0]['id']);
+  }
+
+  /**
+   * Caps each retention batch and transfers all attempt usage over two runs.
+   */
+  public function testRetentionBacklogDrainsOverTwoRuns(): void {
+    $clock = $this->container->get('datetime.time');
+    $clock->now = 1;
+    $this->createReport(openProposal: FALSE);
+    $nid = (int) $this->report->id();
+    $input = $this->input(report: $nid);
+    $ended = $this->records->createCheck($input);
+    $this->assertTrue($this->records->recordCheckResult($ended, CheckState::Matches, [8]));
+    $template = $this->stored('markaspot_agent_check', $ended);
+    unset($template['id']);
+    $open = $this->records->createCheck($input);
+    $checks = $this->database->insert('markaspot_agent_check')->fields(array_keys($template));
+    $attempts = $this->database->insert('markaspot_agent_attempt')
+      ->fields(['check_id', 'started_at', 'ended_at', 'counted', 'request_count', 'request_ms']);
+    $events = $this->database->insert('markaspot_agent_event')->fields(['nid', 'recorded_at', 'kind']);
+    for ($i = 0; $i < 1000; $i++) {
+      $checks->values(array_values($template));
+      $attempts->values([$open, 1, 2, 1, 1, 4]);
+      $events->values([$nid, 1, EventKind::Matches->value]);
+    }
+    $checks->execute();
+    $attempts->values([$open, 1, 2, 1, 1, 4])->execute();
+    $events->execute();
+    $clock->now = 100 * 86400;
+
+    foreach ([1000 => 1, 1001 => 0] as $expired => $remaining) {
+      $this->runAgentCron();
+
+      $this->assertCount($remaining, $this->events());
+      $this->assertCount($remaining, $this->rows('markaspot_agent_attempt'));
+      $this->assertCount($remaining + 1, $this->rows('markaspot_agent_check'));
+      $pending = $this->stored('markaspot_agent_check', $open);
+      $this->assertSame(1, (int) $pending['pending_slot']);
+      $this->assertSame($expired, (int) $pending['expired_request_count']);
+      $this->assertSame($expired * 4, (int) $pending['expired_request_ms']);
+    }
+  }
+
+  /**
+   * Runs the agent's real cron hooks in their registered order.
+   */
+  private function runAgentCron(): void {
+    $this->container->get('module_handler')->invokeAllWith('cron', static function (callable $hook, string $module): void {
+      if ($module === 'markaspot_agent') {
+        $hook();
+      }
+    });
   }
 
   /**
