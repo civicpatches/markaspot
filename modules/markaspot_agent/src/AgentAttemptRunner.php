@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\markaspot_agent;
 
 use Drupal\Core\Queue\QueueFactory;
+use Drupal\Core\Queue\QueueInterface;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Exception\AgentRequestException;
@@ -34,14 +35,17 @@ final class AgentAttemptRunner {
 
   /**
    * Recovers abandoned attempts and recreates wake-ups for all due work.
+   *
+   * @return int
+   *   The number of due reports considered.
    */
-  public function schedule(): void {
-    $age = $this->records->oldestWaitingAge();
+  public function schedule(?int $cityScope = NULL, ?QueueInterface $queue = NULL): int {
+    $age = $this->records->oldestWaitingAge($cityScope);
     if ($age !== NULL) {
       $this->signals->oldestWaiting($age);
     }
     $after = 0;
-    while ($expired = $this->records->expiredAttempts($after)) {
+    while ($expired = $this->records->expiredAttempts($after, $cityScope)) {
       foreach ($expired as $attempt => $check) {
         $this->signals->hangingAttempt($check, $attempt);
         try {
@@ -55,12 +59,14 @@ final class AgentAttemptRunner {
     }
 
     if ($this->loops->find(ProposalStore::CATEGORY_CAPABILITY) === NULL || $this->settings->requestInstallation()['paused']) {
-      return;
+      return 0;
     }
-    $queue = $this->queues->get(self::QUEUE);
+    $queue ??= $this->queues->get(self::QUEUE);
     $enabled = [];
     $after = 0;
-    while ($due = $this->records->dueChecks($after)) {
+    $considered = 0;
+    while ($due = $this->records->dueChecks($after, $cityScope)) {
+      $considered += count($due);
       foreach ($due as $check => $city) {
         $enabled[$city] ??= $this->settings->localRequestError($city) === NULL;
         if ($enabled[$city]) {
@@ -69,16 +75,20 @@ final class AgentAttemptRunner {
       }
       $after = array_key_last($due);
     }
+    return $considered;
   }
 
   /**
    * Treats a queue item only as a hint and rechecks all admission facts.
+   *
+   * @return bool
+   *   Whether the worker handled a due check.
    */
-  public function wake(int $check): void {
+  public function wake(int $check): bool {
     $capability = ProposalStore::CATEGORY_CAPABILITY;
     $city = $this->records->dueCity($check);
     if ($city === NULL || $this->loops->find($capability) === NULL) {
-      return;
+      return FALSE;
     }
     $installation = $this->settings->requestInstallation();
     $probe = $installation['disruption'] !== NULL;
@@ -87,14 +97,14 @@ final class AgentAttemptRunner {
     }
     catch (AgentRequestException) {
       // The checks table will offer this check again when work is allowed.
-      return;
+      return FALSE;
     }
     if ($probe && !$installation['probe_due']) {
-      return;
+      return FALSE;
     }
     if (!$probe && ($cause = $this->records->pendingFailure($check)) !== NULL) {
       $this->tools->finishPendingCheck($check, $cause);
-      return;
+      return TRUE;
     }
     if (!$this->records->hasRequestAllowance($check)) {
       if ($probe) {
@@ -102,17 +112,17 @@ final class AgentAttemptRunner {
           $this->destination->probeInstallation($city);
         }
         catch (AgentRequestException) {
-          return;
+          return FALSE;
         }
       }
       $this->tools->finishPendingCheck($check, Cause::NoResult);
-      return;
+      return TRUE;
     }
     if ($this->tools->prepare($check, probe: $probe) === NULL) {
       $this->tools->finishPendingCheck($check, NULL);
-      return;
+      return TRUE;
     }
-    $this->sessions->run($check, $capability, $this->records->beginAttempt(...), $probe);
+    return $this->sessions->run($check, $capability, $this->records->beginAttempt(...), $probe) !== NULL;
   }
 
 }

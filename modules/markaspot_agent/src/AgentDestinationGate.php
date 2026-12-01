@@ -34,6 +34,7 @@ final class AgentDestinationGate {
     private readonly Connection $admissionConnection,
     private readonly TimeInterface $time,
     private readonly AgentOperatorSignals $signals,
+    private readonly ?AgentCronTransaction $timing = NULL,
   ) {}
 
   /**
@@ -102,6 +103,27 @@ final class AgentDestinationGate {
   }
 
   /**
+   * Checks the registered combination without changing operational state.
+   *
+   * @return array{provider: ?string, model: ?string, host: ?string, api_version?: ?string, outcome: string}
+   *   The allowlisted probe result.
+   */
+  public function checkConnection(): array {
+    return AgentConnectionProbe::check(
+      $this->client->toolChatTarget(...),
+      $this->sendStageOne(...),
+      $this->settings->requestInstallation()['model'],
+    );
+  }
+
+  /**
+   * Dispatches Stage 1 tool chat from the gate's single call site.
+   */
+  private function sendStageOne(array $messages, array $tools, array $options): array {
+    return $this->client->chatWithTools($messages, $tools, $options);
+  }
+
+  /**
    * Applies the same admission, budget and one-send policy to both paths.
    */
   private function sendForCity(
@@ -116,7 +138,13 @@ final class AgentDestinationGate {
     ?int $attempt,
     ?float $startedAt,
   ): array {
-    if ($this->database->inTransaction()) {
+    if ($this->timing !== NULL) {
+      if (!$this->timing->contains($this->database) || $this->admissionConnection !== $this->database
+        || !$this->client instanceof AgentCronClient) {
+        throw new \LogicException('Cron timing requires one rollback-only connection and its local transport.');
+      }
+    }
+    elseif ($this->database->inTransaction()) {
       throw new \LogicException('Commit report work before sending an agent request.');
     }
     return AgentLockWait::during($this->admissionConnection, fn (): array => $this->request(
@@ -228,7 +256,7 @@ final class AgentDestinationGate {
         $recordBound = $attempt === NULL ? NULL : fn (int $bound) => $this->records->recordRequestBound($attempt, $bound);
         $dispatchedAt = $this->time->getCurrentMicroTime();
         try {
-          $result = AgentRequestBound::withTransportTimeout($timeout, fn (): array => $this->client->chatWithTools($messages, $tools, [
+          $result = AgentRequestBound::withTransportTimeout($timeout, fn (): array => $this->sendStageOne($messages, $tools, [
             'expect_target' => $expected->fields(),
             'max_tokens' => AgentRequestBound::ANSWER_LIMIT,
             'timeout' => min($timeout, AgentRequestBound::REQUEST_TIMEOUT),

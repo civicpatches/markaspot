@@ -343,7 +343,7 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
    * Creates Drush commands for direct invocation with captured output.
    */
   private function commands(?BufferedOutput $output = NULL, ?AgentSettings $settings = NULL): AgentCommands {
-    $commands = $settings === NULL ? AgentCommands::create($this->container) : new AgentCommands($settings);
+    $commands = $settings === NULL ? AgentCommands::create($this->container) : new AgentCommands($settings, $this->container);
     $commands->setInput(new ArrayInput([]));
     $commands->setOutput($output ?? new BufferedOutput());
     return $commands;

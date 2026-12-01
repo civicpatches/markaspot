@@ -5,21 +5,29 @@ declare(strict_types=1);
 namespace Drupal\markaspot_agent\Drush\Commands;
 
 use Drupal\markaspot_agent\AgentBudget;
+use Drupal\markaspot_agent\AgentCronTiming;
+use Drupal\markaspot_agent\AgentDestinationGate;
+use Drupal\markaspot_agent\AgentReportVisibility;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Record\ModelIdentity;
+use Drupal\markaspot_open311\Plugin\rest\resource\GeoreportRequestIndexResource;
 use Drush\Attributes as CLI;
 use Drush\Commands\DrushCommands;
+use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
 /**
- * Operator-only writes for agent settings.
+ * Operator commands for agent settings and pre-pilot verification.
  */
 final class AgentCommands extends DrushCommands {
 
   /**
    * Constructs the operator commands.
    */
-  public function __construct(private readonly AgentSettings $settings) {
+  public function __construct(
+    private readonly AgentSettings $settings,
+    private readonly ContainerInterface $container,
+  ) {
     parent::__construct();
   }
 
@@ -27,7 +35,7 @@ final class AgentCommands extends DrushCommands {
    * Creates the command object from the Drupal container.
    */
   public static function create(ContainerInterface $container): self {
-    return new self($container->get(AgentSettings::class));
+    return new self($container->get(AgentSettings::class), $container);
   }
 
   /**
@@ -73,6 +81,66 @@ final class AgentCommands extends DrushCommands {
       $this->settings->enterCombination($city, new ModelIdentity($provider, $model, strtolower($host), $apiVersion));
       return TRUE;
     }, 'Tested combination recorded.', '');
+  }
+
+  /**
+   * Checks the registered provider connection with one synthetic tool.
+   */
+  #[CLI\Command(name: 'mas:agent:check-connection')]
+  public function checkConnection(): int {
+    try {
+      $result = $this->container->get(AgentDestinationGate::class)->checkConnection();
+    }
+    catch (\Throwable) {
+      $result = ['provider' => NULL, 'model' => NULL, 'host' => NULL, 'outcome' => 'no_message'];
+    }
+    $this->writeResult($result);
+    return $result['outcome'] === 'ok' ? self::EXIT_SUCCESS : self::EXIT_FAILURE;
+  }
+
+  /**
+   * Compares agent visibility with anonymous GeoReport on a scrubbed copy.
+   */
+  #[CLI\Command(name: 'mas:agent:compare-georeport')]
+  #[CLI\Argument(name: 'city', description: 'Root jurisdiction ID on a scrubbed copy.')]
+  public function compareGeoReport(int $city): int {
+    try {
+      $list = $this->container->get('plugin.manager.rest')->createInstance('georeport_request_index_resource');
+      assert($list instanceof GeoreportRequestIndexResource);
+      $result = $this->container->get(AgentReportVisibility::class)->compareWithGeoReport($city, $list);
+    }
+    catch (\Throwable) {
+      return self::EXIT_FAILURE;
+    }
+    $this->writeResult($result);
+    return $result['agent_only'] === [] && $result['georeport_only'] === [] ? self::EXIT_SUCCESS : self::EXIT_FAILURE;
+  }
+
+  /**
+   * Times one city's existing due work on a scrubbed copy without a model.
+   */
+  #[CLI\Command(name: 'mas:agent:time-cron')]
+  #[CLI\Argument(name: 'city', description: 'Root jurisdiction ID with due checks.')]
+  #[CLI\Option(name: 'scrubbed-copy', description: 'Confirm that the database is a scrubbed copy.')]
+  public function timeCron(int $city, array $options = ['scrubbed-copy' => FALSE]): int {
+    if (empty($options['scrubbed-copy'])) {
+      return self::EXIT_FAILURE;
+    }
+    try {
+      $result = $this->container->get(AgentCronTiming::class)->run($city, TRUE);
+    }
+    catch (\Throwable) {
+      return self::EXIT_FAILURE;
+    }
+    $this->writeResult($result);
+    return self::EXIT_SUCCESS;
+  }
+
+  /**
+   * Prints the verification data as one unstyled JSON object.
+   */
+  private function writeResult(array $result): void {
+    $this->output()->writeln(json_encode($result, JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
   }
 
   /**

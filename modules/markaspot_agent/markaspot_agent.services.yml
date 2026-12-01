@@ -51,6 +51,81 @@ services:
   Drupal\markaspot_agent\AgentAttemptRunner:
     arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentDestinationGate', '@Drupal\markaspot_agent\AgentTools', '@Drupal\markaspot_agent\Loop\AgentLoopRegistry', '@Drupal\markaspot_agent\Session\AgentSessionRunner', '@queue', '@Drupal\markaspot_agent\AgentOperatorSignals']
 
+  Drupal\markaspot_agent\AgentCronTiming:
+    arguments: ['@markaspot_agent.timing.transaction', '@markaspot_agent.timing.attempts', '@Drupal\markaspot_agent\AgentReportVisibility', '@datetime.time', '@account_switcher']
+
+  # The timing path has its own loop and transport. All its writes share the
+  # main connection so even the ordinarily independent budget rolls back.
+  markaspot_agent.timing.transaction:
+    class: Drupal\markaspot_agent\AgentCronTransaction
+    arguments: ['@database']
+
+  markaspot_agent.timing.logger:
+    class: Psr\Log\NullLogger
+
+  markaspot_agent.timing.signals:
+    class: Drupal\markaspot_agent\AgentOperatorSignals
+    arguments: ['@markaspot_agent.timing.logger']
+
+  markaspot_agent.timing.records:
+    parent: Drupal\markaspot_agent\AgentRecords
+    arguments:
+      0: '@markaspot_agent.timing.transaction'
+
+  markaspot_agent.timing.lock:
+    parent: Drupal\markaspot_agent\RunLock
+    arguments:
+      index_1: '@markaspot_agent.timing.records'
+      0: '@markaspot_agent.timing.transaction'
+
+  markaspot_agent.timing.budget:
+    parent: Drupal\markaspot_agent\AgentBudget
+    arguments:
+      index_0: '@database'
+      index_3: '@markaspot_agent.timing.signals'
+      0: '@markaspot_agent.timing.transaction'
+
+  markaspot_agent.timing.http_client:
+    class: GuzzleHttp\ClientInterface
+    factory: ['Drupal\markaspot_agent\AgentCronClient', httpClient]
+    arguments: ['@http_client_factory']
+
+  markaspot_agent.timing.tool_client:
+    class: Drupal\markaspot_agent\AgentCronClient
+    parent: markaspot_agent.tool_client
+    arguments:
+      index_0: '@markaspot_agent.timing.http_client'
+
+  markaspot_agent.timing.destination:
+    parent: Drupal\markaspot_agent\AgentDestinationGate
+    arguments:
+      index_0: '@markaspot_agent.timing.tool_client'
+      index_2: '@markaspot_agent.timing.budget'
+      index_3: '@markaspot_agent.timing.records'
+      index_6: '@database'
+      index_8: '@markaspot_agent.timing.signals'
+      0: '@markaspot_agent.timing.transaction'
+
+  markaspot_agent.timing.loop:
+    class: Drupal\markaspot_agent\Loop\AgentCronLoop
+    arguments: ['@Drupal\markaspot_agent\Loop\AgentLoopRegistry']
+
+  markaspot_agent.timing.loops:
+    class: Drupal\markaspot_agent\Loop\AgentLoopRegistry
+    arguments: [['@markaspot_agent.timing.loop']]
+
+  markaspot_agent.timing.sessions:
+    parent: Drupal\markaspot_agent\Session\AgentSessionRunner
+    arguments:
+      index_0: '@markaspot_agent.timing.loops'
+      index_1: '@markaspot_agent.timing.records'
+      index_2: '@markaspot_agent.timing.lock'
+      index_3: '@markaspot_agent.timing.destination'
+
+  markaspot_agent.timing.attempts:
+    class: Drupal\markaspot_agent\AgentAttemptRunner
+    arguments: ['@markaspot_agent.timing.records', '@Drupal\markaspot_agent\AgentSettings', '@markaspot_agent.timing.destination', '@Drupal\markaspot_agent\AgentTools', '@markaspot_agent.timing.loops', '@markaspot_agent.timing.sessions', '@queue', '@markaspot_agent.timing.signals']
+
   Drupal\markaspot_agent\Hook\AgentAttemptHooks:
     arguments: [!service_closure '@Drupal\markaspot_agent\AgentAttemptRunner']
 

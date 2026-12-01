@@ -40,6 +40,7 @@ final class AgentBudget {
     private readonly TimeInterface $time,
     private readonly ConfigFactoryInterface $config,
     private readonly AgentOperatorSignals $signals,
+    private readonly ?AgentCronTransaction $timing = NULL,
   ) {}
 
   /**
@@ -178,7 +179,7 @@ final class AgentBudget {
    * @template T
    */
   private function atomic(callable $change): mixed {
-    if ($this->database->inTransaction()) {
+    if ($this->database->inTransaction() && !$this->timing?->contains($this->database)) {
       throw new \LogicException('The city budget requires an independent transaction.');
     }
     $transaction = $this->database->startTransaction();

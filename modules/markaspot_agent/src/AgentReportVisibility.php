@@ -18,6 +18,7 @@ use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_group\Service\WorkspaceVisibilityInterface;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Drupal\markaspot_open311\Plugin\rest\resource\GeoreportRequestIndexResource;
 use Drupal\markaspot_open311\Service\GeoreportProcessorServiceInterface;
 use Drupal\markaspot_open311\Service\StatusClassifier;
 use Drupal\node\NodeInterface;
@@ -70,6 +71,49 @@ final class AgentReportVisibility {
   public function assess(int $report, ?int $city = NULL): array {
     $result = $this->inspect([$report], $city)[$report];
     return ['city' => $result['city'], 'reason' => $result['reason']];
+  }
+
+  /**
+   * Compares the agent's visibility rule with the anonymous GeoReport list.
+   *
+   * @return array{agent_count: int, georeport_count: int, agent_only: list<int>, georeport_only: list<int>}
+   *   Counts and sorted node IDs on either side of the difference.
+   */
+  public function compareWithGeoReport(int $city, GeoreportRequestIndexResource $list): array {
+    if ($city <= 0 || $this->rootOfArea($city) !== $city) {
+      throw new \InvalidArgumentException('An existing root city is required.');
+    }
+
+    return UncachedReads::run(fn () => $this->asAnonymous(function (AnonymousUserSession $anonymous) use ($city, $list): array {
+      $parameters = ['jurisdiction_id' => $city];
+      $this->publicHierarchy->resetCache();
+      $georeport = [];
+      if ($this->access->checkNamedRoute(self::PUBLIC_LIST_ROUTE, [], $anonymous)) {
+        [$query] = $list->buildListScope($parameters, $this->time->getRequestTime());
+        $georeport = array_values(array_map('intval', $query->execute()));
+      }
+
+      // Start before the list-specific filters so the agent can also surface
+      // an ID that the list excludes.
+      $candidates = $this->georeport->createNodeQuery($parameters, $anonymous)->execute();
+      $agent = [];
+      foreach (array_chunk(array_map('intval', $candidates), 100) as $batch) {
+        foreach ($this->inspect($batch, $city) as $id => $decision) {
+          if ($decision['reason'] === NULL) {
+            $agent[] = $id;
+          }
+        }
+      }
+
+      sort($agent, SORT_NUMERIC);
+      sort($georeport, SORT_NUMERIC);
+      return [
+        'agent_count' => count($agent),
+        'georeport_count' => count($georeport),
+        'agent_only' => array_values(array_diff($agent, $georeport)),
+        'georeport_only' => array_values(array_diff($georeport, $agent)),
+      ];
+    }, Request::create('/')));
   }
 
   /**
@@ -495,20 +539,23 @@ final class AgentReportVisibility {
    *
    * @param callable(\Drupal\Core\Session\AnonymousUserSession): T $callback
    *   The anonymous operation.
+   * @param \Symfony\Component\HttpFoundation\Request|null $request
+   *   An optional dedicated request for the anonymous operation.
    *
    * @return T
    *   The operation's result.
    *
    * @template T
    */
-  private function asAnonymous(callable $callback): mixed {
+  private function asAnonymous(callable $callback, ?Request $request = NULL): mixed {
     $anonymous = new AnonymousUserSession();
     $this->accountSwitcher->switchTo($anonymous);
-    $request = NULL;
     try {
       // Contrib entity query access expects a request, even in a worker.
       if ($this->requests->getCurrentRequest() === NULL) {
-        $request = Request::create('/');
+        $request ??= Request::create('/');
+      }
+      if ($request !== NULL) {
         $this->requests->push($request);
       }
       return $callback($anonymous);

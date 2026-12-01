@@ -45,6 +45,7 @@ final class RunLock {
   public function __construct(
     private readonly Connection $database,
     private readonly AgentRecords $records,
+    private readonly ?AgentCronTransaction $timing = NULL,
   ) {}
 
   /**
@@ -65,7 +66,7 @@ final class RunLock {
    * @template T
    */
   public function during(int $attempt, callable $run): mixed {
-    if (self::$attempt !== NULL || $this->database->inTransaction()) {
+    if (self::$attempt !== NULL || ($this->database->inTransaction() && !$this->timing?->contains($this->database))) {
       throw new \LogicException('The run lock requires an independent attempt.');
     }
     self::$attempt = $attempt;

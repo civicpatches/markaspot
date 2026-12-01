@@ -49,6 +49,7 @@ final class AgentRecords {
     private readonly TimeInterface $time,
     private readonly EventStore $events,
     private readonly ProposalStore $proposals,
+    private readonly ?AgentCronTransaction $timing = NULL,
   ) {}
 
   /**
@@ -141,10 +142,13 @@ final class AgentRecords {
   /**
    * Measures the installation's oldest unfinished waiting or deferred check.
    */
-  public function oldestWaitingAge(): ?int {
+  public function oldestWaitingAge(?int $city = NULL): ?int {
     $query = $this->database->select('markaspot_agent_check', 'c')
       ->condition('pending_slot', 1)
       ->condition('state', [CheckState::Waiting->value, CheckState::Deferred->value], 'IN');
+    if ($city !== NULL) {
+      $query->condition('root_jurisdiction', $city);
+    }
     $query->addExpression('MIN(created_at)');
     $oldest = $query->execute()->fetchField();
     return $oldest === NULL || $oldest === FALSE ? NULL : max(0, $this->time->getCurrentTime() - (int) $oldest);
@@ -156,9 +160,13 @@ final class AgentRecords {
    * @return array<int, int>
    *   Check IDs keyed by check ID, mapped to the city.
    */
-  public function dueChecks(int $after = 0): array {
-    $rows = $this->dueQuery()->fields('c', ['id', 'root_jurisdiction'])
-      ->condition('c.id', $after, '>')->orderBy('c.id')->range(0, 100)->execute()->fetchAllKeyed();
+  public function dueChecks(int $after = 0, ?int $city = NULL): array {
+    $query = $this->dueQuery()->fields('c', ['id', 'root_jurisdiction'])
+      ->condition('c.id', $after, '>')->orderBy('c.id')->range(0, 100);
+    if ($city !== NULL) {
+      $query->condition('c.root_jurisdiction', $city);
+    }
+    $rows = $query->execute()->fetchAllKeyed();
     return array_map('intval', $rows);
   }
 
@@ -190,12 +198,16 @@ final class AgentRecords {
    * @return array<int, int>
    *   Attempt IDs mapped to check IDs.
    */
-  public function expiredAttempts(int $after = 0): array {
+  public function expiredAttempts(int $after = 0, ?int $city = NULL): array {
     $attempts = $this->database->select('markaspot_agent_attempt', 'a')
-      ->fields('a', ['id', 'check_id'])->isNull('ended_at')
-      ->condition('id', $after, '>')->condition('lease_until', $this->time->getCurrentTime(), '<=')
-      ->orderBy('id')->range(0, 100)->execute()->fetchAllKeyed();
-    return array_map('intval', $attempts);
+      ->fields('a', ['id', 'check_id'])->isNull('a.ended_at')
+      ->condition('a.id', $after, '>')->condition('a.lease_until', $this->time->getCurrentTime(), '<=')
+      ->orderBy('a.id')->range(0, 100);
+    if ($city !== NULL) {
+      $attempts->join('markaspot_agent_check', 'c', 'a.check_id = c.id');
+      $attempts->condition('c.root_jurisdiction', $city);
+    }
+    return array_map('intval', $attempts->execute()->fetchAllKeyed());
   }
 
   /**
@@ -495,7 +507,7 @@ final class AgentRecords {
    * Commits a counted attempt before the caller can send the first request.
    */
   public function beginAttempt(int $check): ?int {
-    if ($this->database->inTransaction()) {
+    if ($this->database->inTransaction() && !$this->timing?->contains($this->database)) {
       throw new \LogicException('An attempt must commit before sending requests.');
     }
     return $this->atomic(function () use ($check): ?int {
@@ -969,7 +981,7 @@ final class AgentRecords {
    *   One tool name per refusal, or Unknown outside a tool call.
    */
   public function recordRunLockRefusals(int $attempt, array $tools): void {
-    if ($this->database->inTransaction()) {
+    if ($this->database->inTransaction() && !$this->timing?->contains($this->database)) {
       throw new \LogicException('Run lock refusals must be written outside the operation transaction.');
     }
     if ($tools === []) {
