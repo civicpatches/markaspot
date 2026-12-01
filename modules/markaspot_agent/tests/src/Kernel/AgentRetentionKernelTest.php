@@ -6,6 +6,7 @@ namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\markaspot_agent\AgentCheckSave;
+use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Enum\AttemptError;
 use Drupal\markaspot_agent\Enum\Cause;
@@ -161,18 +162,39 @@ final class AgentRetentionKernelTest extends AgentRecordTestBase {
    * A cleanup failure leaves the delete committed and cron removes the residue.
    */
   public function testFailedDeleteCleanupRetriesWithoutAnEvent(): void {
+    $this->config('markaspot_ai.settings')->set('default_provider', 'azure')
+      ->set('providers.azure.chat_model', 'fixture-model')->set('providers.azure.api_url', 'https://model.invalid')
+      ->set('providers.azure.api_version', '2025-01-01')->save();
     $this->enableModules(['dblog']);
     $this->installSchema('dblog', ['watchdog']);
+    $this->records = $this->container->get(AgentRecords::class);
+    $city = (int) $this->city->id();
+    $clock = $this->container->get('datetime.time');
+    $clock->now = $clock->getCurrentTime();
+    $this->field('group', 'jur', 'field_nuxt_config', 'string_long');
+    $this->city = $this->container->get('entity_type.manager')->getStorage('group')->loadUnchanged($city);
+    $this->city->set('field_nuxt_config', '{"features":{"aiProcessing":true}}')->save();
     $this->createReport(openProposal: FALSE);
     $nid = (int) $this->report->id();
-    $city = (int) $this->city->id();
+    $settings = $this->container->get(AgentSettings::class);
+    $this->assertTrue($settings->enable($city));
+    $this->assertTrue($settings->start($city, $this->operator));
+    $settings->enterCombination($city, $this->model());
+    $this->assertTrue($settings->mayWork($city));
+    $cityEvents = $this->events();
+
     $publication = $this->container->get(AgentCheckSave::class);
     $publication->rememberPublication($nid, $city);
     $publication->rememberPublication($nid + 100, $city);
     $check = $this->records->createCheck($this->input(report: $nid));
     $attempt = $this->workLog($check);
+    $this->assertTrue($this->records->finishAttempt($attempt, 1, NULL, NULL));
     $proposal = $this->openProposal($check);
     $this->assertTrue($this->records->decideProposal($proposal, ProposalEnd::Rejected, $this->person(), [8]));
+    $pending = $this->records->createCheck($this->input(report: $nid));
+    $first = $this->workLog($pending);
+    $this->assertTrue($this->records->finishAttempt($first, 1, NULL, NULL, AttemptError::Aborted));
+    $second = $this->workLog($pending);
     $events = $this->events();
     $schema = $this->database->schema();
     $schema->renameTable('markaspot_agent_event', 'fixture_agent_event');
@@ -192,16 +214,19 @@ final class AgentRetentionKernelTest extends AgentRecordTestBase {
     $this->assertSame(['markaspot_agent.report_cleanup_failed'], $this->database->select('watchdog', 'w')
       ->fields('w', ['message'])->condition('type', 'markaspot_agent')->execute()->fetchCol());
 
+    $clock->now += AgentRecords::ATTEMPT_LEASE;
+    $this->assertSame([$second => $pending], $this->records->expiredAttempts());
     $this->runAgentCron();
 
     $this->assertNull($publication->publicationCity($nid));
     $this->assertNull($publication->publicationCity($nid + 100));
-    foreach (['check', 'proposal', 'decision_block', 'attempt', 'request', 'tool_call', 'event'] as $table) {
+    foreach (['check', 'proposal', 'decision_block', 'attempt', 'request', 'tool_call'] as $table) {
       $this->assertSame(0, (int) $this->database->select('markaspot_agent_' . $table)->countQuery()->execute()->fetchField(), $table);
     }
+    $this->assertSame($cityEvents, $this->events());
     $next = $this->records->createCheck($this->input(report: $nid + 100));
     $this->assertTrue($this->records->recordCheckResult($next, CheckState::Matches, [8]));
-    $this->assertSame((int) $events[1]['id'] + 1, (int) $this->events()[0]['id']);
+    $this->assertSame((int) end($events)['id'] + 1, (int) $this->events()[count($cityEvents)]['id']);
   }
 
   /**

@@ -65,7 +65,10 @@ final class AgentTools {
     if ($binding === NULL) {
       return NULL;
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $earlierReads, $probe, $attempt): ?array {
+    return $this->records->withReportLock($binding['report'], function (bool $exists) use ($check, $earlierReads, $probe, $attempt): ?array {
+      if (!$exists) {
+        return NULL;
+      }
       $binding = $this->activeUnderCityLock($check, $attempt, $probe);
       if ($binding === NULL) {
         return NULL;
@@ -161,7 +164,10 @@ final class AgentTools {
     if ($binding === NULL) {
       return FALSE;
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $cause, $probe, $attempt): bool {
+    return $this->records->withReportLock($binding['report'], function (bool $exists) use ($check, $cause, $probe, $attempt): bool {
+      if (!$exists) {
+        return FALSE;
+      }
       $binding = $this->activeUnderCityLock($check, $attempt, $probe);
       if ($binding === NULL) {
         return FALSE;
@@ -187,7 +193,11 @@ final class AgentTools {
     if ($report === NULL) {
       return;
     }
-    $this->records->withReportLock($report, function () use ($check, $attempt, $outcome): void {
+    $this->records->withReportLock($report, function (bool $exists) use ($check, $attempt, $outcome): void {
+      // The orphan sweep removes expired work left by a failed delete cleanup.
+      if (!$exists && $outcome === NULL) {
+        return;
+      }
       $binding = $this->records->pendingToolCheck($check);
       $mayWork = $binding !== NULL && $this->settings->mayWork($binding['city'], lock: TRUE);
       $error = $outcome === NULL ? AttemptError::Aborted : $outcome->error;
@@ -221,7 +231,10 @@ final class AgentTools {
     if ($binding === NULL) {
       return;
     }
-    $this->records->withReportLock($binding['report'], function () use ($check): void {
+    $this->records->withReportLock($binding['report'], function (bool $exists) use ($check): void {
+      if (!$exists) {
+        return;
+      }
       $binding = $this->activeUnderCityLock($check, NULL, FALSE);
       if ($binding === NULL) {
         return;

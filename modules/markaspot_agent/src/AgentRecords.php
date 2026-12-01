@@ -246,8 +246,8 @@ final class AgentRecords {
    *
    * @param int $report
    *   The report ID read from the check.
-   * @param callable(): T $write
-   *   The fresh validation and write to perform while locked.
+   * @param callable(bool): T $write
+   *   The fresh validation and write, given whether the locked node exists.
    *
    * @return T
    *   The outcome of the callback.
@@ -256,8 +256,7 @@ final class AgentRecords {
    */
   public function withReportLock(int $report, callable $write): mixed {
     return UncachedReads::run(fn () => $this->atomic(function () use ($report, $write) {
-      $this->lockReport($report);
-      return $write();
+      return $write($this->lockReport($report));
     }));
   }
 
@@ -1309,16 +1308,16 @@ final class AgentRecords {
   }
 
   /**
-   * Serializes opens and decisions with each other and with report saves.
+   * Locks the node row and returns whether it exists.
    */
-  public function lockReport(int $report): void {
+  public function lockReport(int $report): bool {
     // Report save, HTTP decisions, result commit and cron take the node row
     // first. Then take city rows by ID, before writing checks or proposals.
     // Result commit and disablement take checks before proposals. Disablement
     // starts with installation and city and never waits on the node row.
     // Only the report holder writes that report's decision blocks.
-    $this->database->select('node', 'report')->fields('report', ['nid'])
-      ->condition('nid', $report)->forUpdate()->execute()->fetchField();
+    return $this->database->select('node', 'report')->fields('report', ['nid'])
+      ->condition('nid', $report)->forUpdate()->execute()->fetchField() !== FALSE;
   }
 
   /**

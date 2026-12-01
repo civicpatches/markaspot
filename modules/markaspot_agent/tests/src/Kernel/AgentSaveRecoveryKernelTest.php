@@ -383,7 +383,10 @@ final class AgentSaveRecoveryKernelTest extends AgentRecordTestBase {
    * Capture failures signal before the outer revision ID is assigned.
    */
   public function testCaptureFailureSignalsWithoutRevision(): void {
-    $this->proposal = $this->propose($this->report);
+    $input = $this->input(report: (int) $this->report->id(), text: 'Original text', revision: (int) $this->report->getRevisionId());
+    $result = $this->records->createCheck($input);
+    $this->assertTrue($this->records->recordCheckResult($result, CheckState::Matches, [8], sentence: 'Fictional result.'));
+    $this->proposal = $this->openProposal($this->records->createCheck($input), 'Fictional reason.');
     $this->withCookieAccount(function (): void {
       $provider = $this->createMock(AuthenticationProviderInterface::class);
       $provider->expects($this->once())->method('applies')->willThrowException(new \RuntimeException('Fictional exception text.'));
@@ -394,6 +397,8 @@ final class AgentSaveRecoveryKernelTest extends AgentRecordTestBase {
     $this->assertStoredCategory($this->target);
     $this->assertOpen();
     $this->assertSignal(0);
+    $this->assertSame('Fictional reason.', $this->proposalRow()['reasoning']);
+    $this->assertSame('Fictional result.', $this->stored('markaspot_agent_check', $result)['result_sentence']);
 
     $this->runCron();
     $this->assertNotNull($this->outerRevision);
