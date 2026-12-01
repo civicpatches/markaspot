@@ -6,7 +6,6 @@ namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\Component\Serialization\Yaml;
 use Drupal\group\Entity\Group;
-use Drupal\markaspot_agent\ProposalStore;
 use Drupal\node\Entity\Node;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
@@ -124,14 +123,6 @@ abstract class AgentDashboardTestBase extends AgentProposalDecisionTestBase {
     $account = User::create(['name' => $name, 'status' => TRUE, 'roles' => $roles]);
     $account->save();
     return $account;
-  }
-
-  /**
-   * Asserts the named report has a proposal with the recorded city.
-   */
-  protected function assertProposalCity(Node $report, Group $city): void {
-    $proposal = $this->container->get(ProposalStore::class)->dashboardProposal((int) $report->id());
-    $this->assertSame((int) $city->id(), $proposal['city'] ?? NULL);
   }
 
 }

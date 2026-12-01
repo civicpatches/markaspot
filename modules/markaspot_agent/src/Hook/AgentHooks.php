@@ -112,6 +112,7 @@ final class AgentHooks {
             $original = $this->entityTypeManager->getStorage('node')->load($node->id());
           }
           if (!$original instanceof NodeInterface || !$original->isDefaultRevision()) {
+            $this->discardUnverifiedFieldLines($node);
             return;
           }
           $original = $original->getUntranslated();
@@ -119,10 +120,6 @@ final class AgentHooks {
           $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason((int) $node->id());
           $category = $this->category($original);
           $categoryChanged = $category !== $this->category($submitted);
-          $textChanged = AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($submitted);
-          if ($categoryChanged || $textChanged) {
-            $this->proposals->hideFieldLines((int) $node->id(), ProposalStore::CATEGORY_CAPABILITY);
-          }
           if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
             $before = $this->categorySnapshot($category, $proposal['source_category_name']);
             $decision = $this->categoryActor($original, $proposal['city'], AgentAffiliation::offices($original));
@@ -131,7 +128,8 @@ final class AgentHooks {
           if (!$hasPrior) {
             $unpublication = $marked && !$submitted->isPublished();
             $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
-            if (!$unpublication && (!$mayTrigger || $enabledCity === NULL)) {
+            if (!$unpublication && (!$mayTrigger || $enabledCity === NULL)
+              && !$this->proposals->hasFieldLine($nid, ProposalStore::CATEGORY_CAPABILITY)) {
               return;
             }
           }
@@ -159,6 +157,7 @@ final class AgentHooks {
     }
     catch (\Throwable) {
       // A failed capture leaves the proposal open without affecting the save.
+      $this->discardUnverifiedFieldLines($node);
       $this->signalSaveFailure($node, $proposal['id'] ?? NULL);
     }
   }
@@ -177,6 +176,7 @@ final class AgentHooks {
     catch (\Throwable) {
       $update = $this->updates[$node] ?? NULL;
       unset($this->updates[$node]);
+      $this->discardUnverifiedFieldLines($node);
       $this->signalSaveFailure($node, $update['proposal'] ?? NULL, $update['revision'] ?? NULL);
     }
   }
@@ -208,9 +208,10 @@ final class AgentHooks {
       UncachedReads::run(function () use ($storage, $nid, $update): void {
         // A later product hook may still roll the report transaction back.
         $stored = $storage->load($nid);
-        if ($stored instanceof NodeInterface) {
-          $this->applySave($stored->getUntranslated(), $update, $update['revision']);
+        if (!$stored instanceof NodeInterface) {
+          throw new \UnexpectedValueException('The saved default report could not be loaded.');
         }
+        $this->applySave($stored->getUntranslated(), $update, $update['revision']);
       });
       $savepoint->commitOrRelease();
     }
@@ -234,6 +235,7 @@ final class AgentHooks {
         $failed = TRUE;
       }
       if ($failed) {
+        $this->discardUnverifiedFieldLines($node);
         $this->signalSaveFailure($node, $update['proposal'] ?? NULL, $update['revision'] ?? NULL);
       }
     }
@@ -292,6 +294,19 @@ final class AgentHooks {
       $this->checkSave->forgetPublication($nid);
     }
     $capability = ProposalStore::CATEGORY_CAPABILITY;
+    $lineRevision = (int) $report->getRevisionId();
+    $category = $this->category($report);
+    $previousCategory = $original === NULL ? NULL : $this->category($original);
+    $categoryChanged = $original !== NULL && $previousCategory !== $category;
+    $savedTextChanged = $original !== NULL && AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($report);
+    if ($original !== NULL && $this->proposals->hasFieldLine($nid, $capability)) {
+      if ($categoryChanged || $savedTextChanged) {
+        $this->proposals->hideFieldLines($nid, $capability);
+      }
+      else {
+        $this->proposals->verifyFieldLines($nid, $capability, (int) $original->getRevisionId(), $lineRevision);
+      }
+    }
     $check = $original === NULL ? NULL : $this->records->latestCheckForSave($nid, $capability);
     $priorProposal = $original === NULL ? NULL : $this->proposals->findOpen($nid, $capability);
     $hasPrior = $original !== NULL
@@ -299,9 +314,6 @@ final class AgentHooks {
     if (($original === NULL && !$published) || (!$hasPrior && $update['enabled_city'] === NULL)) {
       return;
     }
-    $category = $this->category($report);
-    $previousCategory = $original === NULL ? NULL : $this->category($original);
-    $categoryChanged = $original !== NULL && $previousCategory !== $category;
     $publication = $published && !$wasPublished;
     $mayTrigger = $published && ($publication || $publicationCity !== NULL);
     // Category changes outrank visibility and cannot trigger an initial check.
@@ -369,8 +381,8 @@ final class AgentHooks {
     }
 
     // Inaccessible text cannot establish that an earlier sentence is current.
-    if ($hasPrior && ($textChanged || $text === NULL || !$update['visible'])) {
-      $verified = !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
+    if ($hasPrior && ($savedTextChanged || $textChanged || $text === NULL || !$update['visible'])) {
+      $verified = !$savedTextChanged && !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
       $this->records->clearResultText($nid, $verified);
     }
 
@@ -395,7 +407,7 @@ final class AgentHooks {
         $proposal['id'], $end, $actor, $officesBefore,
         cause: $person ? NULL : Cause::AutomaticCategoryChange,
         after: $this->categorySnapshot($category), revision: $revision,
-        officesAfter: $officesAfter, before: $before,
+        officesAfter: $officesAfter, before: $before, lineRevision: $lineRevision,
       );
       return;
     }
@@ -406,6 +418,7 @@ final class AgentHooks {
         $proposal['id'], ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: $path), $officesBefore,
         cause: $cause, after: $cityMove ? $this->citySnapshot($city) : NULL, revision: $revision,
         officesAfter: $officesAfter, before: $cityMove ? $this->citySnapshot($proposal['city']) : NULL,
+        lineRevision: $lineRevision,
       );
     }
   }
@@ -485,6 +498,20 @@ final class AgentHooks {
   }
 
   /**
+   * Discards evidence that could still match after a failed in-place save.
+   */
+  private function discardUnverifiedFieldLines(NodeInterface $node): void {
+    try {
+      if (!$node->isNew() && $node->bundle() === 'service_request' && $node->isDefaultRevision()) {
+        $this->proposals->hideFieldLines((int) $node->id(), ProposalStore::CATEGORY_CAPABILITY);
+      }
+    }
+    catch (\Throwable) {
+      // Product saves must succeed independently of the agent's writes.
+    }
+  }
+
+  /**
    * Revalidates open proposals and records each invalid proposal's end.
    */
   #[Hook('cron')]
@@ -540,6 +567,10 @@ final class AgentHooks {
     if ($cause === NULL) {
       return;
     }
+    if ($proposal['text_fingerprint'] !== hash('sha256', AgentReportVisibility::bodyText($stored))) {
+      $this->records->clearResultText($nid);
+    }
+    $lineRevision = (int) $stored->getRevisionId();
     $actor = new EventActor(ActorKind::System, path: SystemPath::Cron);
     if ($cause !== Cause::LateCategoryChange) {
       $end = ProposalEnd::Withdrawn->allowsCause($cause) ? ProposalEnd::Withdrawn : ProposalEnd::Obsolete;
@@ -548,6 +579,7 @@ final class AgentHooks {
         $proposal['id'], $end, $actor, AgentAffiliation::offices($stored), cause: $cause,
         before: $moved ? $this->citySnapshot($city) : NULL,
         after: $moved ? $this->citySnapshot($current['city']) : NULL,
+        lineRevision: $lineRevision,
       );
       return;
     }
@@ -564,6 +596,7 @@ final class AgentHooks {
       cause: Cause::LateCategoryChange, after: $this->categorySnapshot($this->category($after)),
       revision: $attributed, officesAfter: AgentAffiliation::offices($after),
       before: $this->categorySnapshot($proposal['source_category'], $proposal['source_category_name']),
+      lineRevision: $lineRevision,
     );
   }
 

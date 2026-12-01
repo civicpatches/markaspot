@@ -41,13 +41,16 @@ final class AgentRejectUndoKernelTest extends AgentProposalDecisionTestBase {
       [NULL, 'valid'],
       [$this->moderatorA, 'missing'],
       [$this->moderatorA, 'wrong'],
-      [$this->moderatorB, 'valid'],
-      [$this->contractor, 'valid'],
     ];
     foreach (['reject', 'undo'] as $decision) {
       foreach ($denied as [$actor, $csrf]) {
         [$response] = $this->postDecision($decision, $actor, $csrf);
         $this->assertSame(403, $response->getStatusCode());
+      }
+      foreach ([$this->moderatorB, $this->contractor] as $actor) {
+        [$response, $document] = $this->postDecision($decision, $actor);
+        $this->assertSame(404, $response->getStatusCode());
+        $this->assertSame(['error' => 'not_found'], $document);
       }
       foreach ([[$this->otherCity, $this->proposal], [$this->city, $this->proposal + 100]] as [$city, $proposal]) {
         [$response] = $this->postDecision($decision, $this->operator, root: $city, proposal: $proposal);

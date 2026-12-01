@@ -79,10 +79,9 @@ final class ReportProposalController implements EventSubscriberInterface {
     if ($nid === 0) {
       return NULL;
     }
-    $proposal = $this->proposals->dashboardProposal($nid);
     $current = $this->visibility->assessProposalContext([$nid], $root)[$nid];
     $report = $current['report'];
-    if ($report === NULL || $current['city'] !== $root || ($proposal !== NULL && $proposal['city'] !== $root)) {
+    if ($report === NULL || $current['city'] !== $root) {
       return NULL;
     }
 
@@ -92,6 +91,7 @@ final class ReportProposalController implements EventSubscriberInterface {
       return NULL;
     }
     $empty = $canReadLine ? DashboardProposalPayload::empty() : NULL;
+    $proposal = $this->proposals->dashboardProposal($nid, $root);
     if ($proposal === NULL) {
       return $empty;
     }
@@ -102,7 +102,8 @@ final class ReportProposalController implements EventSubscriberInterface {
       $consequence = $this->consequence($report, $proposal['proposed_category']);
       return $consequence === NULL ? $empty : DashboardProposalPayload::forCard($proposal, $consequence);
     }
-    if (!$canReadLine || !$proposal['line_visible'] || $proposal['actor_kind'] === NULL) {
+    if (!$canReadLine || $proposal['line_revision'] === NULL
+      || $proposal['line_revision'] !== (int) $report->getRevisionId() || $proposal['actor_kind'] === NULL) {
       return $empty;
     }
     return DashboardProposalPayload::forLine($proposal, $this->who($proposal, $report, $account), $canEdit);
@@ -174,8 +175,8 @@ final class ReportProposalController implements EventSubscriberInterface {
    */
   private function sharesArea(UserInterface $person, AccountInterface $reader): bool {
     return _markaspot_group_jurisdiction_group_count() <= 1 || (bool) array_intersect(
-      _markaspot_group_account_scope_jurisdiction_ids((int) $reader->id()),
-      _markaspot_group_account_scope_jurisdiction_ids((int) $person->id()),
+      _markaspot_group_private_field_scope_jurisdiction_ids($reader),
+      _markaspot_group_private_field_scope_jurisdiction_ids($person),
     );
   }
 

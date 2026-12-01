@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\markaspot_agent\AgentDashboardAccess;
-use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
 use PHPUnit\Framework\Attributes\Group;
@@ -33,6 +32,8 @@ final class AgentDashboardAccessKernelTest extends AgentDashboardTestBase {
       $this->assertEmpty(array_intersect($role->getPermissions(), array_keys($agentPermissions)));
     }
     $global = $this->dashboardAccount('Global tenant administration', 'tenant_admin');
+    $combined = $this->dashboardAccount('Root editor with global administration', 'tenant_admin', 'editorial_board');
+    $this->joinArea($this->city, $combined, ['jur-editorial']);
     $editor = $this->dashboardAccount('Global editor', 'editorial_board');
     $subarea = $this->dashboardAccount('Subarea administration');
     $this->joinArea($child, $subarea, ['jur-tenant_admin']);
@@ -46,6 +47,7 @@ final class AgentDashboardAccessKernelTest extends AgentDashboardTestBase {
     }
     $this->assertTrue($access->canViewWork($global, $city));
     $this->assertTrue($access->canConfigure($global, $city));
+    $this->assertTrue($access->canConfigure($combined, $city));
     $this->assertTrue($access->canViewWork($editor, $city));
     $this->assertFalse($access->canConfigure($editor, $city));
     $this->assertFalse($access->canViewWork($this->moderatorA, $city));
@@ -59,6 +61,7 @@ final class AgentDashboardAccessKernelTest extends AgentDashboardTestBase {
     $this->assertNotSame($city, $other);
     $this->assertFalse($access->canViewWork($global, $city));
     $this->assertFalse($access->canConfigure($global, $city));
+    $this->assertFalse($access->canConfigure($combined, $city));
     $this->assertFalse($access->canViewWork($editor, $city));
     $this->assertFalse($access->canViewWork($subarea, $other));
     $this->assertTrue($access->canConfigure($subarea, $city));
@@ -72,8 +75,8 @@ final class AgentDashboardAccessKernelTest extends AgentDashboardTestBase {
    */
   public function testCardAndListUseShippedOfficeAndContractorAccess(): void {
     $report = $this->seedDashboardProposal();
-    $this->assertTrue(ReportProposalEligibility::canDecide($report, $this->moderatorA));
-    $this->assertFalse(ReportProposalEligibility::canDecide($report, $this->moderatorB));
+    $this->assertTrue(AgentDashboardAccess::canEditCategory($report, $this->moderatorA));
+    $this->assertFalse(AgentDashboardAccess::canEditCategory($report, $this->moderatorB));
     $this->assertTrue($report->access('update', $this->contractor));
     $this->assertFalse($report->get('field_category')->access('edit', $this->contractor));
     $this->assertSame([
@@ -90,8 +93,6 @@ final class AgentDashboardAccessKernelTest extends AgentDashboardTestBase {
     $this->assertDelivered(FALSE, $this->moderatorB);
     $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard($report, $this->moderatorB));
     $this->assertSame(['error' => 'not_found'], $this->dashboard($report, $this->contractor, 404));
-    [$response] = $this->postDecision('reject', $this->moderatorB);
-    $this->assertSame(403, $response->getStatusCode());
 
     $this->withFixtureRequest(function (): void {
       $this->officeA->set('field_service_categories', NULL)->save();
@@ -105,6 +106,40 @@ final class AgentDashboardAccessKernelTest extends AgentDashboardTestBase {
     $this->withFixtureRequest($this->officeB->set('field_service_categories', NULL)->save(...));
     $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard($report, $this->moderatorA));
     $this->assertDelivered(FALSE);
+  }
+
+  /**
+   * Conceals decisions from foreign editors and other-office moderators.
+   */
+  public function testDecisionsUseTheSameCityScopeAsTheCard(): void {
+    $report = $this->seedDashboardProposal();
+    $editor = $this->dashboardAccount('Foreign editor', 'editorial_board');
+    $this->joinArea($this->otherCity, $editor, ['jur-editorial']);
+    $this->assertTrue($editor->hasPermission('bypass node access'));
+    $this->assertTrue(AgentDashboardAccess::canEditCategory($report, $editor));
+    $this->assertPage($this->get(self::COLLECTION, $this->narrowing(), $editor), [], 0);
+    [$signs] = $this->get('/api/markaspot-agent/' . $this->city->id() . '/list-signs', [
+      '_format' => 'json',
+      'uuids' => $report->uuid(),
+    ], $editor);
+    $this->assertSame(404, $signs->getStatusCode());
+    foreach (['reject', 'undo'] as $decision) {
+      if ($decision === 'undo') {
+        $this->assertDecisionState('reject', 'rejected');
+      }
+      $proposal = $this->proposalRow();
+      $events = $this->events();
+      foreach ([$editor, $this->moderatorB] as $reader) {
+        [$missing, $missingDocument] = $this->postDecision($decision, $reader, proposal: $this->proposal + 100);
+        [$denied, $deniedDocument] = $this->postDecision($decision, $reader);
+        $this->assertSame(404, $missing->getStatusCode());
+        $this->assertSame(404, $denied->getStatusCode());
+        $this->assertSame(['error' => 'not_found'], $deniedDocument);
+        $this->assertSame($missingDocument, $deniedDocument);
+        $this->assertSame($proposal, $this->proposalRow());
+        $this->assertSame($events, $this->events());
+      }
+    }
   }
 
 }

@@ -628,6 +628,7 @@ final class AgentRecords {
       $this->decideProposal(
         (int) $proposal, ProposalEnd::Withdrawn, $actor,
         $this->currentOffices((int) $report), Cause::OperatorDisabled,
+        lineRevision: $this->proposals->defaultRevision((int) $report),
       );
     }
   }
@@ -850,6 +851,8 @@ final class AgentRecords {
    *   The old value at decision time, when a value changed.
    * @param RejectionBasis|null $rejection
    *   The report basis verified under lock at rejection.
+   * @param int|null $lineRevision
+   *   The default revision verified for the field line, when available.
    */
   public function decideProposal(
     int $proposal,
@@ -862,8 +865,9 @@ final class AgentRecords {
     ?array $officesAfter = NULL,
     ?ValueSnapshot $before = NULL,
     ?array $rejection = NULL,
+    ?int $lineRevision = NULL,
   ): bool {
-    return $this->atomic(function () use ($proposal, $end, $actor, $officesBefore, $cause, $after, $revision, $officesAfter, $before, $rejection): bool {
+    return $this->atomic(function () use ($proposal, $end, $actor, $officesBefore, $cause, $after, $revision, $officesAfter, $before, $rejection, $lineRevision): bool {
       // Disablement already holds the city lock. The conditional proposal
       // update arbitrates the end without taking the report lock in reverse.
       if ($actor->kind !== ActorKind::Operator) {
@@ -887,6 +891,7 @@ final class AgentRecords {
         throw new \InvalidArgumentException('Invalid decided category.');
       }
       $time = $this->time->getCurrentTime();
+      $hidden = $cause === Cause::DifferentCity;
       $ended = $this->database->update('markaspot_agent_proposal')->fields([
         'open_slot' => NULL,
         'end_kind' => $end->value,
@@ -895,10 +900,11 @@ final class AgentRecords {
         'chosen_category' => $humanSave ? $after?->id : NULL,
         'chosen_category_name' => $humanSave ? $after?->name : NULL,
         'end_actor' => $actor->kind->value,
-        'end_actor_id' => $actor->account,
+        'end_actor_id' => $hidden ? NULL : $actor->account,
         'end_system_path' => $actor->path?->value,
         'end_revision' => $revision,
-        'field_line_hidden' => 0,
+        'field_line_hidden' => (int) $hidden,
+        'field_line_revision' => $hidden ? NULL : ($lineRevision ?? $rejection['revision'] ?? NULL),
         'rejection_changed' => $rejection === NULL ? NULL : 0,
         'rejection_revision' => $rejection['revision'] ?? NULL,
         'rejection_latest_revision' => $rejection['latest_revision'] ?? NULL,
@@ -970,6 +976,7 @@ final class AgentRecords {
         'end_system_path' => NULL,
         'end_revision' => NULL,
         'field_line_hidden' => NULL,
+        'field_line_revision' => NULL,
         'rejection_changed' => NULL,
         'rejection_revision' => NULL,
         'rejection_latest_revision' => NULL,

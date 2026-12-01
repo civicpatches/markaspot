@@ -217,8 +217,11 @@ abstract class AgentReportTestBase extends KernelTestBase {
    * Ends a list fixture proposal without changing its report.
    */
   protected function obsoleteProposal(int $proposal): void {
+    $binding = $this->container->get(ProposalStore::class)->decisionInput($proposal);
+    $this->assertNotNull($binding);
     $this->assertTrue($this->records->decideProposal(
       $proposal, ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: SystemPath::Cron), [], Cause::NoLongerVisible,
+      lineRevision: $this->container->get(ProposalStore::class)->defaultRevision($binding['report']),
     ));
   }
 

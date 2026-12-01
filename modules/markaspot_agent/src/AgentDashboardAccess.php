@@ -22,8 +22,8 @@ final class AgentDashboardAccess {
    */
   public function __construct(
     private readonly AgentAffiliation $affiliation,
-    private readonly ReportProposalEligibility $eligibility,
     private readonly JurisdictionScopeValidator $scope,
+    private readonly AgentReportVisibility $visibility,
   ) {}
 
   /**
@@ -47,9 +47,34 @@ final class AgentDashboardAccess {
    */
   public function canReadCard(AccountInterface $account, NodeInterface $report, int $city): bool {
     // Global editorial node grants can permit updates across city boundaries.
-    return $account->isAuthenticated() && ReportProposalEligibility::canDecide($report, $account)
-      && ($this->affiliation->cityRole($account, $city) !== Affiliation::Other
-        || $this->eligibility->hasAddressScope($city, $account));
+    return self::canEditCategory($report, $account) && $this->hasAddressScope($city, $account);
+  }
+
+  /**
+   * Applies the product's report and category field update access.
+   */
+  public static function canEditCategory(NodeInterface $report, AccountInterface $account): bool {
+    return $report->access('update', $account)
+      && $report->hasField('field_category')
+      && $report->get('field_category')->access('edit', $account);
+  }
+
+  /**
+   * Checks the person's report scope independently of agent enablement.
+   */
+  public function hasAddressScope(int $city, AccountInterface $account): bool {
+    if (!$account->isAuthenticated()) {
+      return FALSE;
+    }
+    if ($this->affiliation->cityRole($account, $city) !== Affiliation::Other) {
+      return TRUE;
+    }
+    foreach ($this->scope->getAllowedJurisdictionIds($account) as $jurisdiction) {
+      if ($this->visibility->rootOfArea($jurisdiction) === $city) {
+        return TRUE;
+      }
+    }
+    return FALSE;
   }
 
   /**

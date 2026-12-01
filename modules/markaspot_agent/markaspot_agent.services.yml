@@ -26,7 +26,7 @@ services:
     arguments: ['@markaspot_group.hierarchy_resolver', '@markaspot_group.organisation_management_access']
 
   Drupal\markaspot_agent\AgentDashboardAccess:
-    arguments: ['@Drupal\markaspot_agent\AgentAffiliation', '@Drupal\markaspot_agent\ReportProposalEligibility', '@markaspot_group.jurisdiction_scope_validator']
+    arguments: ['@Drupal\markaspot_agent\AgentAffiliation', '@markaspot_group.jurisdiction_scope_validator', '@Drupal\markaspot_agent\AgentReportVisibility']
 
   Drupal\markaspot_agent\EventStore:
     arguments: ['@database', '@datetime.time']
@@ -123,7 +123,7 @@ services:
     arguments: ['@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentReportVisibility', '@entity_type.manager', '@Drupal\markaspot_agent\ProposalCategoryRecovery']
 
   Drupal\markaspot_agent\Controller\ProposalDecisionController:
-    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation']
+    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation', '@Drupal\markaspot_agent\AgentDashboardAccess']
     tags:
       - { name: event_subscriber }
 
@@ -144,7 +144,7 @@ services:
       - '@datetime.time'
 
   Drupal\markaspot_agent\ReportProposalEligibility:
-    arguments: ['@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_group.jurisdiction_scope_validator', '@markaspot_group.organisation_management_access', '@Drupal\markaspot_agent\AgentSettings']
+    arguments: ['@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentDashboardAccess', '@Drupal\markaspot_agent\AgentSettings']
 
   Drupal\markaspot_agent\Controller\ReportListSignController:
     arguments: ['@Drupal\markaspot_agent\SaveActor', '@current_user', '@entity_type.manager', '@Drupal\markaspot_agent\ReportProposalEligibility', '@Drupal\markaspot_agent\ProposalStore']

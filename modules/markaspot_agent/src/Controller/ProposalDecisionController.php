@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\markaspot_agent\Controller;
 
 use Drupal\markaspot_agent\AgentAffiliation;
+use Drupal\markaspot_agent\AgentDashboardAccess;
 use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentReportVisibility;
 use Drupal\markaspot_agent\AgentSettings;
@@ -14,7 +15,6 @@ use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
-use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\markaspot_agent\SaveActor;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
@@ -40,6 +40,7 @@ final class ProposalDecisionController implements EventSubscriberInterface {
     private readonly AgentSettings $settings,
     private readonly ProposalValidityInterface $validity,
     private readonly AgentAffiliation $affiliation,
+    private readonly AgentDashboardAccess $access,
   ) {}
 
   /**
@@ -79,19 +80,18 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       $input = $this->proposals->decisionInput($id, lock: TRUE);
       $current = $this->visibility->assessProposalContext([$nid], $root)[$nid];
       $report = $current['report'];
-      if ($input === NULL || $report === NULL || $current['city'] !== $root) {
+      if ($input === NULL || $report === NULL || $current['city'] !== $root
+        || !$this->access->canReadCard($account, $report, $root)) {
         return new JsonResponse(['error' => 'not_found'], 404);
-      }
-      if (!ReportProposalEligibility::canDecide($report, $account)) {
-        return new JsonResponse(['error' => 'forbidden'], 403);
       }
 
       $saveState = $this->proposals->reportSaveState($nid);
       if ($undo) {
         $refusal = match (TRUE) {
           $input['end'] !== ProposalEnd::Rejected->value => DecisionRefusal::NotRejected,
-          $input['actor'] !== (int) $account->id() => DecisionRefusal::NotRejectingActor,
+          $input['actor'] !== NULL && $input['actor'] !== (int) $account->id() => DecisionRefusal::NotRejectingActor,
           $input['changed'] || $saveState === NULL || $input['rejection'] !== $saveState => DecisionRefusal::ReportChanged,
+          $input['actor'] === NULL => DecisionRefusal::NotRejectingActor,
           !$enabled => DecisionRefusal::CityDisabled,
           default => $this->validityRefusal($this->validity->invalidCause($report, $root, $input, $current['reason'], undo: TRUE)),
         };

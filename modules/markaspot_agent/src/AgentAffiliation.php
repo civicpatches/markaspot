@@ -73,11 +73,9 @@ final class AgentAffiliation {
       return Affiliation::Other;
     }
     $administration = TenantAdminHelper::getUserJurisdictionIds($account);
-    if (_markaspot_group_user_can_manage_jurisdiction($account, $city)) {
-      if ($this->management->hasBypass($account) || in_array($city, $administration, TRUE)) {
-        return Affiliation::CityAdministration;
-      }
-      return Affiliation::Editorial;
+    $managesRoot = _markaspot_group_user_can_manage_jurisdiction($account, $city);
+    if ($managesRoot && ($this->management->hasBypass($account) || in_array($city, $administration, TRUE))) {
+      return Affiliation::CityAdministration;
     }
     if ($this->hierarchy->getAllRootJurisdictionIds() === [$city]) {
       $roles = $account->getRoles();
@@ -91,7 +89,7 @@ final class AgentAffiliation {
         return Affiliation::Editorial;
       }
     }
-    return Affiliation::Other;
+    return $managesRoot ? Affiliation::Editorial : Affiliation::Other;
   }
 
 }
