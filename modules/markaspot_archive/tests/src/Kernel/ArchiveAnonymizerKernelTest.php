@@ -970,6 +970,25 @@ final class ArchiveAnonymizerKernelTest extends KernelTestBase {
   }
 
   /**
+   * The worker uses the current archivable statuses even with cached settings.
+   */
+  public function testArchiveRequestRechecksTheArchivableStatuses(): void {
+    $node = $this->createQueueRequest();
+    $nid = (int) $node->id();
+    $status = (string) $node->get('field_status')->target_id;
+    $config = $this->container->get('config.factory')->get('markaspot_archive.settings');
+    self::assertArrayHasKey($status, $config->get('status_archivable'));
+    $storage = $this->container->get('config.storage');
+    $settings = $storage->read('markaspot_archive.settings');
+    unset($settings['status_archivable'][$status]);
+    self::assertTrue($storage->write('markaspot_archive.settings', $settings));
+
+    $revisions = $this->nodeRevisionIds($nid);
+    self::assertSame(ArchiveServiceInterface::ARCHIVE_NOT_ARCHIVABLE, $this->archiveService->archiveRequest($nid));
+    $this->assertRequestUntouched($nid, $revisions, $status);
+  }
+
+  /**
    * The worker uses the current default period even with cached settings.
    */
   public function testArchiveRequestRechecksTheDefaultRetentionPeriod(): void {
@@ -2318,10 +2337,12 @@ final class ArchiveAnonymizerKernelTest extends KernelTestBase {
    *   The node ID.
    * @param int[] $revisions
    *   Revision IDs before the attempt.
+   * @param string|null $status
+   *   The original status ID, or NULL to use the configured open status.
    */
-  private function assertRequestUntouched(int $nid, array $revisions): void {
+  private function assertRequestUntouched(int $nid, array $revisions, ?string $status = NULL): void {
     $node = $this->reloadNode($nid);
-    self::assertSame($this->openStatusId(), (string) $node->get('field_status')->target_id);
+    self::assertSame($status ?? $this->openStatusId(), (string) $node->get('field_status')->target_id);
     self::assertSame('citizen@example.org', $node->get('field_e_mail')->value);
     self::assertTrue($node->isPublished());
     self::assertSame($revisions, $this->nodeRevisionIds($nid));

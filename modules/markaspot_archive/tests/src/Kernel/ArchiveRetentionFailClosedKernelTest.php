@@ -269,6 +269,18 @@ final class ArchiveRetentionFailClosedKernelTest extends KernelTestBase {
   }
 
   /**
+   * A positive general period stored with a leading zero prevents migration.
+   */
+  public function testLegacyRetentionMigrationPreservesZeroPaddedGeneralPeriod(): void {
+    $category = $this->createCategory();
+    $this->seedLegacyRetention($category, '030', 999);
+
+    markaspot_archive_update_9004();
+
+    self::assertTrue(Term::load($category->id())->get('field_archive_days')->isEmpty());
+  }
+
+  /**
    * A general period stored as the string zero allows migration.
    */
   public function testLegacyRetentionMigrationWithZeroGeneralPeriod(): void {

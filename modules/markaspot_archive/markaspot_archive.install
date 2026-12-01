@@ -175,12 +175,8 @@ function markaspot_archive_update_9003() {
  * Migrates legacy category periods when no general period applies.
  */
 function markaspot_archive_update_9004() {
-  $config = \Drupal::config('markaspot_archive.settings');
-  $default_days = $config->get('default_days');
-  $default_days = is_int($default_days) || is_string($default_days)
-    ? filter_var($default_days, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]])
-    : FALSE;
-  if ($default_days !== FALSE) {
+  $default_days = (int) \Drupal::config('markaspot_archive.settings')->get('default_days');
+  if ($default_days > 0) {
     return t('Legacy archive periods not migrated: a general archive period of @days days applies.', [
       '@days' => $default_days,
     ]);
@@ -195,6 +191,7 @@ function markaspot_archive_update_9004() {
     return t('Legacy archive periods could not be migrated because the service category vocabulary or archive period field is missing.');
   }
 
+  $config = \Drupal::config('markaspot_archive.settings');
   $legacy = (array) $config->get('days');
   $term_storage = $entity_type_manager->getStorage('taxonomy_term');
   $migrated = $kept = $unknown = 0;

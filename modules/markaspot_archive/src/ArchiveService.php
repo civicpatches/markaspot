@@ -439,6 +439,8 @@ class ArchiveService implements ArchiveServiceInterface {
     // notification, ECA models). A rollback cannot take that mail back, so
     // a retry here would send it again. After a lock conflict the queue
     // retries the item on a later run.
+    // The settings can change while a request is queued.
+    $this->configFactory->reset('markaspot_archive.settings');
     $config = $this->configFactory->get('markaspot_archive.settings');
     $archived_status = (string) $config->get('status_archived');
     $archivable = array_map('strval', array_keys((array) $config->get('status_archivable')));
@@ -462,7 +464,6 @@ class ArchiveService implements ArchiveServiceInterface {
       }
 
       // The site's default or the category's period can change while queued.
-      $this->configFactory->reset('markaspot_archive.settings');
       $days = $this->getArchiveRetention($node)['days'];
       if ($days <= 0) {
         return self::ARCHIVE_NOT_ARCHIVABLE;
