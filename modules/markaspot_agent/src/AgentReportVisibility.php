@@ -84,13 +84,13 @@ final class AgentReportVisibility {
       throw new \InvalidArgumentException('An existing root city is required.');
     }
 
-    return UncachedReads::run(fn () => $this->asAnonymous(function (AnonymousUserSession $anonymous) use ($city, $list): array {
-      $parameters = ['jurisdiction_id' => $city];
+    $parameters = ['jurisdiction_id' => $city];
+    $request = Request::create('/georeport/v2/requests.json', 'GET', $parameters + ['meta' => 'true']);
+    return UncachedReads::run(fn () => $this->asAnonymous(function (AnonymousUserSession $anonymous) use ($parameters, $city, $list, $request): array {
       $this->publicHierarchy->resetCache();
       $georeport = [];
       if ($this->access->checkNamedRoute(self::PUBLIC_LIST_ROUTE, [], $anonymous)) {
-        [$query] = $list->buildListScope($parameters, $this->time->getRequestTime());
-        $georeport = array_values(array_map('intval', $query->execute()));
+        $georeport = $this->readGeoReportNodeIds($list, $request, $parameters, $anonymous);
       }
 
       // Start before the list-specific filters so the agent can also surface
@@ -113,7 +113,38 @@ final class AgentReportVisibility {
         'agent_only' => array_values(array_diff($agent, $georeport)),
         'georeport_only' => array_values(array_diff($georeport, $agent)),
       ];
-    }, Request::create('/')));
+    }, $request));
+  }
+
+  /**
+   * Reads all anonymous list pages and resolves their public IDs to node IDs.
+   *
+   * @return list<int>
+   *   The node IDs represented in the list response.
+   */
+  private function readGeoReportNodeIds(GeoreportRequestIndexResource $list, Request $request, array $parameters, AnonymousUserSession $anonymous): array {
+    $ids = [];
+    $offset = 0;
+    $bundle = $this->configFactory->get('markaspot_open311.settings')->get('bundle') ?? 'service_request';
+    do {
+      $request->query->set('offset', $offset);
+      $page = $list->get();
+      $requestIds = array_column($page['requests'], 'service_request_id');
+      if ($requestIds !== []) {
+        $matches = $this->georeport->createNodeQuery($parameters, $anonymous)
+          ->condition('type', $bundle)
+          ->condition('request_id', $requestIds, 'IN')
+          ->execute();
+        $matches = array_fill_keys(array_map('intval', $matches), TRUE);
+        if (count($matches) !== count($requestIds) || array_intersect_key($matches, $ids) !== []) {
+          throw new \UnexpectedValueException('GeoReport request IDs could not be mapped uniquely to node IDs.');
+        }
+        $ids += $matches;
+      }
+      $offset += $page['meta']['limit'];
+    } while ($offset < $page['meta']['total']);
+
+    return array_keys($ids);
   }
 
   /**

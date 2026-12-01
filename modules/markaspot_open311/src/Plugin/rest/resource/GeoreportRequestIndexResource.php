@@ -418,8 +418,8 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     // Resolve language code from Accept-Language header or query param.
     $parameters['langcode'] = $this->resolveLanguageCode($parameters);
 
-    [$query, $resolvedJurisdictionId, $readScope, $anonymousJurisdictionClaimIsUnreadable] =
-      $this->buildListScope($parameters, $request_time);
+    // Start with the secure base query from the processor service.
+    $query = $this->georeportProcessor->createNodeQuery($parameters, $this->currentUser, $this->currentRequestUsesApiKey());
 
     // The summary extension mode is exclusive to this index resource. Keep
     // the public extensions parameter permissive for legacy clients and pass
@@ -427,6 +427,38 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     if (($parameters['extensions'] ?? NULL) === 'summary') {
       $parameters['_extensions_summary'] = TRUE;
     }
+
+    // Jurisdiction isolation for dashboard-level users (tenant admins,
+    // moderators, editorial) reading foreign jurisdictions follows a
+    // degrade-don't-deny model (markaspot-ui#427): membership in the
+    // requested jurisdiction is no longer a hard 403 gate for list reads.
+    // Instead the resolved jurisdiction is handed to getResults() as the
+    // serialization read scope, where non-members holding 'access open311
+    // advanced properties' are downgraded to the anonymous/public response
+    // shape. Which nodes are readable at all keeps being governed by Group
+    // module's query-level access grants (jur-outsider = published-only).
+    // Writes keep strict membership enforcement via
+    // validateJurisdictionAccess() in GeoreportRequestResource.
+    $resolvedJurisdictionId = $this->georeportProcessor->resolveJurisdictionId($parameters);
+    $this->applyInvalidJurisdictionClaimScope($query, $parameters, $resolvedJurisdictionId);
+    $anonymousJurisdictionClaimIsUnreadable = $this->anonymousJurisdictionClaimIsUnreadable($parameters, $resolvedJurisdictionId);
+    $readScope = NULL;
+    if ($anonymousJurisdictionClaimIsUnreadable) {
+      $query->condition('nid', [0], 'IN');
+    }
+    else {
+      $this->applyApiKeyJurisdictionReadScope($query, $parameters, $resolvedJurisdictionId);
+      if ($resolvedJurisdictionId) {
+        $readScope = $resolvedJurisdictionId;
+      }
+    }
+
+    $this->applyAnonymousWorkspaceReadScope($query);
+
+    // Apply common filters.
+    $bundle = $this->config->get('bundle') ?? 'service_request';
+    $query->condition('changed', $request_time, '<')
+      ->condition('type', $bundle);
 
     if ($anonymousJurisdictionClaimIsUnreadable) {
       return $this->georeportProcessor->getResults($query, $this->currentUser, $parameters, $readScope);
@@ -574,56 +606,6 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     }
 
     return $this->georeportProcessor->getResults($query, $this->currentUser, $parameters, $readScope);
-  }
-
-  /**
-   * Builds the list's base query before optional filters and pagination.
-   *
-   * @param array $parameters
-   *   The list parameters.
-   * @param int $request_time
-   *   The list's exclusive cutoff for the changed timestamp.
-   *
-   * @return array{\Drupal\Core\Entity\Query\QueryInterface, ?int, ?int, bool}
-   *   The query, jurisdiction, serialization scope and unreadable claim flag.
-   */
-  public function buildListScope(array $parameters, int $request_time): array {
-    // Start with the secure base query from the processor service.
-    $query = $this->georeportProcessor->createNodeQuery($parameters, $this->currentUser, $this->currentRequestUsesApiKey());
-
-    // Jurisdiction isolation for dashboard-level users (tenant admins,
-    // moderators, editorial) reading foreign jurisdictions follows a
-    // degrade-don't-deny model (markaspot-ui#427): membership in the
-    // requested jurisdiction is no longer a hard 403 gate for list reads.
-    // Instead the resolved jurisdiction is handed to getResults() as the
-    // serialization read scope, where non-members holding 'access open311
-    // advanced properties' are downgraded to the anonymous/public response
-    // shape. Which nodes are readable at all keeps being governed by Group
-    // module's query-level access grants (jur-outsider = published-only).
-    // Writes keep strict membership enforcement via
-    // validateJurisdictionAccess() in GeoreportRequestResource.
-    $resolvedJurisdictionId = $this->georeportProcessor->resolveJurisdictionId($parameters);
-    $this->applyInvalidJurisdictionClaimScope($query, $parameters, $resolvedJurisdictionId);
-    $anonymousJurisdictionClaimIsUnreadable = $this->anonymousJurisdictionClaimIsUnreadable($parameters, $resolvedJurisdictionId);
-    $readScope = NULL;
-    if ($anonymousJurisdictionClaimIsUnreadable) {
-      $query->condition('nid', [0], 'IN');
-    }
-    else {
-      $this->applyApiKeyJurisdictionReadScope($query, $parameters, $resolvedJurisdictionId);
-      if ($resolvedJurisdictionId) {
-        $readScope = $resolvedJurisdictionId;
-      }
-    }
-
-    $this->applyAnonymousWorkspaceReadScope($query);
-
-    // Apply common filters.
-    $bundle = $this->config->get('bundle') ?? 'service_request';
-    $query->condition('changed', $request_time, '<')
-      ->condition('type', $bundle);
-
-    return [$query, $resolvedJurisdictionId, $readScope, $anonymousJurisdictionClaimIsUnreadable];
   }
 
   /**

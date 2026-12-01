@@ -11,7 +11,7 @@ use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 
 /**
- * Compares both production visibility predicates on one copied fixture.
+ * Compares agent visibility with the real anonymous GeoReport list.
  */
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
@@ -25,6 +25,10 @@ final class AgentGeoReportSubsetKernelTest extends AgentVisibilityTestBase {
     $this->report('Public local', $this->officeA);
     $district = $this->area('Public district', $this->city);
     $this->report('Public descendant', root: $district);
+    // The drifted report must land beyond the first 100 rows.
+    for ($i = 0; $i < 98; $i++) {
+      $this->report('Public report');
+    }
     $drifted = $this->report('Public report with a relationship that will drift');
     $foreign = $this->report('Public report in another city', root: $this->otherCity);
     $commands = AgentCommands::create($this->container);
@@ -34,8 +38,8 @@ final class AgentGeoReportSubsetKernelTest extends AgentVisibilityTestBase {
 
     $this->assertSame(0, $commands->compareGeoReport($city));
     $this->assertSame([
-      'agent_count' => 3,
-      'georeport_count' => 3,
+      'agent_count' => 101,
+      'georeport_count' => 101,
       'agent_only' => [],
       'georeport_only' => [],
     ], json_decode($output->fetch(), TRUE, flags: JSON_THROW_ON_ERROR));
@@ -43,8 +47,8 @@ final class AgentGeoReportSubsetKernelTest extends AgentVisibilityTestBase {
     $this->moveAreaRelationship($foreign, $drifted);
     $this->assertSame(1, $commands->compareGeoReport($city));
     $this->assertSame([
-      'agent_count' => 2,
-      'georeport_count' => 3,
+      'agent_count' => 100,
+      'georeport_count' => 101,
       'agent_only' => [],
       'georeport_only' => [(int) $drifted->id()],
     ], json_decode($output->fetch(), TRUE, flags: JSON_THROW_ON_ERROR));
