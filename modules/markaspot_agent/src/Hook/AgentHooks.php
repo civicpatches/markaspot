@@ -119,6 +119,10 @@ final class AgentHooks {
           $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason((int) $node->id());
           $category = $this->category($original);
           $categoryChanged = $category !== $this->category($submitted);
+          $textChanged = AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($submitted);
+          if ($categoryChanged || $textChanged) {
+            $this->proposals->hideFieldLines((int) $node->id(), ProposalStore::CATEGORY_CAPABILITY);
+          }
           if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
             $before = $this->categorySnapshot($category, $proposal['source_category_name']);
             $decision = $this->categoryActor($original, $proposal['city'], AgentAffiliation::offices($original));

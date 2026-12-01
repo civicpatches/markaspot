@@ -11,6 +11,7 @@ use Drupal\Core\Database\Connection;
  *
  * @phpstan-type Basis array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string}
  * @phpstan-type RejectionBasis array{revision: int, latest_revision: int, changed: int}
+ * @phpstan-type DashboardProposal array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string, city: int, open: bool, source_name: ?string, target_name: ?string, reason: ?string, end: ?string, ended_at: ?int, actor_kind: ?string, actor_id: ?int, affiliation: ?string, office_name: ?string, line_visible: bool}
  */
 final class ProposalStore {
 
@@ -44,6 +45,50 @@ final class ProposalStore {
       'source_category_name' => $proposal['source_category_name'],
       'offices' => json_decode($proposal['offices'] ?? '[]', TRUE, flags: JSON_THROW_ON_ERROR),
     ] + self::basis($proposal);
+  }
+
+  /**
+   * Reads the open proposal, or the most recent proposal if none is open.
+   *
+   * @return DashboardProposal|null
+   *   The proposal bound to the report, including its recorded city.
+   */
+  public function dashboardProposal(int $report): ?array {
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal')
+      ->fields('proposal', [
+        'id', 'root_jurisdiction', 'source_category', 'source_category_name',
+        'source_revision', 'text_fingerprint', 'proposed_category',
+        'proposed_category_name', 'reasoning', 'open_slot', 'end_kind',
+        'ended_at', 'end_actor', 'end_actor_id', 'affiliation',
+        'affiliation_office_name', 'field_line_hidden',
+      ])
+      ->condition('nid', $report)
+      ->condition('capability', self::CATEGORY_CAPABILITY);
+    $open = $query->addExpression('COALESCE(open_slot, 0)', 'is_open');
+    $row = $query->orderBy($open, 'DESC')->orderBy('id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
+    return $row === FALSE ? NULL : [
+      'city' => (int) $row['root_jurisdiction'],
+      'open' => $row['open_slot'] !== NULL,
+      'source_name' => $row['source_category_name'],
+      'target_name' => $row['proposed_category_name'],
+      'reason' => $row['reasoning'],
+      'end' => $row['end_kind'],
+      'ended_at' => isset($row['ended_at']) ? (int) $row['ended_at'] : NULL,
+      'actor_kind' => $row['end_actor'],
+      'actor_id' => isset($row['end_actor_id']) ? (int) $row['end_actor_id'] : NULL,
+      'affiliation' => $row['affiliation'],
+      'office_name' => $row['affiliation_office_name'],
+      'line_visible' => isset($row['field_line_hidden']) && (int) $row['field_line_hidden'] === 0,
+    ] + self::basis($row);
+  }
+
+  /**
+   * Permanently hides previously ended lines in the report write transaction.
+   */
+  public function hideFieldLines(int $report, string $capability): void {
+    $this->database->update('markaspot_agent_proposal')->fields(['field_line_hidden' => 1])
+      ->condition('nid', $report)->condition('capability', $capability)
+      ->condition('field_line_hidden', 0)->execute();
   }
 
   /**

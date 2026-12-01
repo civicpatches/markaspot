@@ -1,3 +1,16 @@
+markaspot_agent.report_proposal:
+  path: '/api/markaspot-agent/{city}/reports/{uuid}/proposal'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\ReportProposalController:read'
+    _format: 'json'
+  methods: [GET]
+  requirements:
+    _access: 'TRUE'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
 markaspot_agent.report_list_signs:
   path: '/api/markaspot-agent/{city}/list-signs'
   defaults:

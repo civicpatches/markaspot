@@ -69,20 +69,22 @@ final class AgentAffiliation {
    * Classifies a direct city role, then the single-city global fallback.
    */
   public function cityRole(AccountInterface $account, int $city): Affiliation {
-    if ($city <= 0 || $this->hierarchy->getRootJurisdictionId($city) !== $city) {
+    if ($account->isAnonymous() || $city <= 0 || $this->hierarchy->getRootJurisdictionId($city) !== $city) {
       return Affiliation::Other;
     }
+    $administration = TenantAdminHelper::getUserJurisdictionIds($account);
     if (_markaspot_group_user_can_manage_jurisdiction($account, $city)) {
-      if ($this->management->hasBypass($account) || in_array($city, TenantAdminHelper::getUserJurisdictionIds($account), TRUE)) {
+      if ($this->management->hasBypass($account) || in_array($city, $administration, TRUE)) {
         return Affiliation::CityAdministration;
       }
       return Affiliation::Editorial;
     }
     if ($this->hierarchy->getAllRootJurisdictionIds() === [$city]) {
       $roles = $account->getRoles();
-      // A10, decided with slice 13. Group mirrors child administration into
-      // the global role, and the two ways to grant it are indistinguishable.
-      if (in_array('tenant_admin', $roles, TRUE) && TenantAdminHelper::getUserJurisdictionIds($account) === []) {
+      // Group mirrors child administration into the global role. A direct
+      // root role was already handled above, so any other administration
+      // membership makes the global role insufficient.
+      if (in_array('tenant_admin', $roles, TRUE) && $administration === []) {
         return Affiliation::CityAdministration;
       }
       if (in_array(EditorialOrgMembership::EDITORIAL_ROLE, $roles, TRUE)) {

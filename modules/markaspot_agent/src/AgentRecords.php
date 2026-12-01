@@ -821,6 +821,7 @@ final class AgentRecords {
         'reasoning' => $reasoning,
         'created_at' => $time,
       ] + $this->model($row)->fields())->execute();
+      $this->proposals->hideFieldLines((int) $row['nid'], $row['capability']);
       $this->writeCheckEvent($row, EventKind::Proposed, $time, proposal: $proposal, before: $source, after: $target, officesBefore: $offices);
       return $proposal;
     });
@@ -897,6 +898,7 @@ final class AgentRecords {
         'end_actor_id' => $actor->account,
         'end_system_path' => $actor->path?->value,
         'end_revision' => $revision,
+        'field_line_hidden' => 0,
         'rejection_changed' => $rejection === NULL ? NULL : 0,
         'rejection_revision' => $rejection['revision'] ?? NULL,
         'rejection_latest_revision' => $rejection['latest_revision'] ?? NULL,
@@ -967,6 +969,7 @@ final class AgentRecords {
         'end_actor_id' => NULL,
         'end_system_path' => NULL,
         'end_revision' => NULL,
+        'field_line_hidden' => NULL,
         'rejection_changed' => NULL,
         'rejection_revision' => NULL,
         'rejection_latest_revision' => NULL,

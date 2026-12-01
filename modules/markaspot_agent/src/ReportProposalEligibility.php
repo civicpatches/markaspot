@@ -30,9 +30,13 @@ final class ReportProposalEligibility {
    * Checks enablement and the person's scope for reading open proposals.
    */
   public function canAddressRoot(int $root, AccountInterface $account): bool {
-    if (!$this->settings->isEnabledRoot($root)) {
-      return FALSE;
-    }
+    return $this->settings->isEnabledRoot($root) && $this->hasAddressScope($root, $account);
+  }
+
+  /**
+   * Checks the person's report scope independently of agent enablement.
+   */
+  public function hasAddressScope(int $root, AccountInterface $account): bool {
     if ($this->management->hasBypass($account) || $this->management->canManageJurisdiction($account, $root)) {
       return TRUE;
     }

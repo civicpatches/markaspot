@@ -25,6 +25,9 @@ services:
   Drupal\markaspot_agent\AgentAffiliation:
     arguments: ['@markaspot_group.hierarchy_resolver', '@markaspot_group.organisation_management_access']
 
+  Drupal\markaspot_agent\AgentDashboardAccess:
+    arguments: ['@Drupal\markaspot_agent\AgentAffiliation', '@Drupal\markaspot_agent\ReportProposalEligibility', '@markaspot_group.jurisdiction_scope_validator']
+
   Drupal\markaspot_agent\EventStore:
     arguments: ['@database', '@datetime.time']
 
@@ -145,6 +148,11 @@ services:
 
   Drupal\markaspot_agent\Controller\ReportListSignController:
     arguments: ['@Drupal\markaspot_agent\SaveActor', '@current_user', '@entity_type.manager', '@Drupal\markaspot_agent\ReportProposalEligibility', '@Drupal\markaspot_agent\ProposalStore']
+
+  Drupal\markaspot_agent\Controller\ReportProposalController:
+    arguments: ['@Drupal\markaspot_agent\SaveActor', '@entity_type.manager', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentDashboardAccess', '@markaspot_group.category_routing']
+    tags:
+      - { name: event_subscriber }
 
   Drupal\markaspot_agent\ReportListRequest:
     arguments: ['@Drupal\markaspot_agent\SaveActor']

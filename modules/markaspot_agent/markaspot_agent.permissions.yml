@@ -1,0 +1,7 @@
+view agent work:
+  title: 'Arbeit des KI-Agenten einsehen'
+  restrict access: true
+
+configure agent:
+  title: 'KI-Agent einstellen'
+  restrict access: true

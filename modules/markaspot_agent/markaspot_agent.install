@@ -221,6 +221,8 @@ function markaspot_agent_schema(): array {
         'end_actor_id' => $optional_id,
         'end_system_path' => $code,
         'end_revision' => $optional_id,
+        // NULL marks proposals ended before field-line expiry was tracked.
+        'field_line_hidden' => ['type' => 'int', 'size' => 'tiny'],
         // NULL means no edit tracking was active when the row was rejected.
         'rejection_changed' => ['type' => 'int', 'size' => 'tiny'],
         'rejection_revision' => $optional_id,
@@ -322,5 +324,16 @@ function markaspot_agent_update_11002(): void {
   $schema = \Drupal::database()->schema();
   if (!$schema->tableExists('markaspot_agent_request')) {
     $schema->createTable('markaspot_agent_request', markaspot_agent_schema()['markaspot_agent_request']);
+  }
+}
+
+/**
+ * Tracks subsequent category and text changes independently of report history.
+ */
+function markaspot_agent_update_11003(): void {
+  $schema = \Drupal::database()->schema();
+  $table = 'markaspot_agent_proposal';
+  if (!$schema->fieldExists($table, 'field_line_hidden')) {
+    $schema->addField($table, 'field_line_hidden', markaspot_agent_schema()[$table]['fields']['field_line_hidden']);
   }
 }
