@@ -1,5 +1,11 @@
 # Changelog
 
+## [11.9.264](https://github.com/civicpatches/markaspot/compare/11.9.263...11.9.264) (2026-12-01)
+
+### Bug Fixes
+
+* **fastmap:** use Brazilian Portuguese for new workspace texts and a neutral Ukrainian all-clear status ([0fea707](https://github.com/civicpatches/markaspot/commit/0fea7071137f387cded0330f3a97d0f296e287fb))
+
 ## [11.9.263](https://github.com/civicpatches/markaspot/compare/11.9.262...11.9.263) (2026-12-01)
 
 ### Bug Fixes
