@@ -42,6 +42,11 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
   private bool $overwriteRevision = FALSE;
 
   /**
+   * Category to save during the fixture's standalone Group sync.
+   */
+  private ?int $relationshipCategory = NULL;
+
+  /**
    * Projects names only when the assignment field and shared area allow them.
    */
   public function testActorNameAndReasonAreReaderSpecific(): void {
@@ -224,6 +229,58 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
   }
 
   /**
+   * Advances the line on relationship changes and hides it on category edits.
+   */
+  public function testFieldLineTracksStandaloneOfficeRelationshipSaves(): void {
+    $report = $this->seedDashboardProposal();
+    $this->assertDecisionState('reject', 'rejected');
+    $this->assertNotNull($this->dashboard($report, $this->moderatorB)['line']);
+    $this->withFixtureRequest(fn () => $report->set('field_organisation', $this->officeB->id())->save());
+    $report = Node::load($report->id());
+    $this->assertSame((int) $this->officeB->id(), (int) $report->get('field_organisation')->target_id);
+    $this->assertSame((int) $report->getRevisionId(), (int) $this->proposalRow()['field_line_revision']);
+    $this->assertNotNull($this->dashboard($report, $this->moderatorB)['line']);
+
+    $this->withFixtureRequest(fn () => $report->set('field_organisation', NULL)->save());
+    $report = Node::load($report->id());
+    $this->assertTrue($report->get('field_organisation')->isEmpty());
+    $revision = (int) $report->getRevisionId();
+    $this->withFixtureRequest(fn () => $this->officeB->addRelationship($report, 'group_node:service_request'));
+    $stored = Node::load($report->id());
+    $this->assertGreaterThan($revision, (int) $stored->getRevisionId());
+    $this->assertSame((int) $this->officeB->id(), (int) $stored->get('field_organisation')->target_id);
+    $this->assertSame((int) $stored->getRevisionId(), (int) $this->proposalRow()['field_line_revision']);
+    $this->assertNotNull($this->dashboard($stored, $this->moderatorB)['line']);
+
+    $this->withFixtureRequest(fn () => $stored->set('field_organisation', NULL)->save());
+    $stored = Node::load($stored->id());
+    $this->relationshipCategory = (int) $this->target->id();
+    $this->withFixtureRequest(fn () => $this->officeA->addRelationship($stored, 'group_node:service_request'));
+    $stored = Node::load($report->id());
+    $this->assertSame((int) $this->officeA->id(), (int) $stored->get('field_organisation')->target_id);
+    $this->assertSame($this->relationshipCategory, (int) $stored->get('field_category')->target_id);
+    $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard($stored, $this->moderatorB));
+    $this->assertSame(1, (int) $this->proposalRow()['field_line_hidden']);
+    $this->assertNull($this->proposalRow()['end_actor_id']);
+
+    $this->relationshipCategory = NULL;
+    $this->withFixtureRequest(fn () => $stored->set('field_category', $this->source->id())->save());
+    $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard($stored, $this->moderatorB));
+  }
+
+  /**
+   * Adds a category change to the save triggered by a Group relationship.
+   */
+  #[Hook('entity_presave', order: Order::Last)]
+  public function changeCategoryDuringRelationshipSync(EntityInterface $entity): void {
+    if ($this->relationshipCategory !== NULL && _markaspot_group_is_syncing()
+      && $entity instanceof Node && $entity->id() === $this->report->id()
+      && !$entity->get('field_organisation')->isEmpty() && $entity->getOriginal()?->get('field_organisation')->isEmpty()) {
+      $entity->set('field_category', $this->relationshipCategory);
+    }
+  }
+
+  /**
    * A default save without capture hides the line in both revision modes.
    */
   #[DataProvider('failedSaveRevisionModes')]
@@ -252,7 +309,12 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
     $this->assertSame((int) $overwrite, (int) $this->proposalRow()['field_line_hidden']);
     $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard($saved, $this->moderatorB));
     if (!$overwrite) {
-      // A tracked save after the gap must not renew the old proof.
+      $this->assertSame((int) $this->moderatorA->id(), (int) $this->proposalRow()['end_actor_id']);
+      $this->container->get(AgentHooks::class)->revalidateProposals();
+      $this->assertSame(1, (int) $this->proposalRow()['field_line_hidden']);
+      $this->assertNull($this->proposalRow()['field_line_revision']);
+      $this->assertNull($this->proposalRow()['end_actor_id']);
+
       $this->container->get('current_user')->setAccount($this->operator);
       $saved->setTitle('Tracked save after the gap')->save();
       $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard($saved, $this->moderatorB));
@@ -279,7 +341,7 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
   }
 
   /**
-   * Recovers a missed text edit and clears the reasoning before showing it.
+   * Recovers a missed text edit, clears the reasoning and hides the line.
    */
   public function testTextChangeRecoveryClearsStaleReason(): void {
     $report = $this->seedDashboardProposal();
@@ -288,9 +350,23 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
     $this->container->get(AgentHooks::class)->revalidateProposals();
     $this->assertSame('text_changed', $this->proposalRow()['end_cause']);
     $this->assertNull($this->proposalRow()['reasoning']);
-    $line = $this->dashboard(Node::load($report->id()), $this->moderatorA)['line'];
-    $this->assertSame('hinfällig', $line['end']);
-    $this->assertNull($line['reason']);
+    $this->assertSame(1, (int) $this->proposalRow()['field_line_hidden']);
+    $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard(Node::load($report->id()), $this->moderatorA));
+  }
+
+  /**
+   * Withdraws after missed capture without exposing old reasoning before cron.
+   */
+  public function testDisableBeforeCronHidesLineAfterMissedTextEdit(): void {
+    $report = $this->seedDashboardProposal();
+    $this->saveWithoutCapture($report, 'Text changed before disablement');
+    $this->assertSame(self::REASON, $this->proposalRow()['reasoning']);
+    $this->assertTrue($this->container->get(AgentSettings::class)->disable((int) $this->city->id()));
+    $this->assertSame('operator_disabled', $this->proposalRow()['end_cause']);
+    $this->assertNull($this->proposalRow()['reasoning']);
+    $this->assertSame(1, (int) $this->proposalRow()['field_line_hidden']);
+    $this->assertNull($this->proposalRow()['field_line_revision']);
+    $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard(Node::load($report->id()), $this->moderatorA));
   }
 
   /**
@@ -308,6 +384,7 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
     $line = $this->dashboard($report, $this->moderatorA)['line'];
     $this->assertSame('zurückgezogen', $line['end']);
     $this->assertSame('Betreiber', $line['who']);
+    $this->assertSame(self::REASON, $line['reason']);
   }
 
   /**

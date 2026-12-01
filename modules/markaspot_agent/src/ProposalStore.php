@@ -118,7 +118,7 @@ final class ProposalStore {
   }
 
   /**
-   * Reads the current default without locking the report on operator disable.
+   * Reads the current default revision.
    */
   public function defaultRevision(int $report): ?int {
     $revision = $this->database->select('node_field_data', 'report')->fields('report', ['vid'])
@@ -127,16 +127,50 @@ final class ProposalStore {
   }
 
   /**
-   * Returns report IDs with an open proposal.
+   * Reads the default revision and its text together without locking the node.
+   *
+   * @return array{revision: int, fingerprint: string}|null
+   *   The default revision's text basis, when available.
+   */
+  public function defaultLineBasis(int $report): ?array {
+    try {
+      if (!$this->database->schema()->tableExists('node__body')) {
+        return NULL;
+      }
+      $query = $this->database->select('node_field_data', 'report');
+      $body = $query->leftJoin('node__body', 'body', '%alias.entity_id = report.nid AND %alias.revision_id = report.vid AND %alias.langcode = report.langcode AND %alias.deleted = 0 AND %alias.delta = 0');
+      $row = $query->fields('report', ['vid'])
+        ->fields($body, ['body_value', 'body_format'])
+        ->condition('report.nid', $report)
+        ->condition('report.default_langcode', 1)->execute()->fetchAssoc();
+    }
+    catch (\Exception) {
+      return NULL;
+    }
+    return $row === FALSE ? NULL : [
+      'revision' => (int) $row['vid'],
+      'fingerprint' => hash('sha256', AgentReportVisibility::normalizeBodyText((string) $row['body_value'], $row['body_format'])),
+    ];
+  }
+
+  /**
+   * Returns report IDs with open proposals or unverified ended lines.
    *
    * @return iterable<int>
-   *   Report IDs, including proposals that started without a category.
+   *   Report IDs to recheck under the report lock.
    */
   public function recoveryCandidates(string $capability): iterable {
     $query = $this->database->select('markaspot_agent_proposal', 'proposal');
+    $report = $query->leftJoin('node_field_data', 'report', '%alias.nid = proposal.nid AND %alias.default_langcode = 1');
+    $staleLine = $query->andConditionGroup()->isNull('proposal.open_slot')
+      ->condition('proposal.field_line_hidden', 0)
+      ->condition($query->orConditionGroup()
+        ->isNull('proposal.field_line_revision')->isNull("$report.vid")
+        ->where("proposal.field_line_revision <> $report.vid"));
     $result = $query->fields('proposal', ['nid'])
-      ->condition('capability', $capability)
-      ->condition('open_slot', 1)
+      ->condition('proposal.capability', $capability)
+      ->condition($query->orConditionGroup()->condition('proposal.open_slot', 1)->condition($staleLine))
+      ->distinct()
       ->execute();
     while (($nid = $result->fetchField()) !== FALSE) {
       yield (int) $nid;

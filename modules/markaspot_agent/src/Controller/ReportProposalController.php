@@ -102,6 +102,8 @@ final class ReportProposalController implements EventSubscriberInterface {
       $consequence = $this->consequence($report, $proposal['proposed_category']);
       return $consequence === NULL ? $empty : DashboardProposalPayload::forCard($proposal, $consequence);
     }
+    // Product saves create new revisions. An in-place override can bypass
+    // this check if the save also fails to record that the line expired.
     if (!$canReadLine || $proposal['line_revision'] === NULL
       || $proposal['line_revision'] !== (int) $report->getRevisionId() || $proposal['actor_kind'] === NULL) {
       return $empty;

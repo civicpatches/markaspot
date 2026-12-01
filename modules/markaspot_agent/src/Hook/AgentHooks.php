@@ -35,14 +35,14 @@ use Drupal\taxonomy\TermInterface;
 use Psr\Log\LoggerInterface;
 
 /**
- * Records the check and proposal transitions of the outer report save.
+ * Records agent transitions from product report saves.
  */
 final class AgentHooks {
 
   /**
-   * Original values and revision for the outer save of each report object.
+   * Original values and revision for each tracked report save.
    *
-   * @var \WeakMap<\Drupal\node\NodeInterface, array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool, enabled_city: ?int}>
+   * @var \WeakMap<\Drupal\node\NodeInterface, array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool, enabled_city: ?int, relationship: bool}>
    */
   private \WeakMap $updates;
 
@@ -77,29 +77,43 @@ final class AgentHooks {
 
     $proposal = NULL;
     try {
-      if (_markaspot_group_is_syncing()) {
-        return;
+      $syncing = _markaspot_group_is_syncing();
+      if ($syncing) {
+        // Group can load another copy of a report during its outer save.
+        foreach ($this->updates as $saving => $update) {
+          if (!$update['relationship'] && $saving->id() === $node->id()) {
+            return;
+          }
+        }
       }
       // Replace a snapshot left by an earlier save that failed in another hook.
       unset($this->updates[$node]);
       if ($node->bundle() !== 'service_request' || !$node->isDefaultRevision()) {
         return;
       }
-      UncachedReads::run(function () use ($node, &$proposal): void {
+      UncachedReads::run(function () use ($node, $syncing, &$proposal): void {
         $original = NULL;
         $decision = $before = NULL;
         $visible = FALSE;
-        $enabledCity = $this->settings->enabledWorkCity();
+        $enabledCity = $syncing ? NULL : $this->settings->enabledWorkCity();
         $workCities = [$enabledCity];
         $check = NULL;
+        $nid = (int) $node->id();
         if (!$node->isNew()) {
           // Acquire the node row before sampling the state used for decisions.
-          $nid = (int) $node->id();
           $this->records->lockReport($nid);
           $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
-          $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
           $workCities[] = $proposal['city'] ?? NULL;
-          $workCities[] = $check['city'] ?? NULL;
+          if (!$syncing) {
+            $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
+            $workCities[] = $check['city'] ?? NULL;
+          }
+          elseif ($proposal === NULL && !$this->proposals->hasFieldLine($nid, ProposalStore::CATEGORY_CAPABILITY)) {
+            return;
+          }
+        }
+        elseif ($syncing) {
+          return;
         }
         // Take every city lock before any agent entity or jurisdiction reload.
         // Only the enabled city sampled here can receive new work in this save.
@@ -116,6 +130,8 @@ final class AgentHooks {
             return;
           }
           $original = $original->getUntranslated();
+        }
+        if ($original !== NULL && !$syncing) {
           $submitted = $node->getUntranslated();
           $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason((int) $node->id());
           $category = $this->category($original);
@@ -144,6 +160,17 @@ final class AgentHooks {
             }
           }
         }
+        if (!$syncing) {
+          // A later hook can abort the save before finish removes the snapshot.
+          $updates = $this->updates;
+          $saving = \WeakReference::create($node);
+          $this->database->transactionManager()->addPostTransactionCallback(static function () use ($updates, $saving): void {
+            $report = $saving->get();
+            if ($report !== NULL) {
+              unset($updates[$report]);
+            }
+          });
+        }
         $this->updates[$node] = [
           'original' => $original,
           'revision' => NULL,
@@ -152,6 +179,7 @@ final class AgentHooks {
           'before' => $before,
           'visible' => $visible,
           'enabled_city' => $enabledCity,
+          'relationship' => $syncing,
         ];
       });
     }
@@ -163,13 +191,14 @@ final class AgentHooks {
   }
 
   /**
-   * Records the outer revision once SQL has assigned it.
+   * Records the tracked revision once SQL has assigned it.
    */
   #[Hook('node_insert', order: Order::First)]
   #[Hook('node_update', order: Order::First)]
   public function captureRevision(NodeInterface $node): void {
     try {
-      if (isset($this->updates[$node]) && !_markaspot_group_is_syncing() && $node->getRevisionId()) {
+      if (isset($this->updates[$node])
+        && $this->updates[$node]['relationship'] === _markaspot_group_is_syncing() && $node->getRevisionId()) {
         $this->updates[$node]['revision'] = (int) $node->getRevisionId();
       }
     }
@@ -192,7 +221,7 @@ final class AgentHooks {
     $failed = FALSE;
     try {
       // Group can re-save the same node object while changing a relationship.
-      if (!isset($this->updates[$node]) || _markaspot_group_is_syncing()) {
+      if (!isset($this->updates[$node]) || $this->updates[$node]['relationship'] !== _markaspot_group_is_syncing()) {
         return;
       }
       $update = $this->updates[$node];
@@ -279,33 +308,37 @@ final class AgentHooks {
    *
    * @param \Drupal\node\NodeInterface $report
    *   The untranslated stored report after Group reconciles it.
-   * @param array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool, enabled_city: ?int} $update
-   *   The captured outer save.
+   * @param array{original: ?\Drupal\node\NodeInterface, revision: ?int, proposal: ?int, decision: ?\Drupal\markaspot_agent\Record\EventActor, before: ?\Drupal\markaspot_agent\Record\ValueSnapshot, visible: bool, enabled_city: ?int, relationship: bool} $update
+   *   The captured report save.
    * @param int $revision
    *   The outer revision responsible for the transition.
    */
   private function applySave(NodeInterface $report, array $update, int $revision): void {
     $nid = (int) $report->id();
     $original = $update['original'];
-    $published = $report->isPublished();
-    $wasPublished = $original?->isPublished() ?? FALSE;
-    $publicationCity = $wasPublished ? $this->checkSave->publicationCity($nid) : NULL;
-    if (!$published && $wasPublished) {
-      $this->checkSave->forgetPublication($nid);
-    }
     $capability = ProposalStore::CATEGORY_CAPABILITY;
     $lineRevision = (int) $report->getRevisionId();
     $category = $this->category($report);
     $previousCategory = $original === NULL ? NULL : $this->category($original);
     $categoryChanged = $original !== NULL && $previousCategory !== $category;
     $savedTextChanged = $original !== NULL && AgentReportVisibility::bodyText($original) !== AgentReportVisibility::bodyText($report);
-    if ($original !== NULL && $this->proposals->hasFieldLine($nid, $capability)) {
+    if ($original !== NULL && ($update['relationship'] || $this->proposals->hasFieldLine($nid, $capability))) {
       if ($categoryChanged || $savedTextChanged) {
         $this->proposals->hideFieldLines($nid, $capability);
       }
       else {
         $this->proposals->verifyFieldLines($nid, $capability, (int) $original->getRevisionId(), $lineRevision);
       }
+    }
+    if ($update['relationship']) {
+      return;
+    }
+
+    $published = $report->isPublished();
+    $wasPublished = $original?->isPublished() ?? FALSE;
+    $publicationCity = $wasPublished ? $this->checkSave->publicationCity($nid) : NULL;
+    if (!$published && $wasPublished) {
+      $this->checkSave->forgetPublication($nid);
     }
     $check = $original === NULL ? NULL : $this->records->latestCheckForSave($nid, $capability);
     $priorProposal = $original === NULL ? NULL : $this->proposals->findOpen($nid, $capability);
@@ -512,7 +545,7 @@ final class AgentHooks {
   }
 
   /**
-   * Revalidates open proposals and records each invalid proposal's end.
+   * Revalidates open proposals and reconciles unverified ended lines.
    */
   #[Hook('cron')]
   public function revalidateProposals(): void {
@@ -541,17 +574,22 @@ final class AgentHooks {
   }
 
   /**
-   * Checks and ends one proposal under the report's row lock.
+   * Reconciles lines and checks open proposals under the report's row lock.
    */
   private function recoverReport(int $nid, NodeStorageInterface $storage): void {
     $this->records->lockReport($nid);
     $capability = ProposalStore::CATEGORY_CAPABILITY;
     $proposal = $this->proposals->findOpen($nid, $capability);
+    // For ended-only reports there is no city work to lock. Otherwise keep
+    // the same report, city, proposal lock order as a normal save.
+    if ($proposal !== NULL) {
+      $this->settings->lockWorkCities($proposal['city']);
+    }
+    $this->proposals->hideFieldLines($nid, $capability, $this->proposals->defaultRevision($nid));
     if ($proposal === NULL) {
       return;
     }
     $city = $proposal['city'];
-    $this->settings->lockWorkCities($city);
     $proposal = $this->proposals->findOpen($nid, $capability, lock: TRUE);
     if ($proposal === NULL) {
       return;

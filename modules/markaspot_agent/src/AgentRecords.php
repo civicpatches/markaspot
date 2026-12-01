@@ -628,7 +628,6 @@ final class AgentRecords {
       $this->decideProposal(
         (int) $proposal, ProposalEnd::Withdrawn, $actor,
         $this->currentOffices((int) $report), Cause::OperatorDisabled,
-        lineRevision: $this->proposals->defaultRevision((int) $report),
       );
     }
   }
@@ -892,6 +891,20 @@ final class AgentRecords {
       }
       $time = $this->time->getCurrentTime();
       $hidden = $cause === Cause::DifferentCity;
+      $textFields = [];
+      if ($actor->kind !== ActorKind::Person) {
+        // Disablement holds the city lock, so read both values together
+        // without acquiring the report lock in reverse order.
+        $basis = $this->proposals->defaultLineBasis((int) $row['nid']);
+        if ($basis === NULL || $basis['fingerprint'] !== $row['text_fingerprint']
+          || ($actor->kind !== ActorKind::Operator && $basis['revision'] !== $lineRevision)) {
+          $hidden = TRUE;
+          $textFields['reasoning'] = NULL;
+        }
+        else {
+          $lineRevision = $basis['revision'];
+        }
+      }
       $ended = $this->database->update('markaspot_agent_proposal')->fields([
         'open_slot' => NULL,
         'end_kind' => $end->value,
@@ -909,7 +922,7 @@ final class AgentRecords {
         'rejection_revision' => $rejection['revision'] ?? NULL,
         'rejection_latest_revision' => $rejection['latest_revision'] ?? NULL,
         'rejection_report_changed' => $rejection['changed'] ?? NULL,
-      ] + $actor->affiliationFields())->condition('id', $proposal)->condition('open_slot', 1)->execute();
+      ] + $textFields + $actor->affiliationFields())->condition('id', $proposal)->condition('open_slot', 1)->execute();
       if ($ended !== 1) {
         return FALSE;
       }

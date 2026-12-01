@@ -189,8 +189,14 @@ final class AgentReportVisibility {
       return '';
     }
     $body = $node->get('body');
-    $value = (string) $body->value;
-    return $body->format === 'plain_text' ? $value : trim(Html::decodeEntities(strip_tags($value)));
+    return self::normalizeBodyText((string) $body->value, $body->format);
+  }
+
+  /**
+   * Normalizes body values also read directly from the default revision.
+   */
+  public static function normalizeBodyText(string $value, ?string $format): string {
+    return $format === 'plain_text' ? $value : trim(Html::decodeEntities(strip_tags($value)));
   }
 
   /**

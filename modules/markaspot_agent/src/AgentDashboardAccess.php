@@ -69,7 +69,9 @@ final class AgentDashboardAccess {
     if ($this->affiliation->cityRole($account, $city) !== Affiliation::Other) {
       return TRUE;
     }
-    foreach ($this->scope->getAllowedJurisdictionIds($account) as $jurisdiction) {
+    $jurisdictions = $this->scope->getAllowedJurisdictionIds($account);
+    $officeScope = _markaspot_group_private_field_scope_jurisdiction_ids($account);
+    foreach (array_unique(array_merge($jurisdictions, $officeScope)) as $jurisdiction) {
       if ($this->visibility->rootOfArea($jurisdiction) === $city) {
         return TRUE;
       }

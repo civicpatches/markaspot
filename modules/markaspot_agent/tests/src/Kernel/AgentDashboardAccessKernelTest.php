@@ -109,6 +109,29 @@ final class AgentDashboardAccessKernelTest extends AgentDashboardTestBase {
   }
 
   /**
+   * Uses the office's effective city scope without a derived membership.
+   */
+  public function testOwnOfficeModeratorWithoutDerivedMembership(): void {
+    $report = $this->seedDashboardProposal();
+    $relationships = $this->container->get('entity_type.manager')->getStorage('group_relationship');
+    $derived = $relationships->loadByProperties([
+      'gid' => $this->city->id(),
+      'entity_id' => $this->moderatorA->id(),
+      'plugin_id' => 'group_membership',
+    ]);
+    $this->assertNotEmpty($derived);
+    $this->withFixtureRequest(fn () => $relationships->delete($derived));
+    $relationships->resetCache();
+    $this->container->get('cache.group_memberships_chained')->deleteAll();
+    $scope = $this->container->get('markaspot_group.jurisdiction_scope_validator');
+    $this->assertSame([], $scope->getAllowedJurisdictionIds($this->moderatorA));
+
+    $this->assertSame($this->proposal, $this->dashboard($report, $this->moderatorA)['card']['proposalId']);
+    $this->assertDelivered(TRUE);
+    $this->assertDecisionState('reject', 'rejected');
+  }
+
+  /**
    * Conceals decisions from foreign editors and other-office moderators.
    */
   public function testDecisionsUseTheSameCityScopeAsTheCard(): void {
