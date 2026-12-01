@@ -284,11 +284,15 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
    * A default save without capture hides the line in both revision modes.
    */
   #[DataProvider('failedSaveRevisionModes')]
-  public function testCaptureFailureHidesTheFieldLine(bool $overwrite): void {
+  public function testCaptureFailureHidesTheFieldLine(bool $overwrite, bool $officeOnly = FALSE): void {
     $report = $this->seedDashboardProposal();
     $this->assertDecisionState('reject', 'rejected');
     $this->assertNotNull($this->dashboard($report, $this->moderatorB)['line']);
     $revision = (int) $report->getRevisionId();
+    $body = $officeOnly ? (string) $report->get('body')->value : 'Text saved despite capture failure';
+    if ($officeOnly) {
+      $report->set('field_organisation', $this->officeB->id());
+    }
     $this->overwriteRevision = $overwrite;
     if (!$overwrite) {
       // With a new revision, the GET must fail closed even if the agent
@@ -296,7 +300,7 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
       $this->database->query('ALTER TABLE {markaspot_agent_proposal} ADD CONSTRAINT fixture_line_visible CHECK (field_line_hidden = 0)');
     }
     try {
-      $this->saveWithoutCapture($report, 'Text saved despite capture failure');
+      $this->saveWithoutCapture($report, $body);
     }
     finally {
       if (!$overwrite) {
@@ -304,13 +308,18 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
       }
     }
     $saved = Node::load($report->id());
-    $this->assertSame('Text saved despite capture failure', $saved->get('body')->value);
+    $this->assertSame($body, $saved->get('body')->value);
+    if ($officeOnly) {
+      $this->assertSame((int) $this->officeB->id(), (int) $saved->get('field_organisation')->target_id);
+    }
     $this->assertSame($overwrite, $revision === (int) $saved->getRevisionId());
     $this->assertSame((int) $overwrite, (int) $this->proposalRow()['field_line_hidden']);
     $this->assertSame(self::EMPTY_DOCUMENT, $this->dashboard($saved, $this->moderatorB));
     if (!$overwrite) {
       $this->assertSame((int) $this->moderatorA->id(), (int) $this->proposalRow()['end_actor_id']);
+      $this->assertSame(self::REASON, $this->proposalRow()['reasoning']);
       $this->container->get(AgentHooks::class)->revalidateProposals();
+      $this->assertSame($officeOnly ? self::REASON : NULL, $this->proposalRow()['reasoning']);
       $this->assertSame(1, (int) $this->proposalRow()['field_line_hidden']);
       $this->assertNull($this->proposalRow()['field_line_revision']);
       $this->assertNull($this->proposalRow()['end_actor_id']);
@@ -327,6 +336,7 @@ final class AgentFieldLineDisclosureKernelTest extends AgentDashboardTestBase {
    */
   public static function failedSaveRevisionModes(): iterable {
     yield 'new revision' => [FALSE];
+    yield 'office-only new revision' => [FALSE, TRUE];
     yield 'in-place' => [TRUE];
   }
 

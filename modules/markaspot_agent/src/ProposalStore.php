@@ -101,10 +101,15 @@ final class ProposalStore {
   /**
    * Checks for a line even after the check or its reasoning has expired.
    */
-  public function hasFieldLine(int $report, string $capability): bool {
-    return $this->database->select('markaspot_agent_proposal', 'proposal')->fields('proposal', ['id'])
+  public function hasFieldLine(int $report, string $capability, ?int $exceptRevision = NULL): bool {
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal')->fields('proposal', ['id'])
       ->condition('nid', $report)->condition('capability', $capability)
-      ->condition('field_line_hidden', 0)->range(0, 1)->execute()->fetchField() !== FALSE;
+      ->condition('field_line_hidden', 0);
+    if ($exceptRevision !== NULL) {
+      $query->condition($query->orConditionGroup()
+        ->isNull('field_line_revision')->condition('field_line_revision', $exceptRevision, '<>'));
+    }
+    return $query->range(0, 1)->execute()->fetchField() !== FALSE;
   }
 
   /**

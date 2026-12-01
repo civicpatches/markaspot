@@ -585,7 +585,12 @@ final class AgentHooks {
     if ($proposal !== NULL) {
       $this->settings->lockWorkCities($proposal['city']);
     }
-    $this->proposals->hideFieldLines($nid, $capability, $this->proposals->defaultRevision($nid));
+    $revision = $this->proposals->defaultRevision($nid);
+    if ($this->proposals->hasFieldLine($nid, $capability, $revision)) {
+      $basis = $this->proposals->defaultLineBasis($nid);
+      $this->records->clearResultText($nid, $basis['fingerprint'] ?? NULL);
+      $this->proposals->hideFieldLines($nid, $capability, $revision);
+    }
     if ($proposal === NULL) {
       return;
     }
