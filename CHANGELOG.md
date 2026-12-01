@@ -1,5 +1,17 @@
 # Changelog
 
+## [11.9.263](https://github.com/civicpatches/markaspot/compare/11.9.262...11.9.263) (2026-12-01)
+
+### Bug Fixes
+
+* **archive:** carry legacy periods over only where no general period applies ([7804d88](https://github.com/civicpatches/markaspot/commit/7804d886abe8f5ea9c361275a8787112f7814243))
+* **archive:** keep the default period for categories stored with zero days ([0a31270](https://github.com/civicpatches/markaspot/commit/0a3127023f86cc4a2a1037e5e0e6f082dd130b86))
+* **archive:** never archive without a retention period and carry legacy per-category periods over ([d0a3785](https://github.com/civicpatches/markaspot/commit/d0a37851fc33387319c153214d3e08746abedc16))
+* **archive:** read fresh settings before the status check and match the service period rule in 9004 ([1b35db2](https://github.com/civicpatches/markaspot/commit/1b35db283d5904a56fdb11d4e2a10d70cd89372f))
+* **archive:** recheck the current cutoff before archiving a queued request ([2e60931](https://github.com/civicpatches/markaspot/commit/2e60931409e83e0dcdb593efe3b234206facd6d6))
+* **archive:** use the latest translation change and a fresh period for queued requests ([fc02ff1](https://github.com/civicpatches/markaspot/commit/fc02ff18f9f0e02bc9b4ea8a19b4160695500f8a))
+* include whitespace-only legacy notes in migration batches ([4069353](https://github.com/civicpatches/markaspot/commit/4069353ba795dd064ba5323e1e078c4e280c2d85))
+
 ## [11.9.262](https://github.com/civicpatches/markaspot/compare/11.9.261...11.9.262) (2026-11-30)
 
 ### Bug Fixes
