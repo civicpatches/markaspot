@@ -225,10 +225,45 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
   }
 
   /**
+   * Refuses a contractor with a synchronized organisation role.
+   */
+  #[DataProvider('privilegedLinkFlagValues')]
+  public function testRefusesSynchronizedContractor(bool $opt_in): void {
+    $user = $this->createAccount(['contractor']);
+    GroupRole::create([
+      'id' => 'org-contractor',
+      'label' => 'Contractor',
+      'group_type' => 'org',
+      'scope' => 'insider',
+      'global_role' => 'contractor',
+    ])->save();
+    $this->jurisdiction->addMember($user, ['group_roles' => ['jur-member']]);
+    $this->organisation->addMember($user);
+
+    $this->assertPrivilegedLinkRefused($this->provider(['link_privileged_by_email' => $opt_in]));
+  }
+
+  /**
+   * Supplies both privileged email linking flag values.
+   */
+  public static function privilegedLinkFlagValues(): iterable {
+    yield 'flag off' => [FALSE];
+    yield 'flag on' => [TRUE];
+  }
+
+  /**
    * Allows ordinary email linking for a citizen with a member role.
    */
-  public function testLinksCitizenWithMemberRole(): void {
-    $user = $this->createAccount(['member']);
+  #[DataProvider('citizenRoles')]
+  public function testLinksCitizenWithMemberRole(array $roles): void {
+    $user = $this->createAccount($roles);
+    GroupRole::create([
+      'id' => 'jur-authenticated',
+      'label' => 'Authenticated',
+      'group_type' => 'jur',
+      'scope' => 'outsider',
+      'global_role' => 'authenticated',
+    ])->save();
     $this->jurisdiction->addMember($user, ['group_roles' => ['jur-member']]);
     $provider = $this->provider(['link_privileged_by_email' => FALSE]);
     $result = $this->linker($this->createMock(LoggerInterface::class))
@@ -236,6 +271,14 @@ final class SsoPrivilegedEmailLinkTest extends KernelTestBase {
 
     $this->assertSame((int) $user->id(), $result['uid']);
     $this->assertSame([(int) $user->id()], $this->linkedUids());
+  }
+
+  /**
+   * Supplies ordinary citizen accounts with and without a global member role.
+   */
+  public static function citizenRoles(): iterable {
+    yield 'authenticated only' => [[]];
+    yield 'global member' => [['member']];
   }
 
   /**

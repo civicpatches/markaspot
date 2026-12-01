@@ -8,9 +8,11 @@ use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Site\Settings;
+use Drupal\group\PermissionScopeInterface;
 use Drupal\markaspot_group\MembershipRoleNormalizer;
 use Drupal\markaspot_group\Service\WorkspaceVisibilityService;
 use Drupal\user\Entity\User;
+use Drupal\user\RoleInterface;
 use Drupal\user\UserInterface;
 use Psr\Log\LoggerInterface;
 
@@ -314,7 +316,7 @@ class SsoIdentityLinker {
         }
       }
       catch (\Throwable) {
-        // Missing group definitions or failed membership reads refuse linking.
+        // Failed group configuration or membership reads refuse linking.
       }
     }
 
@@ -326,9 +328,19 @@ class SsoIdentityLinker {
    */
   private function hasStaffGroupRole(UserInterface $user): bool {
     $jurisdiction_type = $this->groupMembership->jurisdictionGroupType();
-    $group_types = $this->entityTypeManager->getStorage('group_type')->loadMultiple([$jurisdiction_type, 'org']);
+    $group_type_ids = [$jurisdiction_type, 'org'];
+    $group_types = $this->entityTypeManager->getStorage('group_type')->loadMultiple($group_type_ids);
     if (!isset($group_types[$jurisdiction_type], $group_types['org'])) {
       throw new \RuntimeException(self::PRIVILEGED_LINK_REFUSAL);
+    }
+
+    $global_roles = array_diff($user->getRoles(), [RoleInterface::AUTHENTICATED_ID, RoleInterface::ANONYMOUS_ID]);
+    if ($global_roles !== [] && $this->entityTypeManager->getStorage('group_role')->loadByProperties([
+      'group_type' => $group_type_ids,
+      'scope' => PermissionScopeInterface::SYNCHRONIZED_IDS,
+      'global_role' => $global_roles,
+    ]) !== []) {
+      return TRUE;
     }
 
     $role_ids = [];
