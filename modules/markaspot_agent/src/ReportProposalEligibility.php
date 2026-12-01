@@ -61,7 +61,10 @@ final class ReportProposalEligibility {
     if (!$this->access->canViewWork($account, $root) || !$this->settings->isEnabledRoot($root)) {
       return [];
     }
-    return $this->freshProposals($root, $capability, NULL, NULL);
+    return array_filter(
+      $this->freshProposals($root, $capability, NULL, NULL),
+      static fn (array $proposal): bool => $proposal['report']->access('view', $account),
+    );
   }
 
   /**

@@ -23,13 +23,11 @@ use Drupal\node\NodeInterface;
 final class DashboardActivityPayload {
 
   /**
-   * Builds the activity JSON document.
+   * Builds the fields added to the event page for the first load.
    *
    * Shape: cityState {code, word, changedAt, affiliation}, waiting
-   * {count, oldestSince}, needsAttention [{report, sourceName, targetName}],
-   * events [event], kindCounts [{kind, word, count}], nextCursor,
-   * retentionHorizon (local YYYY-MM-DD). Timestamps are ISO 8601 UTC, and
-   * cursors are opaque strings. Use the same filters for subsequent pages.
+   * {count, oldestSince}, needsAttention [{report, sourceName, targetName}].
+   * Use eventsOnly=1 for live search and cursor pages to omit these fields.
    *
    * @param CityStatus $status
    *   Current city state from AgentSettings.
@@ -37,19 +35,11 @@ final class DashboardActivityPayload {
    *   Waiting report summary.
    * @param array<int, array{report: NodeInterface, target: int, source_name: ?string, target_name: ?string}> $open
    *   Freshly eligible proposals.
-   * @param list<array<string, mixed>> $events
-   *   Projected events.
-   * @param array<string, int> $counts
-   *   Counts across all pages under the other filters.
-   * @param int|null $cursor
-   *   Exclusive sequence cursor for the next page, if any.
-   * @param string $horizon
-   *   Local calendar date of the earliest available event.
    *
    * @return array<string, mixed>
-   *   The activity document.
+   *   The initial activity fields.
    */
-  public static function activity(array $status, array $waiting, array $open, array $events, array $counts, ?int $cursor, string $horizon): array {
+  public static function activity(array $status, array $waiting, array $open): array {
     $stopped = $status['state'] === CityState::Stopped && $status['word'] === CityState::Stopped->word();
     return [
       'cityState' => [
@@ -64,6 +54,30 @@ final class DashboardActivityPayload {
         'sourceName' => $proposal['source_name'],
         'targetName' => $proposal['target_name'],
       ], $open)),
+    ];
+  }
+
+  /**
+   * Builds the event page returned in both activity modes.
+   *
+   * Shape: events [event], kindCounts [{kind, word, count}], nextCursor,
+   * retentionHorizon (local YYYY-MM-DD). Timestamps are ISO 8601 UTC, and
+   * cursors are opaque strings. Use the same filters for subsequent pages.
+   *
+   * @param list<array<string, mixed>> $events
+   *   Projected events.
+   * @param array<string, int> $counts
+   *   Counts across all pages under the other filters.
+   * @param int|null $cursor
+   *   Exclusive sequence cursor for the next page, if any.
+   * @param string $horizon
+   *   Local calendar date of the earliest available event.
+   *
+   * @return array<string, mixed>
+   *   The event page.
+   */
+  public static function events(array $events, array $counts, ?int $cursor, string $horizon): array {
+    return [
       'events' => $events,
       'kindCounts' => array_map(static fn (EventKind $kind): array => [
         'kind' => $kind->value,
@@ -79,17 +93,18 @@ final class DashboardActivityPayload {
    * Builds an event JSON object.
    *
    * Shape: sequence (string), at, kind, word, actor, affiliation,
-   * systemPath, capability, report (nullable link), reportNumber (snapshot),
+   * systemPath, capability, report (nullable link), reportNumber (nullable),
    * before and after (nullable {id, name}), result, cause ({code, word}),
    * checkId, proposalId, savingRevisionId, trigger, seenCategory ({id, name}),
    * seenStatusId, seenRevisionId, officesBefore, officesAfter (ID lists
-   * or null), provider, model, host. Links and revision IDs are null for
-   * reports that moved away.
+   * or null), provider, model, host. Links, numbers and revision IDs require
+   * a readable report in the addressed city. Move events omit destination
+   * values.
    *
    * @param array<string, mixed> $row
    *   The stored event and its erasure markers.
    * @param \Drupal\node\NodeInterface|null $report
-   *   The current report if it is still in the addressed city.
+   *   The readable current report in the addressed city, if any.
    *
    * @return array<string, mixed>
    *   The event document.
@@ -97,6 +112,10 @@ final class DashboardActivityPayload {
   public static function event(array $row, ?NodeInterface $report): array {
     $kind = EventKind::from($row['kind']);
     $person = $row['actor_kind'] === ActorKind::Person->value;
+    $cityMove = $row['cause'] === Cause::DifferentCity->value;
+    if ($cityMove) {
+      $report = NULL;
+    }
     return [
       'sequence' => (string) $row['id'],
       'at' => self::time($row['recorded_at']),
@@ -107,9 +126,9 @@ final class DashboardActivityPayload {
       'systemPath' => $row['system_path'],
       'capability' => $row['capability'],
       'report' => $report === NULL ? NULL : self::link($report),
-      'reportNumber' => $row['report_number'],
+      'reportNumber' => $report === NULL ? NULL : $row['report_number'],
       'before' => self::value($row['category_before'], $row['value_before_name']),
-      'after' => self::value($row['category_after'], $row['value_after_name']),
+      'after' => $cityMove ? NULL : self::value($row['category_after'], $row['value_after_name']),
       'result' => $row['result'],
       'cause' => self::cause($row['cause']),
       'checkId' => isset($row['check_id']) ? (int) $row['check_id'] : NULL,
@@ -119,8 +138,11 @@ final class DashboardActivityPayload {
       'seenCategory' => self::value($row['seen_category'], $row['seen_category_name']),
       'seenStatusId' => isset($row['seen_status']) ? (int) $row['seen_status'] : NULL,
       'seenRevisionId' => $report !== NULL && isset($row['seen_revision']) ? (int) $row['seen_revision'] : NULL,
-      'officesBefore' => $row['offices_before'] === NULL ? NULL : json_decode($row['offices_before'], TRUE, flags: JSON_THROW_ON_ERROR),
-      'officesAfter' => $row['offices_after'] === NULL ? NULL : json_decode($row['offices_after'], TRUE, flags: JSON_THROW_ON_ERROR),
+      // Recovered moves only have the current offices, in the before slot.
+      'officesBefore' => $row['offices_before'] === NULL || ($cityMove && $row['revision_id'] === NULL)
+        ? NULL : json_decode($row['offices_before'], TRUE, flags: JSON_THROW_ON_ERROR),
+      'officesAfter' => $cityMove || $row['offices_after'] === NULL
+        ? NULL : json_decode($row['offices_after'], TRUE, flags: JSON_THROW_ON_ERROR),
       'provider' => $row['provider'],
       'model' => $row['model'],
       'host' => $row['host'],

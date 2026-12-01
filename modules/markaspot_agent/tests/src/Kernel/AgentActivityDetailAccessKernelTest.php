@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
+use Drupal\Component\Uuid\Php;
+use Drupal\group\Entity\GroupRole;
 use Drupal\markaspot_agent\AgentDashboardAccess;
+use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
@@ -71,6 +74,36 @@ final class AgentActivityDetailAccessKernelTest extends AgentDashboardTestBase {
   }
 
   /**
+   * Requires product view access even for a city-wide activity reader.
+   */
+  public function testUnpublishedReportsRequireProductViewAccess(): void {
+    GroupRole::load('jur-editorial')->revokePermission('view unpublished group_node:service_request entity')->save();
+    Role::create(['id' => 'agent_work', 'label' => 'Agent work', 'permissions' => [AgentDashboardAccess::VIEW_WORK]])->save();
+    $reader = $this->dashboardAccount('City activity reader', 'agent_work');
+    foreach ([$this->city, $this->otherCity] as $city) {
+      $this->joinArea($city, $reader, ['jur-editorial']);
+    }
+
+    $unchecked = $this->report('Unchecked report', root: $this->otherCity);
+    $this->withFixtureRequest($unchecked->setUnpublished()->save(...));
+    $this->assertNull($this->records->latestCheckForSave((int) $unchecked->id(), 'category'));
+    $this->assertFalse($unchecked->access('view', $reader));
+    $this->dashboardRead('activity', $reader, city: $this->otherCity);
+    $missing = $this->dashboardRead('reports/' . (new Php())->generate() . '/activity', $reader, status: 404, city: $this->otherCity);
+    $this->assertSame($missing, $this->dashboardRead('reports/' . $unchecked->uuid() . '/activity', $reader, status: 404, city: $this->otherCity));
+
+    $report = $this->seedDashboardProposal();
+    $this->assertSame($report->uuid(), $this->dashboardRead('activity', $reader)['events'][0]['report']['uuid']);
+    $this->withFixtureRequest($report->setUnpublished()->save(...));
+    $this->assertFalse($report->access('view', $reader));
+    $this->assertSame($missing, $this->dashboardRead('reports/' . $report->uuid() . '/activity', $reader, status: 404));
+    $activity = $this->dashboardRead('activity', $reader, ['kind' => 'proposed']);
+    $this->assertSame(['proposed'], array_column($activity['events'], 'kind'));
+    $this->assertNull($activity['events'][0]['report']);
+    $this->assertNull($activity['events'][0]['reportNumber']);
+  }
+
+  /**
    * Verifies revision denial, existence, replacement and deletion.
    */
   public function testRevisionFlagsAndNoSnapshotText(): void {
@@ -115,9 +148,10 @@ final class AgentActivityDetailAccessKernelTest extends AgentDashboardTestBase {
     $id = (int) $this->proposalRow()['check_id'];
     $snapshot = $this->database->select('markaspot_agent_check', 'c')->fields('c', ['provider', 'model', 'host'])
       ->condition('id', $id)->execute()->fetchAssoc();
+    $now = $this->container->get('datetime.time')->getCurrentTime();
     $attempt = (int) $this->database->insert('markaspot_agent_attempt')->fields([
       'check_id' => $id,
-      'started_at' => 100,
+      'started_at' => $now - 1,
       'counted' => 1,
       'request_count' => 2,
       'usage' => 13,
@@ -127,7 +161,7 @@ final class AgentActivityDetailAccessKernelTest extends AgentDashboardTestBase {
     $refusal = ToolRefusal::UnexpectedInput;
     $this->records->recordToolCall($attempt, $tools[0]);
     $this->records->recordToolCall($attempt, $tools[1], $refusal);
-    $this->database->update('markaspot_agent_attempt')->fields(['ended_at' => 101])->condition('id', $attempt)->execute();
+    $this->database->update('markaspot_agent_attempt')->fields(['ended_at' => $now])->condition('id', $attempt)->execute();
     $this->assertDecisionState('reject', 'rejected');
     $detail = $this->dashboardRead('reports/' . $report->uuid() . '/activity', $this->operator);
     $this->assertSame('abgelehnt', $detail['state']['word']);
@@ -150,6 +184,66 @@ final class AgentActivityDetailAccessKernelTest extends AgentDashboardTestBase {
       ['tool' => $tools[1]->value, 'valid' => FALSE, 'refusalCode' => $refusal->value],
     ], $check['attempts'][0]['toolCalls']);
     $this->assertStringNotContainsString($this->moderatorA->getAccountName(), json_encode($detail, JSON_THROW_ON_ERROR));
+  }
+
+  /**
+   * Applies cleanup eligibility in the detail response before cron runs.
+   */
+  public function testDetailRetentionBeforeCleanup(): void {
+    $report = $this->seedDashboardProposal();
+    $this->assertDecisionState('reject', 'rejected');
+    $horizon = AgentRecords::retentionCutoff($this->container->get('config.factory'), $this->container->get('datetime.time')->getCurrentTime());
+    $cutoff = $horizon->getTimestamp();
+    $expired = $cutoff - 1;
+    $finished = (int) $this->proposalRow()['check_id'];
+    $this->database->update('markaspot_agent_check')->fields(['finished_at' => $expired])->condition('id', $finished)->execute();
+    $this->database->update('markaspot_agent_event')->fields(['recorded_at' => $expired])->condition('nid', $report->id())->execute();
+    $attempt = (int) $this->database->insert('markaspot_agent_attempt')->fields([
+      'check_id' => $finished,
+      'started_at' => $expired,
+      'counted' => 1,
+    ])->execute();
+    $this->records->recordToolCall($attempt, ToolName::cases()[0]);
+    $this->database->update('markaspot_agent_attempt')->fields(['ended_at' => $cutoff])->condition('id', $attempt)->execute();
+
+    $path = 'reports/' . $report->uuid() . '/activity';
+    $hidden = $this->dashboardRead($path, $this->operator);
+    $this->assertSame([], $hidden['events']);
+    $this->assertSame([], $hidden['checks']);
+    $this->assertSame('abgelehnt', $hidden['proposals'][0]['end']);
+    $this->assertSame('abgelehnt', $hidden['state']['word']);
+
+    // A check still binds retained attempts, even if it ended before cutoff.
+    $retained = [];
+    foreach ([[$cutoff, $cutoff], [$expired, NULL]] as [$started, $ended]) {
+      $id = (int) $this->database->insert('markaspot_agent_attempt')->fields([
+        'check_id' => $finished,
+        'started_at' => $started,
+        'counted' => 1,
+      ])->execute();
+      $this->records->recordToolCall($id, ToolName::cases()[1]);
+      $this->database->update('markaspot_agent_attempt')->fields(['ended_at' => $ended])->condition('id', $id)->execute();
+      $retained[] = $id;
+    }
+    $detail = $this->dashboardRead($path, $this->operator);
+    $this->assertSame([$finished], array_column($detail['checks'], 'id'));
+    $this->assertSame($retained, array_column($detail['checks'][0]['attempts'], 'id'));
+    foreach ($detail['checks'][0]['attempts'] as $visible) {
+      $this->assertSame([ToolName::cases()[1]->value], array_column($visible['toolCalls'], 'tool'));
+    }
+
+    $pending = $this->report('Pending report', $this->officeA);
+    $this->database->update('markaspot_agent_check')->fields(['created_at' => $expired])
+      ->condition('nid', $pending->id())->execute();
+    $pendingPath = 'reports/' . $pending->uuid() . '/activity';
+    $pendingDetail = $this->dashboardRead($pendingPath, $this->operator);
+    $this->assertSame('waiting', $pendingDetail['checks'][0]['state']['code']);
+    $this->assertNotFalse($this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['id'])
+      ->condition('id', $attempt)->execute()->fetchField());
+
+    $this->records->expireRecords($cutoff);
+    $this->assertSame($detail, $this->dashboardRead($path, $this->operator));
+    $this->assertSame($pendingDetail, $this->dashboardRead($pendingPath, $this->operator));
   }
 
 }

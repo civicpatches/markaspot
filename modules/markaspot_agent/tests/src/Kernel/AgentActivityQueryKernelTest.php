@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
+use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\markaspot_agent\AgentRecords;
+use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
+use Drupal\markaspot_agent\ProposalValidityInterface;
+use Drupal\node\NodeInterface;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\DependencyInjection\Reference;
 
 /**
  * Exercises city activity, retention and server-side filtering.
@@ -15,6 +20,17 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentActivityQueryKernelTest extends AgentDashboardTestBase {
+
+  /**
+   * {@inheritdoc}
+   */
+  public function register(ContainerBuilder $container): void {
+    parent::register($container);
+    $container->register(ActivityProposalValiditySpy::class)
+      ->setDecoratedService(ProposalValidityInterface::class)
+      ->setArguments([new Reference(ActivityProposalValiditySpy::class . '.inner')])
+      ->setPublic(TRUE);
+  }
 
   /**
    * Finds matches beyond page one and counts kinds across filtered pages.
@@ -80,6 +96,48 @@ final class AgentActivityQueryKernelTest extends AgentDashboardTestBase {
   }
 
   /**
+   * Runs fresh proposal validation on the first load only.
+   */
+  public function testEventsOnlySkipsOpenProposalValidation(): void {
+    $first = $this->seedDashboardProposal();
+    $second = $this->report('Second report', $this->officeB);
+    $this->propose($second);
+    $validity = $this->container->get(ActivityProposalValiditySpy::class);
+    $validity->calls = 0;
+    $initial = $this->dashboardRead('activity', $this->operator, ['limit' => '1']);
+    $this->assertSame(2, $validity->calls);
+    $this->assertCount(2, $initial['needsAttention']);
+    $this->assertNotNull($initial['nextCursor']);
+
+    $validity->calls = 0;
+    $filters = ['limit' => '1', 'eventsOnly' => '1'];
+    $next = $this->dashboardRead('activity', $this->operator, $filters + ['cursor' => $initial['nextCursor']]);
+    $search = $this->dashboardRead('activity', $this->operator, $filters + ['q' => $second->get('request_id')->value]);
+    $this->assertSame(0, $validity->calls);
+    $this->assertSame($first->uuid(), $next['events'][0]['report']['uuid']);
+    $this->assertSame($second->uuid(), $search['events'][0]['report']['uuid']);
+    foreach ([$next, $search] as $page) {
+      $this->assertSame(['events', 'kindCounts', 'nextCursor', 'retentionHorizon'], array_keys($page));
+    }
+  }
+
+  /**
+   * Matches a third category only in the event that recorded the decision.
+   */
+  public function testSearchUsesDecisionCategorySnapshot(): void {
+    $report = $this->seedDashboardProposal();
+    $this->withCookieAccount(fn () => $report->set('field_category', $this->third->id())->save());
+    $name = $this->third->label();
+    $this->withFixtureRequest($this->third->setName('Renamed third category')->save(...));
+    $page = $this->dashboardRead('activity', $this->operator, ['q' => $name, 'eventsOnly' => '1']);
+    $this->assertSame(['set_manually'], array_column($page['events'], 'kind'));
+    $this->assertSame($name, $page['events'][0]['after']['name']);
+    $counts = array_column($page['kindCounts'], 'count', 'kind');
+    $this->assertSame(0, $counts['proposed']);
+    $this->assertSame(1, $counts['set_manually']);
+  }
+
+  /**
    * Keeps old-city events without links and expires reasons at a text edit.
    */
   public function testReasonExpiryAndMove(): void {
@@ -89,15 +147,22 @@ final class AgentActivityQueryKernelTest extends AgentDashboardTestBase {
     $this->assertSame([], $this->dashboardRead('activity', $this->operator, ['q' => 'concerns a tree'])['events']);
 
     $this->propose($report);
-    $number = $report->get('request_id')->value;
     $this->withFixtureRequest($report->set('field_jurisdiction', $this->otherCity->id())->set('field_organisation', NULL)->save(...));
-    $old = $this->dashboardRead('activity', $this->operator, ['kind' => 'obsolete']);
-    $moves = array_values(array_filter($old['events'], static fn (array $event): bool => $event['cause']['code'] === 'different_city'));
+    $old = $this->dashboardRead('activity', $this->operator);
+    $moves = array_values(array_filter($old['events'], static fn (array $event): bool => $event['kind'] === 'obsolete'
+      && $event['cause']['code'] === 'different_city'));
     $this->assertCount(1, $moves);
-    $this->assertSame($number, $moves[0]['reportNumber']);
-    $this->assertNull($moves[0]['report']);
-    $this->assertNull($moves[0]['savingRevisionId']);
-    $this->assertNull($moves[0]['seenRevisionId']);
+    $this->assertNotNull($moves[0]['at']);
+    $this->assertSame(['id' => (int) $this->city->id(), 'name' => $this->city->label()], $moves[0]['before']);
+    $this->assertNull($moves[0]['after']);
+    $this->assertSame([(int) $this->officeA->id()], $moves[0]['officesBefore']);
+    $this->assertNull($moves[0]['officesAfter']);
+    foreach ($old['events'] as $event) {
+      $this->assertNull($event['reportNumber']);
+      $this->assertNull($event['report']);
+      $this->assertNull($event['savingRevisionId']);
+      $this->assertNull($event['seenRevisionId']);
+    }
     $this->assertSame([], $old['needsAttention']);
     $current = $this->dashboardRead('activity', $this->operator, city: $this->otherCity);
     $this->assertSame([], $current['events']);
@@ -147,6 +212,57 @@ final class AgentActivityQueryKernelTest extends AgentDashboardTestBase {
     $activity = $this->dashboardRead('activity', $this->operator);
     $this->assertSame(['count' => 1, 'oldestSince' => gmdate('Y-m-d\TH:i:s\Z', $oldest)], $activity['waiting']);
     $this->assertSame(['error' => 'invalid_filter'], $this->dashboardRead('activity', $this->operator, ['from' => '2026-02-30'], 400));
+  }
+
+  /**
+   * Includes the first and last of 90 local dates and excludes both neighbors.
+   */
+  public function testPeriodIncludesAtMostNinetyLocalDates(): void {
+    $this->config('system.date')->set('timezone.default', 'Europe/Berlin')->save();
+    $this->seedDashboardProposal();
+    $horizon = AgentRecords::retentionCutoff($this->container->get('config.factory'), $this->container->get('datetime.time')->getCurrentTime());
+    $first = $horizon->modify('+1 day');
+    $tomorrow = $horizon->modify('+91 days');
+    $outsideBefore = $first->getTimestamp() - 1;
+    $insideLast = $tomorrow->getTimestamp() - 1;
+    $event = $this->database->select('markaspot_agent_event', 'e')->fields('e')
+      ->condition('proposal_id', $this->proposal)->condition('kind', 'proposed')->execute()->fetchAssoc();
+    $this->database->update('markaspot_agent_event')->fields(['recorded_at' => $outsideBefore])
+      ->condition('id', $event['id'])->execute();
+    unset($event['id']);
+    foreach ([$first->getTimestamp(), $insideLast, $tomorrow->getTimestamp()] as $at) {
+      $this->database->insert('markaspot_agent_event')->fields(['recorded_at' => $at] + $event)->execute();
+    }
+    $page = $this->dashboardRead('activity', $this->operator, [
+      'from' => $horizon->format('Y-m-d'),
+      'to' => $tomorrow->format('Y-m-d'),
+      'kind' => 'proposed',
+      'eventsOnly' => '1',
+    ]);
+    $this->assertSame([
+      gmdate('Y-m-d\TH:i:s\Z', $insideLast),
+      gmdate('Y-m-d\TH:i:s\Z', $first->getTimestamp()),
+    ], array_column($page['events'], 'at'));
+  }
+
+}
+
+/**
+ * Counts calls while forwarding the real proposal validation.
+ */
+final class ActivityProposalValiditySpy implements ProposalValidityInterface {
+
+  /**
+   * Constructs the spy.
+   */
+  public function __construct(private readonly ProposalValidityInterface $validity, public int $calls = 0) {}
+
+  /**
+   * {@inheritdoc}
+   */
+  public function invalidCause(NodeInterface $report, int $city, array $proposal, ?Cause $visibility, bool $undo = FALSE): ?Cause {
+    $this->calls++;
+    return $this->validity->invalidCause($report, $city, $proposal, $visibility, $undo);
   }
 
 }

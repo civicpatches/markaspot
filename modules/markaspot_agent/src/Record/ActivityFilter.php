@@ -25,17 +25,19 @@ final readonly class ActivityFilter {
     public string $search,
     public ?int $cursor,
     public int $limit,
+    public bool $eventsOnly,
   ) {}
 
   /**
    * Reads and validates the activity query parameters.
    *
    * Accepts from/to (inclusive YYYY-MM-DD), kind, office, report (UUID), q,
-   * cursor and limit (1 to 100). Older dates are clamped to retention.
+   * cursor, limit (1 to 100) and eventsOnly (1). Dates are clamped to the
+   * latest 90 local dates and the retention horizon.
    */
   public static function fromRequest(Request $request, \DateTimeImmutable $horizon, \DateTimeImmutable $today): self {
     $query = $request->query->all();
-    foreach (['from', 'to', 'kind', 'office', 'report', 'q', 'cursor', 'limit'] as $name) {
+    foreach (['from', 'to', 'kind', 'office', 'report', 'q', 'cursor', 'limit', 'eventsOnly'] as $name) {
       if (isset($query[$name]) && !is_string($query[$name])) {
         throw new \InvalidArgumentException('Invalid activity filter.');
       }
@@ -43,16 +45,18 @@ final readonly class ActivityFilter {
     $kind = isset($query['kind']) ? EventKind::tryFrom($query['kind']) : NULL;
     $report = $query['report'] ?? NULL;
     $search = trim($query['q'] ?? '');
+    $eventsOnly = $query['eventsOnly'] ?? NULL;
     $from = isset($query['from']) ? self::date($query['from'], $today) : $horizon;
     $to = isset($query['to']) ? self::date($query['to'], $today) : $today;
     if ((isset($query['kind']) && $kind === NULL)
+      || ($eventsOnly !== NULL && $eventsOnly !== '1')
       || ($report !== NULL && !Uuid::isValid($report))
       || !mb_check_encoding($search, 'UTF-8') || mb_strlen($search, 'UTF-8') > 255
       || (isset($query['from'], $query['to']) && $from > $to)) {
       throw new \InvalidArgumentException('Invalid activity filter.');
     }
     return new self(
-      max($from, $horizon)->getTimestamp(),
+      max($from, $horizon, $today->modify('-89 days'))->getTimestamp(),
       min($today, $to)->modify('+1 day')->getTimestamp(),
       $kind,
       self::positiveInteger($query['office'] ?? NULL),
@@ -60,6 +64,7 @@ final readonly class ActivityFilter {
       $search,
       self::positiveInteger($query['cursor'] ?? NULL),
       self::positiveInteger($query['limit'] ?? NULL, 100) ?? 50,
+      $eventsOnly === '1',
     );
   }
 

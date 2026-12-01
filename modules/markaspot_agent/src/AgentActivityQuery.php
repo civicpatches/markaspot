@@ -123,7 +123,7 @@ final class AgentActivityQuery {
     $match = $query->orConditionGroup();
     foreach ([
       'e.report_number', 'e.seen_category_name', "$proposal.source_category_name",
-      "$proposal.proposed_category_name", "$proposal.chosen_category_name",
+      "$proposal.proposed_category_name",
       "$proposal.reasoning", "$check.result_sentence",
     ] as $field) {
       $match->condition($field, $pattern, 'LIKE');

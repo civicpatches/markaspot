@@ -36,7 +36,7 @@ final class AgentActivityDetail {
   ) {}
 
   /**
-   * Builds report detail after the controller confirms the current city.
+   * Builds report detail after the controller checks city and view access.
    *
    * @return array<string, mixed>
    *   The detail document.
@@ -58,9 +58,17 @@ final class AgentActivityDetail {
       $visibleProposals[] = DashboardActivityPayload::proposal($proposal);
     }
 
-    $checks = $this->checks($city, $id)->fields('c')->orderBy('c.id', 'DESC')
+    $cutoff = $horizon->getTimestamp();
+    $checks = $this->checks($city, $id);
+    $retainedAttempt = $this->retainedAttempts($cutoff)->fields('a', ['id'])
+      ->where('a.check_id = c.id');
+    // Cron keeps pending or unfinished checks and checks with a live attempt.
+    $checks = $checks->condition($checks->orConditionGroup()
+      ->isNotNull('c.pending_slot')->isNull('c.finished_at')
+      ->condition('c.finished_at', $cutoff, '>=')->exists($retainedAttempt))
+      ->fields('c')->orderBy('c.id', 'DESC')
       ->execute()->fetchAll(FetchAs::Associative);
-    $attempts = $this->attempts($city, $id);
+    $attempts = $this->attempts($city, $id, $cutoff);
     $detail = [];
     foreach ($checks as $check) {
       $checkId = (int) $check['id'];
@@ -77,7 +85,7 @@ final class AgentActivityDetail {
       ? $this->stateFromProposal($byCheck[$latestProposal])
       : ($detail[0]['state'] ?? NULL);
     $events = array_map(static fn (array $row): array => DashboardActivityPayload::event($row, $report),
-      $this->activity->reportEvents($city, $id, $horizon->getTimestamp()));
+      $this->activity->reportEvents($city, $id, $cutoff));
     return DashboardActivityPayload::detail($report, $state, $visibleProposals, $events, $detail, $horizon->format('Y-m-d'));
   }
 
@@ -87,22 +95,32 @@ final class AgentActivityDetail {
    * @return array<int, list<array<string, mixed>>>
    *   Attempt projections keyed by check ID.
    */
-  private function attempts(int $city, int $report): array {
+  private function attempts(int $city, int $report, int $cutoff): array {
     $checkIds = $this->checks($city, $report)->fields('c', ['id']);
-    $query = $this->database->select('markaspot_agent_tool_call', 't')->fields('t');
-    $attempt = $query->innerJoin('markaspot_agent_attempt', 'a', '%alias.id = t.attempt_id');
+    $retained = $this->retainedAttempts($cutoff)->condition('a.check_id', $checkIds, 'IN');
+    $attemptIds = (clone $retained)->fields('a', ['id']);
     $tools = [];
-    foreach ($query->condition("$attempt.check_id", $checkIds, 'IN')->orderBy('t.id')->execute() as $row) {
+    $rows = $this->database->select('markaspot_agent_tool_call', 't')->fields('t')
+      ->condition('t.attempt_id', $attemptIds, 'IN')->orderBy('t.id')->execute();
+    foreach ($rows as $row) {
       $tools[(int) $row->attempt_id][] = (array) $row;
     }
 
     $attempts = [];
-    $rows = $this->database->select('markaspot_agent_attempt', 'a')->fields('a')
-      ->condition('check_id', $checkIds, 'IN')->orderBy('id')->execute();
+    $rows = $retained->fields('a')->orderBy('a.id')->execute();
     foreach ($rows as $row) {
       $attempts[(int) $row->check_id][] = DashboardActivityPayload::attempt((array) $row, $tools[(int) $row->id] ?? []);
     }
     return $attempts;
+  }
+
+  /**
+   * Keeps attempts ineligible for deletion by AgentRecords::expireRecords().
+   */
+  private function retainedAttempts(int $cutoff): SelectInterface {
+    $query = $this->database->select('markaspot_agent_attempt', 'a');
+    return $query->condition($query->orConditionGroup()
+      ->condition('a.started_at', $cutoff, '>=')->isNull('a.ended_at'));
   }
 
   /**

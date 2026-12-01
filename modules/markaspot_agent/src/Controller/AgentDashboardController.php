@@ -86,14 +86,18 @@ final class AgentDashboardController implements EventSubscriberInterface {
       $events = [];
       foreach ($page['rows'] as $row) {
         $context = $current[(int) $row['nid']] ?? NULL;
-        $report = $context !== NULL && $context['city'] === $root ? $context['report'] : NULL;
+        $report = $context !== NULL && $context['city'] === $root
+          && $context['report']?->access('view', $reader) ? $context['report'] : NULL;
         $events[] = DashboardActivityPayload::event($row, $report);
+      }
+      $events = DashboardActivityPayload::events($events, $page['counts'], $page['cursor'], $horizon->format('Y-m-d'));
+      if ($filter->eventsOnly) {
+        return new JsonResponse($events);
       }
       return new JsonResponse(DashboardActivityPayload::activity(
         $this->settings->cityState($root), $this->activity->waiting($root),
         $this->eligibility->forActivity($root, ProposalStore::CATEGORY_CAPABILITY, $reader),
-        $events, $page['counts'], $page['cursor'], $horizon->format('Y-m-d'),
-      ));
+      ) + $events);
     });
   }
 
@@ -113,7 +117,7 @@ final class AgentDashboardController implements EventSubscriberInterface {
         return self::failure(404, 'not_found');
       }
       $current = $this->visibility->assessProposalContext([(int) $id], $root)[(int) $id];
-      if ($current['report'] === NULL || $current['city'] !== $root) {
+      if ($current['report'] === NULL || $current['city'] !== $root || !$current['report']->access('view', $reader)) {
         return self::failure(404, 'not_found');
       }
       $horizon = AgentRecords::retentionCutoff($this->config, $this->time->getCurrentTime());
