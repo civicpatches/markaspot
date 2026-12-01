@@ -1,5 +1,12 @@
 # Changelog
 
+## [11.9.265](https://github.com/civicpatches/markaspot/compare/11.9.264...11.9.265) (2026-12-01)
+
+### Bug Fixes
+
+* **sso:** treat global roles synchronized into group roles as privileged for email linking ([036b52f](https://github.com/civicpatches/markaspot/commit/036b52fbcb05626de2d7d95ba2ab7132e151f1e1))
+* **sso:** treat staff with group roles as privileged for email linking ([79512b5](https://github.com/civicpatches/markaspot/commit/79512b5fa49a3c46c63c308a3befb73f19a5272f))
+
 ## [11.9.264](https://github.com/civicpatches/markaspot/compare/11.9.263...11.9.264) (2026-12-01)
 
 ### Bug Fixes
