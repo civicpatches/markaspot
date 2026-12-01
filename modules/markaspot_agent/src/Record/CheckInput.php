@@ -42,6 +42,10 @@ final readonly class CheckInput {
    *   The report's office IDs at capture.
    * @param bool $instructionBound
    *   Whether the instruction was already bound during the triggering save.
+   * @param string|null $categoryName
+   *   The name of the category seen at capture.
+   * @param string|null $reportNumber
+   *   The product report number at capture.
    */
   public function __construct(
     public int $report,
@@ -58,6 +62,8 @@ final readonly class CheckInput {
     public ModelIdentity $model,
     public array $offices,
     public bool $instructionBound = FALSE,
+    public ?string $categoryName = NULL,
+    public ?string $reportNumber = NULL,
   ) {
     if ($report <= 0 || $city <= 0 || $revision <= 0 || $instructionVersion < 0
       || ($category !== NULL && $category <= 0) || ($status !== NULL && $status <= 0)

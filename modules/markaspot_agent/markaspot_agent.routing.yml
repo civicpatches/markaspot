@@ -53,3 +53,84 @@ markaspot_agent.proposal_undo:
   options:
     _auth: ['cookie']
     no_cache: TRUE
+
+markaspot_agent.activity:
+  path: '/api/markaspot-agent/{city}/activity'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\AgentDashboardController:activity'
+    _format: 'json'
+  methods: [GET]
+  requirements:
+    _access: 'TRUE'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
+markaspot_agent.activity_detail:
+  path: '/api/markaspot-agent/{city}/reports/{uuid}/activity'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\AgentDashboardController:detail'
+    _format: 'json'
+  methods: [GET]
+  requirements:
+    _access: 'TRUE'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
+markaspot_agent.settings:
+  path: '/api/markaspot-agent/{city}/settings'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\AgentDashboardController:settings'
+    _format: 'json'
+  methods: [GET]
+  requirements:
+    _access: 'TRUE'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
+markaspot_agent.settings_start:
+  path: '/api/markaspot-agent/{city}/settings/start'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\AgentDashboardController:start'
+    _format: 'json'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _csrf_request_header_token: 'TRUE'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
+markaspot_agent.settings_stop:
+  path: '/api/markaspot-agent/{city}/settings/stop'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\AgentDashboardController:stop'
+    _format: 'json'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _csrf_request_header_token: 'TRUE'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
+markaspot_agent.settings_instruction:
+  path: '/api/markaspot-agent/{city}/settings/instruction'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\AgentDashboardController:instruction'
+    _format: 'json'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _csrf_request_header_token: 'TRUE'
+    city: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE

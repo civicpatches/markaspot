@@ -153,6 +153,18 @@ final class EventStore {
       throw new \InvalidArgumentException('Invalid saving revision or offices.');
     }
 
+    $snapshot = $check === NULL ? [] : $this->database->select('markaspot_agent_check', 'c')
+      ->fields('c', ['report_number', 'seen_category_name'])->condition('id', $check)
+      ->condition('nid', $report)->condition('root_jurisdiction', $city)
+      ->execute()->fetchAssoc();
+    $number = $snapshot['report_number'] ?? NULL;
+    if ($number === NULL && $proposal !== NULL) {
+      // A proposal can still be decided after its check has expired.
+      $number = $this->database->select('markaspot_agent_proposal', 'p')
+        ->fields('p', ['report_number'])->condition('id', $proposal)
+        ->condition('nid', $report)->condition('root_jurisdiction', $city)
+        ->execute()->fetchField();
+    }
     return (int) $this->database->insert('markaspot_agent_event')->fields([
       'nid' => $report,
       'root_jurisdiction' => $city,
@@ -164,6 +176,8 @@ final class EventStore {
       'actor_id' => $actor->account,
       'system_path' => $actor->path?->value,
       'kind' => $kind->value,
+      'report_number' => $number === FALSE ? NULL : $number,
+      'seen_category_name' => $seenCategory === NULL ? NULL : ($snapshot['seen_category_name'] ?? NULL),
       'result' => $state === CheckState::Superseded ? NULL : ($state?->value ?? $end?->value),
       'cause' => $cause?->value,
       'recorded_at' => $recordedAt ?? $this->time->getCurrentTime(),

@@ -206,6 +206,8 @@ final class AgentDecisionEventKernelTest extends AgentReportTestBase {
       'actor_id' => $actor->account,
       'system_path' => $actor->path?->value,
       'kind' => $end->value,
+      'report_number' => $this->report->get('request_id')->value,
+      'seen_category_name' => NULL,
       'result' => $end->value,
       'cause' => $cause?->value,
       'category_before' => $before->id,

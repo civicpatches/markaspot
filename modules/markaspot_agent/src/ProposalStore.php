@@ -217,7 +217,7 @@ final class ProposalStore {
    * @param list<int|string>|null $reportIds
    *   The requested report IDs, or NULL for the whole root.
    *
-   * @return array<int, Basis>
+   * @return array<int, Basis&array{source_name: ?string, target_name: ?string}>
    *   Open proposal inputs keyed by report ID.
    */
   public function openInputs(int $root, string $capability, ?array $reportIds = NULL): array {
@@ -225,7 +225,10 @@ final class ProposalStore {
       return [];
     }
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
-      ->fields('proposal', ['nid', 'id', 'proposed_category', 'source_category', 'source_revision', 'text_fingerprint'])
+      ->fields('proposal', [
+        'nid', 'id', 'proposed_category', 'source_category', 'source_revision',
+        'text_fingerprint', 'source_category_name', 'proposed_category_name',
+      ])
       ->condition('root_jurisdiction', $root)
       ->condition('capability', $capability)
       ->condition('open_slot', 1);
@@ -234,7 +237,10 @@ final class ProposalStore {
     }
     $inputs = [];
     foreach ($query->execute() as $row) {
-      $inputs[(int) $row->nid] = self::basis((array) $row);
+      $inputs[(int) $row->nid] = self::basis((array) $row) + [
+        'source_name' => $row->source_category_name,
+        'target_name' => $row->proposed_category_name,
+      ];
     }
     return $inputs;
   }

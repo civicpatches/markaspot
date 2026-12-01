@@ -18,6 +18,7 @@ use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\Event\AgentInstallationSignal;
+use Drupal\markaspot_agent\Exception\SettingsConflict;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ModelIdentity;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
@@ -31,6 +32,8 @@ use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
  * Reads current city participation and writes the agent's private settings.
  */
 final class AgentSettings {
+
+  public const INSTRUCTION_MAX_LENGTH = 2000;
 
   private const CAPABILITY = ProposalStore::CATEGORY_CAPABILITY;
   private const INSTALLATION = 1;
@@ -397,18 +400,29 @@ final class AgentSettings {
   }
 
   /**
+   * Starts or resumes, selecting the event under the city lock.
+   */
+  public function startOrResume(int $city, AccountInterface $account): bool {
+    return $this->changeStop($city, $account, NULL);
+  }
+
+  /**
    * Saves a new plain-text version for the city's category capability.
    */
   public function saveInstruction(int $city, AccountInterface $account, string $text): int {
-    if (!mb_check_encoding($text, 'UTF-8') || mb_strlen($text, 'UTF-8') > 2000 || str_contains($text, "\0")) {
+    if (!mb_check_encoding($text, 'UTF-8') || mb_strlen($text, 'UTF-8') > self::INSTRUCTION_MAX_LENGTH || str_contains($text, "\0")) {
       throw new \InvalidArgumentException('Work instructions must be plain text of at most 2,000 characters.');
     }
     $actor = $this->cityActor($city, $account);
     return $this->atomic(function () use ($city, $text, $actor): int {
       $this->requireEnabledCity($city);
-      $previous = (int) $this->database->select('markaspot_agent_instruction', 'i')
-        ->fields('i', ['version'])->condition('gid', $city)->condition('capability', self::CAPABILITY)
-        ->orderBy('version', 'DESC')->range(0, 1)->forUpdate()->execute()->fetchField();
+      $latest = $this->database->select('markaspot_agent_instruction', 'i')
+        ->fields('i', ['version', 'instruction'])->condition('gid', $city)->condition('capability', self::CAPABILITY)
+        ->orderBy('version', 'DESC')->range(0, 1)->forUpdate()->execute()->fetchAssoc();
+      if ($latest !== FALSE && $latest['instruction'] === $text) {
+        throw new SettingsConflict(SettingsConflict::INSTRUCTION_UNCHANGED, 'The work instruction is unchanged.');
+      }
+      $previous = (int) ($latest['version'] ?? 0);
       $version = $previous + 1;
       $now = $this->time->getCurrentTime();
       $this->database->insert('markaspot_agent_instruction')->fields([
@@ -435,6 +449,27 @@ final class AgentSettings {
       ->fields('i', ['instruction'])->condition('gid', $city)
       ->condition('capability', $capability)->condition('version', $version)->execute()->fetchField();
     return $text === FALSE ? NULL : $text;
+  }
+
+  /**
+   * Reads the current instruction and today's charged budget for settings.
+   *
+   * @return array{city: array<string, mixed>, instruction: array<string, mixed>, day: string, tokens: int}
+   *   The private settings records for one city and installation-local day.
+   */
+  public function dashboardSettings(int $city): array {
+    $day = AgentBudget::localTime($this->config, $this->time->getCurrentTime())->format('Y-m-d');
+    $tokens = $this->database->select('markaspot_agent_budget_day', 'b')
+      ->fields('b', ['tokens'])->condition('gid', $city)->condition('day', $day)->execute()->fetchField();
+    $instruction = $this->database->select('markaspot_agent_instruction', 'i')
+      ->fields('i', ['version', 'instruction', 'created_at'])->condition('gid', $city)
+      ->condition('capability', self::CAPABILITY)->orderBy('version', 'DESC')->range(0, 1)->execute()->fetchAssoc();
+    return [
+      'city' => $this->city($city),
+      'instruction' => $instruction ?: [],
+      'day' => $day,
+      'tokens' => (int) $tokens,
+    ];
   }
 
   /**
@@ -497,12 +532,13 @@ final class AgentSettings {
   /**
    * Updates the city stop flag and records exactly one transition.
    */
-  private function changeStop(int $city, AccountInterface $account, EventKind $kind): bool {
+  private function changeStop(int $city, AccountInterface $account, ?EventKind $kind): bool {
     $actor = $this->cityActor($city, $account);
     return $this->atomic(function () use ($city, $actor, $kind): bool {
       $row = $this->requireEnabledCity($city);
-      $stop = $kind === EventKind::Stopped;
       $neverStarted = $row['started_at'] === NULL;
+      $kind ??= $neverStarted ? EventKind::Started : EventKind::Resumed;
+      $stop = $kind === EventKind::Stopped;
       if ((bool) $row['stopped'] === $stop || ($kind === EventKind::Started) !== $neverStarted) {
         return FALSE;
       }
@@ -562,7 +598,7 @@ final class AgentSettings {
   private function requireEnabledCity(int $city): array {
     $row = $this->city($city, lock: TRUE);
     if (empty($row['enabled'])) {
-      throw new \DomainException('The city is not enabled.');
+      throw new SettingsConflict(SettingsConflict::NOT_ENABLED, 'The city is not enabled.');
     }
     return $row;
   }

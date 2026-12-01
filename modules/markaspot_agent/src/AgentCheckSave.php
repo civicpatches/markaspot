@@ -84,12 +84,15 @@ final class AgentCheckSave {
   public function input(NodeInterface $report, int $city, CheckTrigger $trigger, ModelIdentity $model, ?int $category, int $status, array $offices, ?string $text): CheckInput {
     $capability = ProposalStore::CATEGORY_CAPABILITY;
     $loop = $this->loops->find($capability);
+    $term = $report->hasField('field_category') ? $report->get('field_category')->entity : NULL;
     return new CheckInput(
       (int) $report->id(), $city, $capability, $trigger, $category, $status ?: NULL,
       (int) $report->getRevisionId(), $text === NULL ? self::UNREAD_TEXT : hash('sha256', $text),
       $loop === NULL ? AgentLoopRegistry::UNBOUND_PROMPT : AgentLoopRegistry::version($loop),
       $this->records->latestInstructionVersion($city, $capability, lock: TRUE),
       hash('sha256', json_encode($this->catalog->entries($report, $city), JSON_THROW_ON_ERROR)), $model, $offices, instructionBound: TRUE,
+      categoryName: $category !== NULL ? $term?->label() : NULL,
+      reportNumber: $report->hasField('request_id') ? $report->get('request_id')->value : NULL,
     );
   }
 

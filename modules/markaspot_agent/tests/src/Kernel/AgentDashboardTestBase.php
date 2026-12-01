@@ -63,6 +63,33 @@ abstract class AgentDashboardTestBase extends AgentProposalDecisionTestBase {
   }
 
   /**
+   * Reads a private city dashboard route with the full cookie request path.
+   *
+   * @param string $suffix
+   *   The route path after the addressed city.
+   * @param \Drupal\user\Entity\User|null $reader
+   *   The cookie account, if any.
+   * @param array<string, string> $query
+   *   Activity query parameters.
+   * @param int $status
+   *   The expected response status.
+   * @param \Drupal\group\Entity\Group|null $city
+   *   The addressed city, defaulting to the fixture root.
+   *
+   * @return array
+   *   The JSON document.
+   */
+  protected function dashboardRead(string $suffix, ?User $reader, array $query = [], int $status = 200, ?Group $city = NULL): array {
+    $path = '/api/markaspot-agent/' . ($city ?? $this->city)->id() . '/' . $suffix;
+    [$response, $document] = $this->get($path, $query, $reader, ['HTTP_ACCEPT' => 'application/json']);
+    $this->assertSame($status, $response->getStatusCode(), (string) $response->getContent());
+    $this->assertTrue($response->headers->hasCacheControlDirective('private'));
+    $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
+    $this->assertStringContainsString('application/json', (string) $response->headers->get('Content-Type'));
+    return $document;
+  }
+
+  /**
    * Opens a proposal with retained reasoning on a report editable by Office A.
    */
   protected function seedDashboardProposal(): Node {

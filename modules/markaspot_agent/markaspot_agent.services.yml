@@ -170,3 +170,24 @@ services:
 
   Drupal\markaspot_agent\Hook\ReportListQuery:
     arguments: ['@request_stack', '@current_user', '@Drupal\markaspot_agent\ReportListRequest', '@Drupal\markaspot_agent\ReportProposalEligibility']
+
+  Drupal\markaspot_agent\AgentActivityQuery:
+    arguments: ['@database']
+
+  Drupal\markaspot_agent\AgentActivityDetail:
+    arguments: ['@database', '@datetime.time', '@entity_type.manager', '@Drupal\markaspot_agent\AgentActivityQuery', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_nuxt.version_history_access_check']
+
+  Drupal\markaspot_agent\Controller\AgentDashboardController:
+    arguments:
+      - '@Drupal\markaspot_agent\SaveActor'
+      - '@Drupal\markaspot_agent\AgentDashboardAccess'
+      - '@Drupal\markaspot_agent\AgentSettings'
+      - '@Drupal\markaspot_agent\AgentActivityQuery'
+      - '@Drupal\markaspot_agent\AgentActivityDetail'
+      - '@Drupal\markaspot_agent\ReportProposalEligibility'
+      - '@Drupal\markaspot_agent\AgentReportVisibility'
+      - '@entity_type.manager'
+      - '@datetime.time'
+      - '@config.factory'
+    tags:
+      - { name: event_subscriber }

@@ -122,6 +122,8 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
         'actor_id' => $actor->account,
         'system_path' => $actor->path?->value,
         'kind' => $code,
+        'report_number' => NULL,
+        'seen_category_name' => NULL,
         'result' => $result,
         'cause' => isset($facts['cause']) ? $facts['cause']->value : NULL,
         'recorded_at' => $time--,

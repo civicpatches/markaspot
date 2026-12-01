@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\markaspot_agent;
 
 use Drupal\Component\Datetime\TimeInterface;
+use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Database\Statement\FetchAs;
@@ -60,6 +61,8 @@ final class AgentRecords {
       'capability' => $input->capability,
       'trigger_code' => $input->trigger->value,
       'seen_category' => $input->category,
+      'seen_category_name' => $input->categoryName,
+      'report_number' => $input->reportNumber,
       'seen_status' => $input->status,
       'seen_revision' => $input->revision,
       'text_fingerprint' => $input->textFingerprint,
@@ -774,6 +777,13 @@ final class AgentRecords {
   }
 
   /**
+   * Returns the local calendar boundary for retained working records.
+   */
+  public static function retentionCutoff(ConfigFactoryInterface $config, int $now): \DateTimeImmutable {
+    return AgentBudget::localTime($config, $now)->setTime(0, 0)->modify('-90 days');
+  }
+
+  /**
    * Expires working records and events before the local calendar cutoff.
    */
   public function expireRecords(int $cutoff): void {
@@ -1007,6 +1017,7 @@ final class AgentRecords {
         'root_jurisdiction' => $row['root_jurisdiction'],
         'capability' => $row['capability'],
         'check_id' => $check,
+        'report_number' => $row['report_number'],
         'source_category' => $source?->id,
         'source_category_name' => $source?->name,
         'source_revision' => $row['seen_revision'],

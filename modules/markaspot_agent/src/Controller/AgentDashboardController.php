@@ -1,0 +1,262 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\markaspot_agent\Controller;
+
+use Drupal\Component\Datetime\TimeInterface;
+use Drupal\Component\Uuid\Uuid;
+use Drupal\Core\Config\ConfigFactoryInterface;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Session\AccountInterface;
+use Drupal\markaspot_agent\AgentActivityDetail;
+use Drupal\markaspot_agent\AgentActivityQuery;
+use Drupal\markaspot_agent\AgentBudget;
+use Drupal\markaspot_agent\AgentDashboardAccess;
+use Drupal\markaspot_agent\AgentRecords;
+use Drupal\markaspot_agent\AgentReportVisibility;
+use Drupal\markaspot_agent\AgentSettings;
+use Drupal\markaspot_agent\Cache\UncachedReads;
+use Drupal\markaspot_agent\Exception\SettingsConflict;
+use Drupal\markaspot_agent\ProposalStore;
+use Drupal\markaspot_agent\Record\ActivityFilter;
+use Drupal\markaspot_agent\Record\DashboardActivityPayload;
+use Drupal\markaspot_agent\Record\DashboardSettingsPayload;
+use Drupal\markaspot_agent\ReportProposalEligibility;
+use Drupal\markaspot_agent\SaveActor;
+use Symfony\Component\EventDispatcher\EventSubscriberInterface;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpKernel\Event\ExceptionEvent;
+use Symfony\Component\HttpKernel\Event\ResponseEvent;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\KernelEvents;
+
+/**
+ * Serves the city activity, report detail and settings to cookie accounts.
+ */
+final class AgentDashboardController implements EventSubscriberInterface {
+
+  private const READS = [
+    'markaspot_agent.activity', 'markaspot_agent.activity_detail', 'markaspot_agent.settings',
+  ];
+
+  private const WRITES = [
+    'markaspot_agent.settings_start', 'markaspot_agent.settings_stop', 'markaspot_agent.settings_instruction',
+  ];
+
+  /**
+   * Constructs the dashboard controller.
+   */
+  public function __construct(
+    private readonly SaveActor $actor,
+    private readonly AgentDashboardAccess $access,
+    private readonly AgentSettings $settings,
+    private readonly AgentActivityQuery $activity,
+    private readonly AgentActivityDetail $detail,
+    private readonly ReportProposalEligibility $eligibility,
+    private readonly AgentReportVisibility $visibility,
+    private readonly EntityTypeManagerInterface $entities,
+    private readonly TimeInterface $time,
+    private readonly ConfigFactoryInterface $config,
+  ) {}
+
+  /**
+   * Returns activity for the addressed city and the supplied filters.
+   */
+  public function activity(Request $request, string $city): JsonResponse {
+    $root = filter_var($city, FILTER_VALIDATE_INT);
+    $reader = $this->account($root);
+    if ($reader === NULL) {
+      return self::failure(404, 'not_found');
+    }
+    $now = $this->time->getCurrentTime();
+    $horizon = AgentRecords::retentionCutoff($this->config, $now);
+    try {
+      $filter = ActivityFilter::fromRequest($request, $horizon, AgentBudget::localTime($this->config, $now)->setTime(0, 0));
+    }
+    catch (\InvalidArgumentException) {
+      return self::failure(400, 'invalid_filter');
+    }
+
+    return UncachedReads::run(function () use ($root, $reader, $filter, $horizon): JsonResponse {
+      $page = $this->activity->page($root, $filter);
+      $ids = array_values(array_unique(array_map('intval', array_filter(array_column($page['rows'], 'nid')))));
+      $current = $this->visibility->assessProposalContext($ids, $root);
+      $events = [];
+      foreach ($page['rows'] as $row) {
+        $context = $current[(int) $row['nid']] ?? NULL;
+        $report = $context !== NULL && $context['city'] === $root ? $context['report'] : NULL;
+        $events[] = DashboardActivityPayload::event($row, $report);
+      }
+      return new JsonResponse(DashboardActivityPayload::activity(
+        $this->settings->cityState($root), $this->activity->waiting($root),
+        $this->eligibility->forActivity($root, ProposalStore::CATEGORY_CAPABILITY, $reader),
+        $events, $page['counts'], $page['cursor'], $horizon->format('Y-m-d'),
+      ));
+    });
+  }
+
+  /**
+   * Returns retained audit records for a report currently in the path city.
+   */
+  public function detail(string $city, string $uuid): JsonResponse {
+    $root = filter_var($city, FILTER_VALIDATE_INT);
+    $reader = $this->account($root);
+    if ($reader === NULL || !Uuid::isValid($uuid)) {
+      return self::failure(404, 'not_found');
+    }
+    return UncachedReads::run(function () use ($root, $uuid, $reader): JsonResponse {
+      $reports = $this->entities->getStorage('node')->loadByProperties(['uuid' => $uuid, 'type' => 'service_request']);
+      $id = array_key_first($reports);
+      if ($id === NULL) {
+        return self::failure(404, 'not_found');
+      }
+      $current = $this->visibility->assessProposalContext([(int) $id], $root)[(int) $id];
+      if ($current['report'] === NULL || $current['city'] !== $root) {
+        return self::failure(404, 'not_found');
+      }
+      $horizon = AgentRecords::retentionCutoff($this->config, $this->time->getCurrentTime());
+      return new JsonResponse($this->detail->read($current['report'], $root, $reader, $current['reason'], $horizon));
+    });
+  }
+
+  /**
+   * Returns start/stop, instruction and local day budget for administrators.
+   */
+  public function settings(string $city): JsonResponse {
+    $root = filter_var($city, FILTER_VALIDATE_INT);
+    return $this->account($root, TRUE) === NULL ? self::failure(404, 'not_found')
+      : new JsonResponse(DashboardSettingsPayload::settings($this->settings->dashboardSettings($root)));
+  }
+
+  /**
+   * Starts or resumes work through the same locked transition.
+   */
+  public function start(string $city): JsonResponse {
+    return $this->changeStop($city, FALSE);
+  }
+
+  /**
+   * Stops work while retaining pending checks and proposals.
+   */
+  public function stop(string $city): JsonResponse {
+    return $this->changeStop($city, TRUE);
+  }
+
+  /**
+   * Stores plain JSON string text from a {text} request as a new version.
+   */
+  public function instruction(Request $request, string $city): JsonResponse {
+    $root = filter_var($city, FILTER_VALIDATE_INT);
+    $account = $this->account($root, TRUE);
+    if ($account === NULL) {
+      return self::failure(404, 'not_found');
+    }
+    try {
+      $body = json_decode($request->getContent(), TRUE, flags: JSON_THROW_ON_ERROR);
+    }
+    catch (\JsonException) {
+      return self::failure(400, 'invalid_instruction');
+    }
+    if (!is_array($body) || !is_string($body['text'] ?? NULL)) {
+      return self::failure(400, 'invalid_instruction');
+    }
+    $text = $body['text'];
+    if (mb_strlen($text, 'UTF-8') > AgentSettings::INSTRUCTION_MAX_LENGTH) {
+      return self::failure(409, 'instruction_too_long');
+    }
+    try {
+      $version = $this->settings->saveInstruction($root, $account, $text);
+    }
+    catch (SettingsConflict $conflict) {
+      return self::failure(409, $conflict->reason);
+    }
+    catch (\DomainException) {
+      return self::failure(404, 'not_found');
+    }
+    catch (\InvalidArgumentException) {
+      return self::failure(409, 'instruction_invalid_text');
+    }
+    return new JsonResponse(DashboardSettingsPayload::version($version));
+  }
+
+  /**
+   * Applies the current city right before changing its stop flag.
+   */
+  private function changeStop(string $city, bool $stop): JsonResponse {
+    $root = filter_var($city, FILTER_VALIDATE_INT);
+    $account = $this->account($root, TRUE);
+    if ($account === NULL) {
+      return self::failure(404, 'not_found');
+    }
+    try {
+      $changed = $stop ? $this->settings->stop($root, $account) : $this->settings->startOrResume($root, $account);
+    }
+    catch (SettingsConflict $conflict) {
+      return self::failure(409, $conflict->reason);
+    }
+    catch (\DomainException) {
+      return self::failure(404, 'not_found');
+    }
+    return $changed ? new JsonResponse(DashboardSettingsPayload::stopped($stop))
+      : self::failure(409, $stop ? 'already_stopped' : 'already_started');
+  }
+
+  /**
+   * Accepts only current cookie accounts with the required city affiliation.
+   */
+  private function account(int|false $city, bool $settings = FALSE): ?AccountInterface {
+    $account = $this->actor->identify();
+    if ($city === FALSE || !$account instanceof AccountInterface) {
+      return NULL;
+    }
+    return UncachedReads::run(fn () => ($settings
+      ? $this->access->canConfigure($account, $city)
+      : $this->access->canViewWork($account, $city)) ? $account : NULL);
+  }
+
+  /**
+   * Failure JSON: {error: code} for 400/403/404 or {reason: code} for 409.
+   */
+  private static function failure(int $status, string $code): JsonResponse {
+    return new JsonResponse([$status === 409 ? 'reason' : 'error' => $code], $status);
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  public static function getSubscribedEvents(): array {
+    return [
+      KernelEvents::EXCEPTION => ['accessDenied', 70],
+      KernelEvents::RESPONSE => ['preventStorage', -10],
+    ];
+  }
+
+  /**
+   * Keeps Drupal's early authentication and CSRF refusals private and JSON.
+   */
+  public function accessDenied(ExceptionEvent $event): void {
+    if (!$event->getThrowable() instanceof AccessDeniedHttpException) {
+      return;
+    }
+    $route = $event->getRequest()->attributes->get('_route');
+    if (in_array($route, self::READS, TRUE)) {
+      $event->setResponse(self::failure(404, 'not_found'));
+    }
+    elseif (in_array($route, self::WRITES, TRUE)) {
+      $event->setResponse(self::failure(403, 'forbidden'));
+    }
+  }
+
+  /**
+   * Prevents storing responses, including access-check refusals.
+   */
+  public function preventStorage(ResponseEvent $event): void {
+    $route = $event->getRequest()->attributes->get('_route');
+    if (in_array($route, self::READS, TRUE) || in_array($route, self::WRITES, TRUE)) {
+      $event->getResponse()->headers->set('Cache-Control', 'private, no-store');
+    }
+  }
+
+}

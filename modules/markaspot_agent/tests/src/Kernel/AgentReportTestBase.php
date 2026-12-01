@@ -207,6 +207,8 @@ abstract class AgentReportTestBase extends KernelTestBase {
       $sourceValue?->id, $status === NULL ? NULL : (int) $status, (int) $report->getRevisionId(),
       hash('sha256', (string) $report->get('body')->value), 'prompt.3', 17,
       hash('sha256', 'Catalog snapshot'), $this->model(), $offices,
+      categoryName: $sourceValue?->name,
+      reportNumber: $report->get('request_id')->value,
     ));
     $proposal = $this->records->openProposal($check, $sourceValue, new ValueSnapshot((int) $target->id(), $target->getName()), $offices);
     $this->assertNotNull($proposal);

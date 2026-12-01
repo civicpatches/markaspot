@@ -121,6 +121,8 @@ function markaspot_agent_schema(): array {
         'pending_slot' => $slot,
         'trigger_code' => $required_code,
         'seen_category' => $optional_id,
+        'seen_category_name' => $label,
+        'report_number' => ['type' => 'varchar', 'length' => 64],
         'seen_status' => $optional_id,
         'seen_revision' => $id,
         'text_fingerprint' => $fingerprint + ['not null' => TRUE],
@@ -205,6 +207,7 @@ function markaspot_agent_schema(): array {
         'root_jurisdiction' => $optional_id,
         'capability' => $required_code + ['default' => 'category'],
         'check_id' => $optional_id,
+        'report_number' => ['type' => 'varchar', 'length' => 64],
         // The report's default category and revision when the proposal opened.
         'source_category' => $optional_id,
         'source_category_name' => $label,
@@ -260,6 +263,8 @@ function markaspot_agent_schema(): array {
         'actor_id' => $optional_id,
         'system_path' => $code,
         'kind' => $required_code,
+        'report_number' => ['type' => 'varchar', 'length' => 64],
+        'seen_category_name' => $label,
         'result' => $code,
         'cause' => $code,
         'recorded_at' => $id,
@@ -279,6 +284,7 @@ function markaspot_agent_schema(): array {
       'indexes' => [
         'proposal' => ['proposal_id'],
         'city_sequence' => ['root_jurisdiction', 'id'],
+        'city_period' => ['root_jurisdiction', 'recorded_at'],
         'report_sequence' => ['nid', 'id'],
         'event_account' => ['actor_id'],
         'retention' => ['recorded_at'],

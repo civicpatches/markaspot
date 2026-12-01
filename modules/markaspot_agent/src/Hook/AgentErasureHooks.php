@@ -10,7 +10,6 @@ use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Order\Order;
-use Drupal\markaspot_agent\AgentBudget;
 use Drupal\markaspot_agent\AgentRecords;
 use Drupal\node\NodeInterface;
 use Drupal\user\UserInterface;
@@ -86,8 +85,7 @@ final class AgentErasureHooks {
    */
   #[Hook('cron', order: Order::Last)]
   public function expireRecords(): void {
-    $cutoff = AgentBudget::localTime($this->config, $this->time->getCurrentTime())
-      ->setTime(0, 0)->modify('-90 days')->getTimestamp();
+    $cutoff = AgentRecords::retentionCutoff($this->config, $this->time->getCurrentTime())->getTimestamp();
     $this->records->expireRecords($cutoff);
   }
 
