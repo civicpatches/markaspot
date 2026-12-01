@@ -49,6 +49,9 @@ services:
   Drupal\markaspot_agent\Hook\AgentAttemptHooks:
     arguments: [!service_closure '@Drupal\markaspot_agent\AgentAttemptRunner']
 
+  Drupal\markaspot_agent\Hook\AgentErasureHooks:
+    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@datetime.time', '@config.factory']
+
   markaspot_agent.budget_connection:
     class: Drupal\Core\Database\Connection
     factory: ['Drupal\markaspot_agent\AgentBudget', connect]

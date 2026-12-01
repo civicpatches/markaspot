@@ -139,7 +139,7 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
     $this->proposal = $this->propose($this->report, target: $this->third);
     $this->assertOpen();
     $forReport = static fn (array $event): bool => (int) $event['nid'] === $nid;
-    $events = array_filter($this->events(), $forReport);
+    $this->assertNotEmpty(array_filter($this->events(), $forReport));
 
     $this->report->delete();
     $this->assertNull($store->decisionInput($this->proposal));
@@ -149,7 +149,7 @@ final class AgentProposalRevalidationKernelTest extends AgentProposalDecisionTes
     $this->assertSame([], iterator_to_array($store->recoveryCandidates(ProposalStore::CATEGORY_CAPABILITY)));
     $this->assertTrue($this->container->get('cron')->run());
     $this->assertTrue($this->container->get(AgentSettings::class)->disable((int) $this->city->id()));
-    $this->assertSame($events, array_filter($this->events(), $forReport));
+    $this->assertSame([], array_filter($this->events(), $forReport));
   }
 
   /**

@@ -220,19 +220,17 @@ final class AgentRecords {
    * Returns a terminal failure still awaiting a guarded result write.
    */
   public function pendingFailure(int $check): ?Cause {
-    $query = $this->database->select('markaspot_agent_attempt', 'a');
-    $query->innerJoin('markaspot_agent_check', 'c', 'c.id = a.check_id');
+    $query = $this->database->select('markaspot_agent_check', 'c');
     $owner = $this->database->select('markaspot_agent_attempt', 'owner');
     $owner->addExpression('1');
     $owner->where('owner.check_id = c.id')->isNull('owner.ended_at');
-    $work = $query->fields('a', ['error_code'])->fields('c', ['attempts'])->condition('c.id', $check)
-      ->condition('c.pending_slot', 1)
-      ->condition('a.counted', 1)->isNotNull('a.ended_at')->notExists($owner)
-      ->orderBy('a.id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
+    $work = $query->fields('c', ['last_counted_error', 'attempts'])->condition('c.id', $check)
+      ->condition('c.pending_slot', 1)->condition('c.attempts', 0, '>')->notExists($owner)
+      ->execute()->fetchAssoc();
     if ($work === FALSE) {
       return NULL;
     }
-    $error = AttemptError::tryFrom((string) $work['error_code']);
+    $error = AttemptError::tryFrom((string) $work['last_counted_error']);
     if ((int) $work['attempts'] >= self::MAX_ATTEMPTS) {
       return AgentErrorClassification::resultCause($error ?? AttemptError::Unexpected) ?? Cause::UnexpectedError;
     }
@@ -274,6 +272,66 @@ final class AgentRecords {
       }
       $query->execute();
     }
+  }
+
+  /**
+   * Erases derived text and account IDs while keeping the report's history.
+   */
+  public function anonymizeReport(int $report): void {
+    $this->withReportLock($report, function () use ($report): void {
+      $this->clearResultText($report);
+      foreach (['proposal' => 'end_actor_id', 'event' => 'actor_id'] as $table => $column) {
+        $this->database->update('markaspot_agent_' . $table)->fields([$column => NULL])
+          ->condition('nid', $report)->isNotNull($column)->execute();
+      }
+    });
+  }
+
+  /**
+   * Finds archived reports that still have derived text or account IDs.
+   *
+   * @return list<int>
+   *   Matching report IDs in ascending order.
+   */
+  public function pendingReportErasure(SelectInterface $archived, int $after, ?int $limit): array {
+    $sources = [];
+    foreach (['check' => ['result_sentence'], 'proposal' => ['reasoning', 'end_actor_id'], 'event' => ['actor_id']] as $table => $columns) {
+      $records = $this->database->select('markaspot_agent_' . $table, 'record')->fields('record', ['nid'])
+        ->condition('record.nid', $after, '>');
+      $hasData = $records->orConditionGroup();
+      foreach ($columns as $column) {
+        $hasData->isNotNull('record.' . $column);
+      }
+      $sources[] = $records->condition($hasData);
+    }
+    $pending = array_shift($sources);
+    foreach ($sources as $source) {
+      $pending->union($source);
+    }
+    $query = $this->database->select($pending, 'pending')->fields('pending', ['nid'])
+      ->condition('pending.nid', $archived, 'IN')->orderBy('pending.nid');
+    if ($limit !== NULL) {
+      $query->range(0, $limit);
+    }
+    return array_map('intval', $query->execute()->fetchCol());
+  }
+
+  /**
+   * Removes an account reference everywhere it is stored by the agent.
+   */
+  public function eraseAccount(int $account): void {
+    $this->atomic(function () use ($account): void {
+      foreach ([
+        'install' => 'entered_uid',
+        'city' => 'stop_uid',
+        'instruction' => 'uid',
+        'proposal' => 'end_actor_id',
+        'event' => 'actor_id',
+      ] as $table => $column) {
+        $this->database->update('markaspot_agent_' . $table)->fields([$column => NULL])
+          ->condition($column, $account)->execute();
+      }
+    });
   }
 
   /**
@@ -560,12 +618,15 @@ final class AgentRecords {
    *   The request count and millisecond total.
    */
   private function usedRequestAllowance(int $check, ?int $exceptAttempt = NULL): array {
-    $query = $this->database->select('markaspot_agent_attempt', 'a')->condition('check_id', $check);
+    $query = $this->database->select('markaspot_agent_check', 'c')->condition('c.id', $check);
+    $join = 'a.check_id = c.id';
     if ($exceptAttempt !== NULL) {
-      $query->condition('id', $exceptAttempt, '<>');
+      $join .= ' AND a.id <> :except_attempt';
     }
-    $query->addExpression('SUM(request_count)', 'requests');
-    $query->addExpression('SUM(request_ms)', 'used_ms');
+    $query->leftJoin('markaspot_agent_attempt', 'a', $join, $exceptAttempt === NULL ? [] : [':except_attempt' => $exceptAttempt]);
+    $query->addExpression('c.expired_request_count + COALESCE(SUM(a.request_count), 0)', 'requests');
+    $query->addExpression('c.expired_request_ms + COALESCE(SUM(a.request_ms), 0)', 'used_ms');
+    $query->groupBy('c.id')->groupBy('c.expired_request_count')->groupBy('c.expired_request_ms');
     $used = $query->execute()->fetchAssoc() ?: [];
     return [(int) ($used['requests'] ?? 0), (int) ($used['used_ms'] ?? 0)];
   }
@@ -653,11 +714,80 @@ final class AgentRecords {
   }
 
   /**
-   * Removes proposals and decision blocks in the report delete transaction.
+   * Removes agent records in the report delete transaction, without events.
    */
-  public function deleteReportProposals(int $report): void {
-    $this->database->delete('markaspot_agent_proposal')->condition('nid', $report)->execute();
-    $this->database->delete('markaspot_agent_decision_block')->condition('nid', $report)->execute();
+  public function deleteReport(int $report): void {
+    $checks = $this->database->select('markaspot_agent_check', 'c')->fields('c', ['id'])
+      ->condition('nid', $report)->orderBy('id')->forUpdate()->execute()->fetchCol();
+    if ($checks !== []) {
+      $attempts = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['id'])
+        ->condition('check_id', $checks, 'IN')->orderBy('id')->forUpdate()->execute()->fetchCol();
+      $this->deleteAttempts($attempts);
+    }
+    foreach (['check', 'proposal', 'decision_block', 'event'] as $table) {
+      $this->database->delete('markaspot_agent_' . $table)->condition('nid', $report)->execute();
+    }
+  }
+
+  /**
+   * Expires working records and events before the local calendar cutoff.
+   */
+  public function expireRecords(int $cutoff): void {
+    $this->database->delete('markaspot_agent_event')->condition('recorded_at', $cutoff, '<')->execute();
+    $after = 0;
+    do {
+      $checks = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['check_id'])
+        ->condition('started_at', $cutoff, '<')->isNotNull('ended_at')->condition('check_id', $after, '>')
+        ->distinct()->orderBy('check_id')->range(0, 100)->execute()->fetchCol();
+      foreach ($checks as $check) {
+        $after = (int) $check;
+        $this->expireAttempts($after, $cutoff);
+      }
+    } while (count($checks) === 100);
+
+    // Keep a check while a retained attempt still needs its report binding.
+    $attempts = $this->database->select('markaspot_agent_attempt', 'a')->fields('a', ['check_id']);
+    $this->database->delete('markaspot_agent_check')->isNull('pending_slot')
+      ->condition('finished_at', $cutoff, '<')->condition('id', $attempts, 'NOT IN')->execute();
+  }
+
+  /**
+   * Expires attempt logs without restoring a pending check's used allowance.
+   */
+  private function expireAttempts(int $check, int $cutoff): void {
+    $this->atomic(function () use ($check, $cutoff): void {
+      $row = $this->database->select('markaspot_agent_check', 'c')->fields('c', ['pending_slot'])
+        ->condition('id', $check)->forUpdate()->execute()->fetchAssoc();
+      if ($row === FALSE) {
+        return;
+      }
+      $attempts = $this->database->select('markaspot_agent_attempt', 'a')
+        ->fields('a', ['id', 'request_count', 'request_ms'])->condition('check_id', $check)
+        ->condition('started_at', $cutoff, '<')->isNotNull('ended_at')
+        ->orderBy('id')->forUpdate()->execute()->fetchAll(FetchAs::Associative);
+      if ($attempts !== [] && $row['pending_slot'] !== NULL) {
+        $this->database->update('markaspot_agent_check')->condition('id', $check)
+          ->expression('expired_request_count', 'expired_request_count + :requests', [':requests' => array_sum(array_column($attempts, 'request_count'))])
+          ->expression('expired_request_ms', 'expired_request_ms + :duration', [':duration' => array_sum(array_column($attempts, 'request_ms'))])->execute();
+      }
+      $this->deleteAttempts(array_column($attempts, 'id'));
+    });
+  }
+
+  /**
+   * Removes locked attempts and their request and tool-call records.
+   *
+   * @param list<int|string> $attempts
+   *   The attempt IDs returned by the database.
+   */
+  private function deleteAttempts(array $attempts): void {
+    if ($attempts === []) {
+      return;
+    }
+    foreach (['request', 'tool_call'] as $table) {
+      $this->database->delete('markaspot_agent_' . $table)->condition('attempt_id', $attempts, 'IN')->execute();
+    }
+    $this->database->delete('markaspot_agent_attempt')->condition('id', $attempts, 'IN')->execute();
   }
 
   /**
@@ -708,6 +838,10 @@ final class AgentRecords {
         if ($updated !== 1) {
           throw new \LogicException('Attempt counter is unavailable.');
         }
+      }
+      elseif ($row['pending_slot'] !== NULL) {
+        $this->database->update('markaspot_agent_check')->fields(['last_counted_error' => $error?->value])
+          ->condition('id', $check)->execute();
       }
       if ($error === AttemptError::DailyLimit && $retryAt !== NULL) {
         $this->setCheckProgress($check, CheckState::Deferred, $retryAt, Cause::DailyLimit);

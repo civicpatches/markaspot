@@ -499,18 +499,13 @@ final class AgentHooks {
   }
 
   /**
-   * Removes proposals and participation bookkeeping with the deleted report.
+   * Removes all agent records and participation bookkeeping with the report.
    */
   #[Hook('node_delete')]
-  public function deleteReportProposals(NodeInterface $node): void {
+  public function deleteReport(NodeInterface $node): void {
     if ($node->bundle() === 'service_request') {
-      $this->records->deleteReportProposals((int) $node->id());
-      try {
-        $this->checkSave->forgetPublication((int) $node->id());
-      }
-      catch (\Throwable) {
-        $this->signalSaveFailure($node);
-      }
+      $this->records->deleteReport((int) $node->id());
+      $this->checkSave->forgetPublication((int) $node->id());
     }
   }
 

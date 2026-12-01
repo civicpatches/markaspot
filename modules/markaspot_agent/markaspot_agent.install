@@ -75,7 +75,7 @@ function markaspot_agent_schema(): array {
         'limit_until' => $optional_id,
       ],
       'primary key' => ['gid'],
-      'indexes' => ['enabled' => ['enabled']],
+      'indexes' => ['enabled' => ['enabled'], 'stop_account' => ['stop_uid']],
     ],
     'markaspot_agent_budget_day' => [
       'description' => 'Charged and reserved agent tokens per city and local day.',
@@ -109,6 +109,7 @@ function markaspot_agent_schema(): array {
         'created_at' => $id,
       ],
       'primary key' => ['gid', 'capability', 'version'],
+      'indexes' => ['author' => ['uid']],
     ],
     'markaspot_agent_check' => [
       'description' => 'One capability run and its retained input facts, result and supersession.',
@@ -132,6 +133,10 @@ function markaspot_agent_schema(): array {
         'due_at' => $optional_id,
         'defer_code' => $code,
         'attempts' => $id + ['default' => 0],
+        // Keep the request limits enforceable after old attempt logs expire.
+        'expired_request_count' => $id + ['default' => 0],
+        'expired_request_ms' => $id + ['default' => 0],
+        'last_counted_error' => $code,
         'result' => $code,
         'reason' => $code,
         'result_sentence' => ['type' => 'text'],
@@ -167,6 +172,7 @@ function markaspot_agent_schema(): array {
       'indexes' => [
         'check' => ['check_id'],
         'expired' => ['ended_at', 'lease_until'],
+        'retention' => ['started_at'],
       ],
     ],
     'markaspot_agent_request' => [
