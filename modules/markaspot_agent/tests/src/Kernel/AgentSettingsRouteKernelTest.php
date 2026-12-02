@@ -126,8 +126,11 @@ final class AgentSettingsRouteKernelTest extends AgentDashboardTestBase {
 
     $events = $this->personEvents();
     $this->assertSame(['started', 'stopped', 'resumed', 'instruction_changed', 'instruction_changed'], array_column($events, 'kind'));
-    $this->assertSame(['aus', 'an', 'aus', '1', '2'], array_column($events, 'value_after_name'));
-    $this->assertSame(['an', 'aus', 'an', NULL, '1'], array_column($events, 'value_before_name'));
+    $transitions = array_slice($events, 0, 3);
+    $this->assertSame(['0', '1', '0'], array_map('strval', array_column($transitions, 'category_before')));
+    $this->assertSame(['1', '0', '1'], array_map('strval', array_column($transitions, 'category_after')));
+    $this->assertSame(['an', 'aus', 'an', '1', '2'], array_column($events, 'value_after_name'));
+    $this->assertSame(['aus', 'an', 'aus', NULL, '1'], array_column($events, 'value_before_name'));
     $this->assertSame(array_fill(0, 5, (int) $admin->id()), array_map('intval', array_column($events, 'actor_id')));
     $this->assertSame(array_fill(0, 5, 'city_administration'), array_column($events, 'affiliation'));
   }

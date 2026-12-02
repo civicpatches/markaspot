@@ -226,9 +226,9 @@ final class EventStore {
       throw new \InvalidArgumentException('Missing or unexpected model combination.');
     }
     $flag = match ($kind) {
-      EventKind::Stopped, EventKind::CityAiOn, EventKind::Enabled, EventKind::DailyLimitReached,
+      EventKind::Started, EventKind::Resumed, EventKind::CityAiOn, EventKind::Enabled, EventKind::DailyLimitReached,
       EventKind::DisruptionStarted, EventKind::Paused => 1,
-      EventKind::Started, EventKind::Resumed, EventKind::CityAiOff, EventKind::Disabled,
+      EventKind::Stopped, EventKind::CityAiOff, EventKind::Disabled,
       EventKind::DisruptionEnded, EventKind::PauseEnded => 0,
       default => NULL,
     };

@@ -549,7 +549,7 @@ final class AgentSettings {
         'stop_changed' => $now,
         'started_at' => $row['started_at'] ?? $now,
       ])->condition('gid', $city)->execute();
-      $this->flagEvent($kind, $actor, $city, $stop, $now);
+      $this->flagEvent($kind, $actor, $city, !$stop, $now);
       return TRUE;
     });
   }

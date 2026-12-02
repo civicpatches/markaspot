@@ -61,9 +61,9 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
       'rejected' => ['actor' => $person] + $decision,
       'rejection_undone' => ['actor' => $person] + $decision,
       'set_manually' => ['actor' => $person] + $save,
-      'started' => ['actor' => $cityPerson] + $down,
-      'stopped' => ['actor' => $cityPerson] + $up,
-      'resumed' => ['actor' => $cityPerson] + $down,
+      'started' => ['actor' => $cityPerson] + $up,
+      'stopped' => ['actor' => $cityPerson] + $down,
+      'resumed' => ['actor' => $cityPerson] + $up,
       'instruction_changed' => [
         'actor' => new EventActor(ActorKind::Person, 18, Affiliation::Editorial),
         'before' => new ValueSnapshot(6, '6'),
@@ -250,7 +250,7 @@ final class AgentEventSchemaKernelTest extends AgentRecordTestBase {
     $rejected = ['kind' => EventKind::Rejected, 'actor' => $this->person(), 'proposal' => 13] + $report;
     $stopped = [
       'kind' => EventKind::Stopped, 'actor' => new EventActor(ActorKind::Person, 18, Affiliation::Editorial),
-      'city' => 4, 'capability' => 'category', 'before' => new ValueSnapshot(0, 'aus'), 'after' => new ValueSnapshot(1, 'an'),
+      'city' => 4, 'capability' => 'category', 'before' => new ValueSnapshot(1, 'an'), 'after' => new ValueSnapshot(0, 'aus'),
     ];
     $sentence = new ValueSnapshot(21, 'A fictional sentence copied from the report.');
     foreach ([

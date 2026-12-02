@@ -237,8 +237,8 @@ final class AgentParticipationKernelTest extends AgentReportListTestBase {
     $this->assertSame('2000', $events[5]['value_before_name']);
     $this->assertSame('3000', $events[5]['value_after_name']);
     $this->assertSame((int) $this->moderatorB->id(), (int) $events[3]['actor_id']);
-    $this->assertSame('aus', $events[3]['value_before_name']);
-    $this->assertSame('an', $events[3]['value_after_name']);
+    $this->assertSame('an', $events[3]['value_before_name']);
+    $this->assertSame('aus', $events[3]['value_after_name']);
     $this->assertNull($events[3]['nid']);
   }
 
