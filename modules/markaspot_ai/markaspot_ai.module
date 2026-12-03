@@ -32,6 +32,8 @@ use Drupal\paragraphs\ParagraphInterface;
  * 1. Regex for obvious patterns (phone, email, IBAN).
  * 2. Optional LLM call for name detection.
  *
+ * Synchronous name screening has a timeout budget of about 15 seconds.
+ *
  * Original text is preserved in an internal remark paragraph.
  *
  * Only runs on new nodes. Once a service request has been saved the body
@@ -1239,6 +1241,9 @@ PROMPT;
         'temperature' => 0.1,
         'max_tokens' => 300,
         'provider' => $provider,
+        'max_attempts' => 1,
+        'timeout' => NameScreeningResult::LLM_TIMEOUT,
+        'connect_timeout' => NameScreeningResult::LLM_CONNECT_TIMEOUT,
         // AiClientService books the usage under this operation.
         'operation' => 'pii_name_detection',
       ]);
@@ -1296,14 +1301,14 @@ function _markaspot_ai_detect_names_via_nlp(string $text, string $node_key): Nam
   try {
     /** @var \Drupal\markaspot_ai\Service\NlpClientService $nlp_client */
     $nlp_client = \Drupal::service('markaspot_ai.nlp_client');
-    if (!$nlp_client->isAvailable()) {
+    if (!$nlp_client->isAvailable(NameScreeningResult::NLP_HEALTH_TIMEOUT)) {
       \Drupal::logger('markaspot_ai')->warning('NLP service unavailable for @key; personal names were not screened.', [
         '@key' => $node_key,
       ]);
       return NameScreeningResult::failed(NameScreeningResult::REASON_UNAVAILABLE);
     }
 
-    $result = $nlp_client->redactPii($text);
+    $result = $nlp_client->redactPii($text, timeout: NameScreeningResult::NLP_REDACT_TIMEOUT);
     if (($result['ok'] ?? FALSE) !== TRUE) {
       return NameScreeningResult::failed(
         ($result['error'] ?? NULL) === NameScreeningResult::REASON_MALFORMED

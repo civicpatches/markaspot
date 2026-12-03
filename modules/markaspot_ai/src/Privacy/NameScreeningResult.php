@@ -15,6 +15,26 @@ namespace Drupal\markaspot_ai\Privacy;
 final class NameScreeningResult {
 
   /**
+   * LLM request timeout in seconds.
+   */
+  public const LLM_TIMEOUT = 8;
+
+  /**
+   * LLM connection timeout in seconds.
+   */
+  public const LLM_CONNECT_TIMEOUT = 3;
+
+  /**
+   * NLP health check timeout in seconds.
+   */
+  public const NLP_HEALTH_TIMEOUT = 2;
+
+  /**
+   * NLP redaction request timeout in seconds.
+   */
+  public const NLP_REDACT_TIMEOUT = 5;
+
+  /**
    * Screening ran and found no personal names.
    */
   public const CLEAN = 'clean';

@@ -69,6 +69,8 @@ class NlpClientService {
    *   The text to redact PII from.
    * @param string $language
    *   The language code (default: 'de').
+   * @param int $timeout
+   *   Request timeout in seconds.
    *
    * @return array
    *   An array with keys:
@@ -81,7 +83,7 @@ class NlpClientService {
    *   - redacted: The text with PII replaced.
    *   - entities_found: List of detected PII entities.
    */
-  public function redactPii(string $text, string $language = 'de'): array {
+  public function redactPii(string $text, string $language = 'de', int $timeout = 300): array {
     $fallback = static fn(string $error): array => [
       'ok' => FALSE,
       'error' => $error,
@@ -94,7 +96,7 @@ class NlpClientService {
       $response = $this->request('POST', '/redact', [
         'text' => $text,
         'language' => $language,
-      ], 300);
+      ], $timeout);
 
       $data = json_decode((string) $response->getBody(), TRUE);
       if (!is_array($data) || !is_string($data['redacted'] ?? NULL)
@@ -209,18 +211,21 @@ class NlpClientService {
   /**
    * Checks whether the NLP service is available and healthy.
    *
+   * @param int $timeout
+   *   Request and connection timeout in seconds.
+   *
    * @return bool
    *   TRUE if the service responds with HTTP 200 and Ollama is available.
    */
-  public function isAvailable(): bool {
+  public function isAvailable(int $timeout = 5): bool {
     if (SovereignPolicy::enforced()) {
       return FALSE;
     }
     try {
       $url = $this->getServiceUrl();
       $options = [
-        'timeout' => 5,
-        'connect_timeout' => 5,
+        'timeout' => $timeout,
+        'connect_timeout' => $timeout,
       ];
 
       $apiKey = $this->resolveApiKey();
@@ -268,7 +273,7 @@ class NlpClientService {
     $options = [
       'json' => $payload,
       'timeout' => $timeout,
-      'connect_timeout' => 10,
+      'connect_timeout' => min(10, $timeout),
       'headers' => [
         'Content-Type' => 'application/json',
         'Accept' => 'application/json',

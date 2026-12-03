@@ -32,6 +32,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
@@ -82,9 +83,19 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   private MockHandler $nlpHandler;
 
   /**
+   * Requests made to the NLP container.
+   */
+  private array $nlpHistory = [];
+
+  /**
    * Number of external provider calls.
    */
   private int $providerCalls = 0;
+
+  /**
+   * Options passed to the last external provider call.
+   */
+  private array $providerOptions = [];
 
   /**
    * Answer of the external provider, or an exception to throw.
@@ -138,15 +149,18 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $this->useProvider('local_nlp');
 
     $this->nlpHandler = new MockHandler();
+    $stack = HandlerStack::create($this->nlpHandler);
+    $stack->push(Middleware::history($this->nlpHistory));
     $this->container->set('markaspot_ai.nlp_client', new NlpClientService(
-      new Client(['handler' => HandlerStack::create($this->nlpHandler)]),
+      new Client(['handler' => $stack]),
       $this->container->get('config.factory'),
       $this->container->get('logger.factory'),
     ));
 
     $provider = $this->createMock(AiClientService::class);
-    $provider->method('chat')->willReturnCallback(function (): array {
+    $provider->method('chat')->willReturnCallback(function (array $messages, array $options): array {
       $this->providerCalls++;
+      $this->providerOptions = $options;
       if ($this->providerAnswer instanceof \Exception) {
         throw $this->providerAnswer;
       }
@@ -307,6 +321,48 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $this->assertTrue(Node::load($held->id())->isPublished());
     $this->assertFalse(PiiScreeningHold::isHeld($held));
     $this->assertSame([], PiiScreeningHold::heldIds());
+  }
+
+  /**
+   * External name screening uses one attempt with short timeouts.
+   */
+  public function testExternalNameScreeningUsesBoundedChatOptions(): void {
+    putenv('MARKASPOT_AI_IONOS_KEY=test-key');
+    $this->useProvider('ionos');
+
+    $node = $this->submit(self::PROBE . '.');
+
+    $this->assertSame(1, $this->providerCalls);
+    $this->assertSame(1, $this->providerOptions['max_attempts']);
+    $this->assertSame(8, $this->providerOptions['timeout']);
+    $this->assertSame(3, $this->providerOptions['connect_timeout']);
+    $this->assertNotHeld($node);
+  }
+
+  /**
+   * A primary timeout uses bounded NLP requests and holds an unscreened report.
+   */
+  public function testExternalTimeoutUsesBoundedNlpFallbackAndHoldsReport(): void {
+    putenv('MARKASPOT_AI_IONOS_KEY=test-key');
+    $this->useProvider('ionos');
+    $this->providerAnswer = new \RuntimeException('Provider request timed out.');
+    $this->nlpHandler->append(
+      $this->healthy(),
+      new ConnectException('cURL error 28: Operation timed out', new Request('POST', '/redact')),
+    );
+
+    $node = $this->submit(self::PROBE . ', reported by ' . self::NAME . '.');
+
+    $this->assertSame(1, $this->providerCalls);
+    $this->assertCount(2, $this->nlpHistory);
+    [$health, $redact] = $this->nlpHistory;
+    $this->assertStringEndsWith('/health', $health['request']->getUri()->getPath());
+    $this->assertSame(2, $health['options']['timeout']);
+    $this->assertSame(2, $health['options']['connect_timeout']);
+    $this->assertStringEndsWith('/redact', $redact['request']->getUri()->getPath());
+    $this->assertSame(5, $redact['options']['timeout']);
+    $this->assertSame(5, $redact['options']['connect_timeout']);
+    $this->assertHeld($node, NameScreeningResult::REASON_REQUEST_FAILED);
   }
 
   /**
