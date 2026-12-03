@@ -41,6 +41,7 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Psr\Log\LoggerInterface;
@@ -249,14 +250,18 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   }
 
   /**
-   * Every translation is held and staff decide whether to publish.
+   * Screening covers translated values and summaries in a single request.
    */
   public function testTranslatedReportStaysUnpublished(): void {
     ConfigurableLanguage::createFromLangcode('de')->save();
-    $node = $this->newReport(self::PROBE . ', ' . self::NAME);
+    $translation_name = 'Max Beispiel';
+    $summary = 'Reported by ' . self::NAME . '.';
+    $translated_body = 'Meldung von ' . $translation_name . '.';
+    $node = $this->newReport(self::PROBE);
+    $node->get('body')->first()->set('summary', $summary);
     $node->addTranslation('de', [
       'title' => 'Meldung',
-      'body' => ['value' => 'Meldung von ' . self::NAME, 'format' => 'plain_text'],
+      'body' => ['value' => $translated_body, 'format' => 'plain_text'],
       'status' => 1,
     ]);
     $node->save();
@@ -266,12 +271,93 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $this->assertSame([], $this->nlpHistory);
     $this->assertCount(0, $node->get('field_internal_remark'));
 
-    $this->nlpHandler->append($this->healthy(), $this->redacted(['name: ' . self::NAME]));
+    $creation_revision = $node->getRevisionId();
+    $this->nlpHandler->append($this->healthy(), $this->redacted(['name: ' . self::NAME, 'name: ' . $translation_name]));
     $stored = $this->screen($node);
+    $this->assertCount(2, $this->nlpHistory, 'One health check and one screening request.');
+    $payload = json_decode((string) $this->nlpHistory[1]['request']->getBody(), TRUE, flags: JSON_THROW_ON_ERROR);
+    $this->assertSame(implode("\n\n", [self::PROBE, $summary, $translated_body]), $payload['text']);
     $this->assertFalse(PiiScreeningHold::isHeld($stored));
     $this->assertFalse($stored->isPublished());
     $this->assertFalse($stored->getTranslation('de')->isPublished());
-    $this->assertStringContainsString('[REDACTED name]', (string) $stored->getTranslation('de')->get('body')->value);
+    $revision = $this->container->get('entity_type.manager')->getStorage('node')->loadRevision($creation_revision);
+    foreach ([$stored, $revision] as $copy) {
+      $this->assertSame(self::PROBE, $copy->get('body')->value);
+      $this->assertSame('Reported by [REDACTED name].', $copy->get('body')->summary);
+      $this->assertSame('Meldung von [REDACTED name].', $copy->getTranslation('de')->get('body')->value);
+    }
+  }
+
+  /**
+   * Adding a translation preserves the report's screening hold.
+   */
+  #[DataProvider('translationHoldCases')]
+  public function testNewTranslationStaysUnpublishedWhileHeld(string $reason, bool $moderated): void {
+    ConfigurableLanguage::createFromLangcode('de')->save();
+    if ($moderated) {
+      $workflow = $this->createEditorialWorkflow();
+      $workflow->getTypePlugin()->addEntityTypeAndBundle('node', 'service_request');
+      $workflow->save();
+    }
+    $node = $this->submit(self::PROBE, FALSE);
+    if ($reason !== PiiScreeningHold::PENDING) {
+      $this->nlpHandler->append(new Response(503));
+      $node = $this->screen($node);
+    }
+    $hold = PiiScreeningHold::get($node);
+    $this->assertSame($reason, $hold['reason'] ?? NULL);
+    $this->assertFalse($node->isPublished());
+
+    $translation = $node->addTranslation('de', [
+      'title' => 'Meldung',
+      'body' => ['value' => 'Meldung von ' . self::NAME, 'format' => 'plain_text'],
+      'status' => 1,
+    ]);
+    if ($moderated) {
+      $translation->set('moderation_state', 'published');
+    }
+    $translation->save();
+
+    $stored = Node::load($node->id());
+    $this->assertTrue($stored->hasTranslation('de'));
+    $this->assertFalse($stored->isPublished());
+    $this->assertFalse($stored->getTranslation('de')->isPublished());
+    $this->assertSame($hold, PiiScreeningHold::get($stored));
+    if ($moderated) {
+      $this->assertSame('draft', $stored->getTranslation('de')->get('moderation_state')->value);
+    }
+  }
+
+  /**
+   * Hold and moderation states for translations added on update.
+   */
+  public static function translationHoldCases(): array {
+    return [
+      'pending' => [PiiScreeningHold::PENDING, FALSE],
+      'failed' => [NameScreeningResult::REASON_UNAVAILABLE, FALSE],
+      'moderated pending' => [PiiScreeningHold::PENDING, TRUE],
+      'moderated failed' => [NameScreeningResult::REASON_UNAVAILABLE, TRUE],
+    ];
+  }
+
+  /**
+   * Staff can release a hold by publishing a stored translation.
+   */
+  public function testPublishingExistingTranslationReleasesHold(): void {
+    ConfigurableLanguage::createFromLangcode('de')->save();
+    $node = $this->newReport(self::PROBE);
+    $translation = $node->addTranslation('de', ['title' => 'Meldung']);
+    $node->save();
+    $this->assertSame(PiiScreeningHold::PENDING, PiiScreeningHold::get($node)['reason'] ?? NULL);
+    $this->assertFalse($translation->isPublished());
+
+    $translation->setPublished()->save();
+
+    $stored = $this->screen($node);
+    $this->assertFalse($stored->isPublished());
+    $this->assertTrue($stored->getTranslation('de')->isPublished());
+    $this->assertFalse(PiiScreeningHold::isHeld($stored));
+    $this->assertSame([], $this->nlpHistory);
   }
 
   /**
@@ -329,6 +415,31 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $this->assertTrue($this->container->get('markaspot_nuxt.review_before_publish')->isHeld($review));
     $this->assertFalse(Node::load($vetoed->id())->isPublished());
     $this->assertFalse(PiiScreeningHold::isHeld($vetoed));
+  }
+
+  /**
+   * The final veto sees a workspace change made during the provider call.
+   */
+  public function testPublicationChecksFreshWorkspaceState(): void {
+    $this->jurisdiction->setPublished()->save();
+    $node = $this->submit(self::PROBE, FALSE);
+    $this->assertTrue(PiiScreeningHold::get($node)['publish']);
+    $this->container->get('state')->set('markaspot_ai_pii_test.check_workspace_status', TRUE);
+
+    $workspace_id = $this->jurisdiction->id();
+    $this->nlpHandler->append($this->healthy(), function () use ($workspace_id): Response {
+      // Simulate another request closing the workspace without clearing this
+      // request's static entity cache.
+      Group::load($workspace_id);
+      $this->container->get('database')->update('groups_field_data')
+        ->fields(['status' => 0])->condition('id', $workspace_id)->execute();
+      return $this->redacted([]);
+    });
+
+    $stored = $this->screen($node);
+    $this->assertFalse($stored->isPublished());
+    $this->assertFalse(PiiScreeningHold::isHeld($stored));
+    $this->assertFalse(Group::load($workspace_id)->isPublished());
   }
 
   /**

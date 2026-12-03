@@ -8,6 +8,7 @@
 declare(strict_types=1);
 
 use Drupal\Core\Entity\EntityInterface;
+use Drupal\group\Entity\Group;
 use Drupal\node\NodeInterface;
 
 /**
@@ -44,7 +45,12 @@ function markaspot_ai_pii_test_node_presave(NodeInterface $node): void {
  * Implements hook_markaspot_publisher_hold_alter().
  */
 function markaspot_ai_pii_test_markaspot_publisher_hold_alter(bool &$held, NodeInterface $node): void {
-  $held = $held || (int) $node->id() === \Drupal::state()->get('markaspot_ai_pii_test.publisher_veto');
+  $state = \Drupal::state();
+  $held = $held || (int) $node->id() === $state->get('markaspot_ai_pii_test.publisher_veto');
+  if (!$held && $state->get('markaspot_ai_pii_test.check_workspace_status')) {
+    $workspace = Group::load($node->get('field_jurisdiction')->target_id);
+    $held = $workspace !== NULL && !$workspace->isPublished();
+  }
 }
 
 /**

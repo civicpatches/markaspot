@@ -17,6 +17,7 @@ use Drupal\markaspot_ai\Privacy\NameScreeningResult;
 use Drupal\markaspot_ai\Privacy\PiiScreeningHold;
 use Drupal\markaspot_ai\Privacy\RetainedPiiOriginal;
 use Drupal\markaspot_ai\Utility\SovereignPolicy;
+use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_nuxt\Service\ReviewBeforePublish;
 use Drupal\node\NodeInterface;
 use Drupal\node\NodeStorageInterface;
@@ -60,6 +61,7 @@ final class PendingNameScreening implements DestructableInterface {
     private readonly LoggerInterface $logger,
     private readonly ?ModerationInformationInterface $moderationInformation = NULL,
     private readonly ?ReviewBeforePublish $reviewBeforePublish = NULL,
+    private readonly ?JurisdictionHierarchyResolverInterface $hierarchyResolver = NULL,
   ) {
     $this->creating = new \WeakMap();
   }
@@ -215,7 +217,17 @@ final class PendingNameScreening implements DestructableInterface {
     }
     $provider = SovereignPolicy::provider($config->get('pii_redaction.provider') ?: $config->get('default_provider') ?: 'ionos');
     $api_key = _markaspot_ai_resolve_provider_key($provider, $config->get('providers.' . $provider) ?? []);
-    return _markaspot_ai_detect_names_via_llm((string) $node->get('body')->value, $provider, $api_key, 'nid:' . $node->id());
+    $parts = [];
+    foreach (array_keys($node->getTranslationLanguages()) as $langcode) {
+      foreach ($node->getTranslation($langcode)->get('body') as $item) {
+        foreach ([(string) $item->value, (string) $item->summary] as $text) {
+          if (trim($text) !== '') {
+            $parts[] = $text;
+          }
+        }
+      }
+    }
+    return _markaspot_ai_detect_names_via_llm(implode("\n\n", $parts), $provider, $api_key, 'nid:' . $node->id());
   }
 
   /**
@@ -250,6 +262,7 @@ final class PendingNameScreening implements DestructableInterface {
     $changed = $result->names !== [] && $this->redactBody($node, $result->names, $original_retained);
     PiiScreeningHold::release($node);
     if ($publish && $node->isDefaultRevision() && $this->canAutoPublish($node)) {
+      $this->resetPublicationGroupCache($node);
       $held = $this->reviewBeforePublish?->isHeld($node) ?? FALSE;
       $this->moduleHandler->alter('markaspot_publisher_hold', $held, $node);
       if (!$held) {
@@ -263,6 +276,25 @@ final class PendingNameScreening implements DestructableInterface {
     if ($result->names !== []) {
       $this->redactSavedBodies($node, $result->names, $storage);
     }
+  }
+
+  /**
+   * Reloads jurisdictions and workspace roots on the next publication check.
+   */
+  private function resetPublicationGroupCache(NodeInterface $node): void {
+    $ids = $this->reviewBeforePublish?->jurisdictionIds($node)
+      ?? array_filter([_markaspot_ai_get_jurisdiction_id_for_node($node)]);
+    if ($ids === []) {
+      return;
+    }
+    $group_ids = $ids;
+    foreach ($ids as $id) {
+      $root_id = $this->hierarchyResolver?->getRootJurisdictionId($id);
+      if ($root_id !== NULL) {
+        $group_ids[] = $root_id;
+      }
+    }
+    $this->entityTypeManager->getStorage('group')->resetCache(array_values(array_unique($group_ids)));
   }
 
   /**

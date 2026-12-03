@@ -8,11 +8,12 @@ use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Attribute\ReorderHook;
 use Drupal\Core\Hook\Order\Order;
+use Drupal\markaspot_ai\Privacy\PiiScreeningHold;
 use Drupal\markaspot_ai\Service\PendingNameScreening;
 use Drupal\node\NodeInterface;
 
 /**
- * Records final creation intent for reports awaiting name screening.
+ * Enforces name-screening holds during report saves.
  */
 final class PiiScreeningHooks {
 
@@ -24,13 +25,29 @@ final class PiiScreeningHooks {
   ) {}
 
   /**
-   * Holds new reports after the other creation and moderation decisions.
+   * Holds new reports and keeps new translations of held reports unpublished.
    */
   #[Hook('entity_presave')]
   #[ReorderHook('entity_presave', self::class, 'entityPresave', Order::Last)]
   public function entityPresave(EntityInterface $entity): void {
-    if ($entity instanceof NodeInterface && $entity->isNew()) {
+    if (!$entity instanceof NodeInterface || $entity->bundle() !== 'service_request') {
+      return;
+    }
+    if ($entity->isNew()) {
       $this->screening->holdOnCreate($entity);
+      return;
+    }
+
+    $original = $entity->getOriginal();
+    if (!$original instanceof NodeInterface || !PiiScreeningHold::isHeld($entity)) {
+      return;
+    }
+    foreach (array_keys($entity->getTranslationLanguages()) as $langcode) {
+      if (!$original->hasTranslation($langcode)) {
+        $translation = $entity->getTranslation($langcode);
+        $translation->setUnpublished();
+        _markaspot_ai_set_unpublished_moderation_state($translation);
+      }
     }
   }
 

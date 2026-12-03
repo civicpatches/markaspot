@@ -122,6 +122,7 @@ services:
       - '@logger.channel.markaspot_ai'
       - '@?content_moderation.moderation_information'
       - '@?markaspot_nuxt.review_before_publish'
+      - '@?markaspot_group.hierarchy_resolver'
     tags:
       # Search API's post-request indexing must load the screened report.
       - { name: needs_destruction, priority: 100 }

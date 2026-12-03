@@ -311,8 +311,8 @@ function markaspot_ai_node_update(NodeInterface $node): void {
   if (PiiScreeningHold::isHeld($node)) {
     $original = $node->getOriginal();
     foreach ($node->getTranslationLanguages() as $langcode => $language) {
-      if (!$node->getTranslation($langcode)->isPublished()
-        || ($original instanceof NodeInterface && $original->hasTranslation($langcode) && $original->getTranslation($langcode)->isPublished())) {
+      if (!$original instanceof NodeInterface || !$original->hasTranslation($langcode)
+        || $original->getTranslation($langcode)->isPublished() || !$node->getTranslation($langcode)->isPublished()) {
         continue;
       }
       PiiScreeningHold::release($node);
