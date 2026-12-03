@@ -213,6 +213,14 @@ final class FeatureGateTest extends UnitTestCase {
     $container->set('datetime.time', $time);
     $container->set('markaspot_ai.embedding', $embedding);
     $container->set('markaspot_ai.token_tracking', $tokenTracking);
+    $container->set('markaspot_ai.pending_name_screening', new class {
+
+      /**
+       * This test has no pending reports.
+       */
+      public function retryPending(): void {}
+
+    });
     $container->set('logger.factory', $loggerFactory);
     \Drupal::setContainer($container);
 

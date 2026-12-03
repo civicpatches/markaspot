@@ -8,14 +8,11 @@ use Drupal\Core\KeyValueStore\KeyValueStoreInterface;
 use Drupal\node\NodeInterface;
 
 /**
- * Publication hold for reports whose personal-name screening failed.
+ * Publication hold for reports awaiting personal-name screening or review.
  *
- * When name detection is enabled but the screening service fails, the report
- * is saved unpublished and recorded here. Staff review the description and
- * publish it themselves; publishing releases the hold. Automatic publication
- * (markaspot_publisher) skips held reports in its candidates query and rechecks
- * the hold in its queue worker. A failed hold-store read is the exception:
- * core key/value returns "not held" on a database error.
+ * Pending reports stay unpublished until screening completes. On failure,
+ * staff review the description and publish it themselves. Automatic
+ * publication skips held reports in its candidates query and queue worker.
  *
  * Entries are keyed by node UUID because the hold is placed in presave,
  * before a new node has an ID; hook_node_insert() adds the ID.
@@ -26,6 +23,11 @@ final class PiiScreeningHold {
    * Key/value collection holding the active holds.
    */
   public const COLLECTION = 'markaspot_ai.pii_screening_hold';
+
+  /**
+   * Awaiting the first completed screening attempt.
+   */
+  public const PENDING = 'pending';
 
   /**
    * Records a hold for a report that is about to be saved.
@@ -39,14 +41,32 @@ final class PiiScreeningHold {
   }
 
   /**
-   * Adds the node ID to a hold placed before the first save.
+   * Records the pending screening and publication intent before insert.
    */
-  public static function bindId(NodeInterface $node): void {
-    $hold = self::store()->get($node->uuid());
-    if (is_array($hold) && empty($hold['nid'])) {
+  public static function placePending(NodeInterface $node, string $body_hash, bool $publish, bool $original_retained): void {
+    self::store()->set($node->uuid(), [
+      'nid' => NULL,
+      'reason' => self::PENDING,
+      'created' => \Drupal::time()->getCurrentTime(),
+      'body_hash' => $body_hash,
+      'publish' => $publish,
+      'original_retained' => $original_retained,
+    ]);
+  }
+
+  /**
+   * Binds a presave hold to the new ID and returns whether screening is due.
+   */
+  public static function bindId(NodeInterface $node): bool {
+    $hold = self::get($node);
+    if ($hold === NULL) {
+      return FALSE;
+    }
+    if ($hold['nid'] === NULL) {
       $hold['nid'] = (int) $node->id();
       self::store()->set($node->uuid(), $hold);
     }
+    return $hold['reason'] === self::PENDING;
   }
 
   /**
@@ -59,7 +79,7 @@ final class PiiScreeningHold {
   /**
    * Returns the hold record of a report, if any.
    *
-   * @return array{nid: int|null, reason: string, created: int}|null
+   * @return array{nid: int|null, reason: string, created: int, body_hash?: string, publish?: bool, original_retained?: bool}|null
    *   The hold record.
    */
   public static function get(NodeInterface $node): ?array {
@@ -84,6 +104,23 @@ final class PiiScreeningHold {
     $ids = [];
     foreach (self::store()->getAll() as $hold) {
       if (is_array($hold) && !empty($hold['nid'])) {
+        $ids[] = (int) $hold['nid'];
+      }
+    }
+    return $ids;
+  }
+
+  /**
+   * Returns IDs of pending reports whose hold predates the cutoff.
+   *
+   * @return int[]
+   *   Node IDs.
+   */
+  public static function pendingIdsBefore(int $cutoff): array {
+    $ids = [];
+    foreach (self::store()->getAll() as $hold) {
+      if (is_array($hold) && ($hold['reason'] ?? NULL) === self::PENDING
+        && !empty($hold['nid']) && $hold['created'] < $cutoff) {
         $ids[] = (int) $hold['nid'];
       }
     }

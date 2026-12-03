@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_ai\Kernel;
 
+use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Entity\EntityStorageException;
+use Drupal\Core\Field\Entity\BaseFieldOverride;
 use Drupal\Core\KeyValueStore\KeyValueDatabaseFactory;
+use Drupal\Core\Lock\DatabaseLockBackend;
 use Drupal\Core\Logger\LoggerChannelInterface;
 use Drupal\Core\Logger\RfcLoggerTrait;
 use Drupal\field\Entity\FieldConfig;
@@ -14,11 +17,14 @@ use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\language\Entity\ConfigurableLanguage;
 use Drupal\markaspot_ai\Privacy\NameScreeningResult;
 use Drupal\markaspot_ai\Privacy\PiiScreeningHold;
 use Drupal\markaspot_ai\Privacy\RetainedPiiOriginal;
 use Drupal\markaspot_ai\Service\AiClientService;
 use Drupal\markaspot_ai\Service\NlpClientService;
+use Drupal\markaspot_ai\Service\PendingNameScreening;
+use Drupal\markaspot_nuxt\Service\ReviewBeforePublish;
 use Drupal\markaspot_publisher\Plugin\QueueWorker\PublisherQueueWorker;
 use Drupal\node\Entity\Node;
 use Drupal\node\Entity\NodeType;
@@ -38,6 +44,7 @@ use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Psr\Log\LoggerInterface;
+use Symfony\Component\DependencyInjection\Reference;
 
 /**
  * A failed personal-name screening is never treated as a clean result.
@@ -60,7 +67,7 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     'system', 'user', 'field', 'node', 'text', 'filter', 'file', 'options',
     'entity', 'flexible_permissions', 'group',
     'entity_reference_revisions', 'paragraphs',
-    'workflows', 'content_moderation',
+    'workflows', 'content_moderation', 'language',
     'markaspot_ai', 'markaspot_ai_pii_test',
     'taxonomy', 'markaspot_publisher',
   ];
@@ -112,6 +119,15 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   /**
    * {@inheritdoc}
    */
+  public function register(ContainerBuilder $container): void {
+    parent::register($container);
+    $container->register('lock', DatabaseLockBackend::class)
+      ->addArgument(new Reference('database'));
+  }
+
+  /**
+   * {@inheritdoc}
+   */
   protected function setUp(): void {
     parent::setUp();
     $types = [
@@ -122,10 +138,11 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
       $this->installEntitySchema($type);
     }
     $this->installSchema('node', ['node_access']);
-    $this->installConfig(['system', 'user', 'field', 'node', 'filter', 'group']);
+    $this->installSchema('markaspot_ai', ['markaspot_ai_sentiment']);
+    $this->installConfig(['system', 'user', 'field', 'node', 'filter', 'group', 'language']);
 
     NodeType::create(['type' => 'service_request', 'name' => 'Service Request'])->save();
-    $this->addField('node', 'service_request', 'body', 'text_with_summary');
+    $this->addField('node', 'service_request', 'body', 'text_with_summary', [], [], TRUE);
     GroupType::create(['id' => 'jur', 'label' => 'Jurisdiction', 'creator_membership' => FALSE])->save();
     ParagraphsType::create(['id' => 'internal_remark', 'label' => 'Internal remark'])->save();
     $this->addField('paragraph', 'internal_remark', 'field_internal_remark_text', 'text_long');
@@ -206,6 +223,176 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   protected function tearDown(): void {
     putenv('MARKASPOT_AI_IONOS_KEY');
     parent::tearDown();
+  }
+
+  /**
+   * Creation saves regex-redacted text and records intent without screening.
+   */
+  public function testCreateQueuesScreeningWithoutCallingProvider(): void {
+    putenv('MARKASPOT_AI_IONOS_KEY=test-key');
+    $this->useProvider('ionos');
+    $body = self::PROBE . ', ' . self::NAME . ', ' . self::EMAIL . '.';
+    $node = $this->submit($body, FALSE);
+
+    $this->assertSame(0, $this->providerCalls);
+    $this->assertSame([], $this->nlpHistory);
+    $this->assertFalse($node->isPublished());
+    $hold = PiiScreeningHold::get($node);
+    $this->assertSame(PiiScreeningHold::PENDING, $hold['reason']);
+    $this->assertSame((int) $node->id(), $hold['nid']);
+    $this->assertTrue($hold['publish']);
+    $this->assertNotEmpty($hold['body_hash']);
+    $this->assertStringContainsString(self::NAME, (string) $node->get('body')->value);
+    $this->assertStringContainsString('[REDACTED email]', (string) $node->get('body')->value);
+    $this->assertCount(1, $node->get('field_internal_remark')->referencedEntities());
+    $this->assertSame(RetainedPiiOriginal::remarkText($body), $this->retainedOriginal($node)->get('field_internal_remark_text')->value);
+  }
+
+  /**
+   * Every translation is held and staff decide whether to publish.
+   */
+  public function testTranslatedReportStaysUnpublished(): void {
+    ConfigurableLanguage::createFromLangcode('de')->save();
+    $node = $this->newReport(self::PROBE . ', ' . self::NAME);
+    $node->addTranslation('de', [
+      'title' => 'Meldung',
+      'body' => ['value' => 'Meldung von ' . self::NAME, 'format' => 'plain_text'],
+      'status' => 1,
+    ]);
+    $node->save();
+    $this->assertFalse($node->isPublished());
+    $this->assertFalse($node->getTranslation('de')->isPublished());
+    $this->assertFalse(PiiScreeningHold::get($node)['publish']);
+    $this->assertSame([], $this->nlpHistory);
+    $this->assertCount(0, $node->get('field_internal_remark'));
+
+    $this->nlpHandler->append($this->healthy(), $this->redacted(['name: ' . self::NAME]));
+    $stored = $this->screen($node);
+    $this->assertFalse(PiiScreeningHold::isHeld($stored));
+    $this->assertFalse($stored->isPublished());
+    $this->assertFalse($stored->getTranslation('de')->isPublished());
+    $this->assertStringContainsString('[REDACTED name]', (string) $stored->getTranslation('de')->get('body')->value);
+  }
+
+  /**
+   * The tenant's unpublished default is preserved after a clean result.
+   */
+  public function testUnpublishedIntentStaysUnpublished(): void {
+    $definition = $this->container->get('entity_field.manager')->getBaseFieldDefinitions('node')['status'];
+    BaseFieldOverride::createFromBaseFieldDefinition($definition, 'service_request')->setDefaultValue(0)->save();
+    $node = Node::create([
+      'type' => 'service_request',
+      'title' => 'Report',
+      'body' => ['value' => self::PROBE, 'format' => 'plain_text'],
+      'field_jurisdiction' => $this->jurisdiction->id(),
+    ]);
+    $this->assertFalse($node->isPublished());
+    $node->save();
+    $this->assertFalse(PiiScreeningHold::get($node)['publish']);
+
+    $this->nlpHandler->append($this->healthy(), $this->redacted([]));
+    $stored = $this->screen($node);
+    $this->assertFalse(PiiScreeningHold::isHeld($stored));
+    $this->assertFalse($stored->isPublished());
+    $this->assertSame($node->getRevisionId(), $stored->getRevisionId());
+  }
+
+  /**
+   * Publication intent observes a decision made in entity presave.
+   */
+  public function testLateCreateDecisionControlsIntent(): void {
+    $this->container->get('state')->set('markaspot_ai_pii_test.unpublish_on_create', TRUE);
+    $node = $this->submit(self::PROBE, FALSE);
+    $this->assertFalse(PiiScreeningHold::get($node)['publish']);
+
+    $this->nlpHandler->append($this->healthy(), $this->redacted([]));
+    $stored = $this->screen($node);
+    $this->assertFalse(PiiScreeningHold::isHeld($stored));
+    $this->assertFalse($stored->isPublished());
+  }
+
+  /**
+   * A review hold or a publisher veto takes priority over publication intent.
+   */
+  public function testOtherPublicationHoldsKeepPriority(): void {
+    $review = $this->submit(self::PROBE . ' review.', FALSE);
+    $vetoed = $this->submit(self::PROBE . ' veto.', FALSE);
+    $this->assertTrue(PiiScreeningHold::get($review)['publish']);
+    $this->assertTrue(PiiScreeningHold::get($vetoed)['publish']);
+    $this->container->get('keyvalue')->get(ReviewBeforePublish::COLLECTION)->set((string) $review->id(), ['created' => 1]);
+    $this->container->get('state')->set('markaspot_ai_pii_test.publisher_veto', (int) $vetoed->id());
+
+    $this->nlpHandler->append($this->healthy(), $this->redacted([]), $this->healthy(), $this->redacted([]));
+    $review = $this->screen($review);
+    $this->assertFalse($review->isPublished());
+    $this->assertFalse(PiiScreeningHold::isHeld($review));
+    $this->assertTrue($this->container->get('markaspot_nuxt.review_before_publish')->isHeld($review));
+    $this->assertFalse(Node::load($vetoed->id())->isPublished());
+    $this->assertFalse(PiiScreeningHold::isHeld($vetoed));
+  }
+
+  /**
+   * Staff publication before screening releases the hold and preserves text.
+   */
+  public function testPublicationBeforeScreeningWins(): void {
+    $node = $this->submit(self::PROBE . ', ' . self::NAME, FALSE);
+    $node->setPublished()->save();
+    $stored = $this->screen($node);
+
+    $this->assertNotHeld($stored);
+    $this->assertSame($node->getRevisionId(), $stored->getRevisionId());
+    $this->assertSame($node->get('body')->value, $stored->get('body')->value);
+    $this->assertSame([], $this->nlpHistory);
+  }
+
+  /**
+   * A description changed before or during screening goes to staff review.
+   */
+  public function testEditedDescriptionIsNeverOverwritten(): void {
+    $before = $this->submit(self::PROBE . ', ' . self::NAME, FALSE);
+    $before->set('body', ['value' => 'Edited before screening.', 'format' => 'plain_text']);
+    $before->setNewRevision(TRUE);
+    $before->save();
+    $this->assertHeld($this->screen($before), NameScreeningResult::REASON_CHANGED);
+    $this->assertSame([], $this->nlpHistory);
+
+    $during = $this->submit(self::PROBE . ', ' . self::NAME, FALSE);
+    $this->nlpHandler->append($this->healthy(), function () use ($during): Response {
+      $this->assertFalse($this->container->get('database')->inTransaction());
+      $during->set('body', ['value' => 'Edited during screening.', 'format' => 'plain_text']);
+      $during->setNewRevision(TRUE);
+      $during->save();
+      return $this->redacted(['name: ' . self::NAME]);
+    });
+    $stored = $this->screen($during);
+    $this->assertHeld($stored, NameScreeningResult::REASON_CHANGED);
+    $this->assertSame('Edited during screening.', $stored->get('body')->value);
+  }
+
+  /**
+   * Cron recovers old holds, skipping new or already locked reports.
+   */
+  public function testCronRecoversOldPendingScreeningUnderLock(): void {
+    $node = $this->submit(self::PROBE . ', ' . self::NAME, FALSE);
+    markaspot_ai_cron();
+    $this->assertSame([], $this->nlpHistory);
+    $hold = PiiScreeningHold::get($node);
+    $hold['created'] -= 301;
+    $this->container->get('keyvalue')->get(PiiScreeningHold::COLLECTION)->set($node->uuid(), $hold);
+
+    $other = new DatabaseLockBackend($this->container->get('database'));
+    $key = PendingNameScreening::LOCK_PREFIX . $node->id();
+    $this->assertTrue($other->acquire($key));
+    markaspot_ai_cron();
+    $this->assertSame($hold, PiiScreeningHold::get($node));
+    $this->assertSame([], $this->nlpHistory);
+    $other->release($key);
+
+    $this->nlpHandler->append($this->healthy(), $this->redacted(['name: ' . self::NAME]));
+    markaspot_ai_cron();
+    $stored = $this->screen($node);
+    $this->assertNotHeld($stored);
+    $this->assertCount(2, $this->nlpHistory, 'Cron and destruct screened only once.');
   }
 
   /**
@@ -293,14 +480,29 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   public function testDetectedNamesAreRedacted(): void {
     $this->nlpHandler->append($this->healthy(), $this->redacted(['name: ' . self::NAME]));
 
-    $node = $this->submit(self::PROBE . ', reported by ' . self::NAME . '.');
+    $body = self::PROBE . ', reported by ' . self::NAME . '.';
+    $node = $this->submit($body, FALSE);
+    $creation_revision = (int) $node->getRevisionId();
+    // An unrelated edit may already have copied the body to another revision.
+    $node->setTitle('Edited title')->setNewRevision(TRUE);
+    $node->save();
+    $node = $this->screen($node);
 
     $this->assertNotHeld($node);
     $this->assertStringNotContainsString(self::NAME, (string) $node->get('body')->value);
     $this->assertStringContainsString('[REDACTED name]', (string) $node->get('body')->value);
+    $this->assertSame('Edited title', $node->label());
     $original = $this->retainedOriginal($node);
+    $this->assertCount(1, $node->get('field_internal_remark')->referencedEntities());
     $this->assertNotNull($original);
-    $this->assertStringContainsString(self::NAME, (string) $original->get('field_internal_remark_text')->value);
+    $this->assertSame(RetainedPiiOriginal::remarkText($body), $original->get('field_internal_remark_text')->value);
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $ids = array_keys($storage->getQuery()->allRevisions()->accessCheck(FALSE)
+      ->condition('nid', $node->id())->execute());
+    $this->assertContains($creation_revision, $ids);
+    foreach ($storage->loadMultipleRevisions($ids) as $revision) {
+      $this->assertStringNotContainsString(self::NAME, (string) $revision->get('body')->value);
+    }
   }
 
   /**
@@ -334,8 +536,8 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
 
     $this->assertSame(1, $this->providerCalls);
     $this->assertSame(1, $this->providerOptions['max_attempts']);
-    $this->assertSame(8, $this->providerOptions['timeout']);
-    $this->assertSame(3, $this->providerOptions['connect_timeout']);
+    $this->assertSame(15, $this->providerOptions['timeout']);
+    $this->assertSame(5, $this->providerOptions['connect_timeout']);
     $this->assertNotHeld($node);
   }
 
@@ -357,11 +559,11 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $this->assertCount(2, $this->nlpHistory);
     [$health, $redact] = $this->nlpHistory;
     $this->assertStringEndsWith('/health', $health['request']->getUri()->getPath());
-    $this->assertSame(2, $health['options']['timeout']);
-    $this->assertSame(2, $health['options']['connect_timeout']);
+    $this->assertSame(3, $health['options']['timeout']);
+    $this->assertSame(3, $health['options']['connect_timeout']);
     $this->assertStringEndsWith('/redact', $redact['request']->getUri()->getPath());
-    $this->assertSame(5, $redact['options']['timeout']);
-    $this->assertSame(5, $redact['options']['connect_timeout']);
+    $this->assertSame(30, $redact['options']['timeout']);
+    $this->assertSame(10, $redact['options']['connect_timeout']);
     $this->assertHeld($node, NameScreeningResult::REASON_REQUEST_FAILED);
   }
 
@@ -404,11 +606,16 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
    */
   public function testRemarksAreStoredWithTheReport(): void {
     $this->nlpHandler->append($this->healthy(), $this->redacted(['name: ' . self::NAME]));
-    $node = $this->submit(self::PROBE . ', ' . self::NAME . ', ' . self::EMAIL . '.');
+    $body = self::PROBE . ', ' . self::NAME . ', ' . self::EMAIL . '.';
+    $node = $this->submit($body, FALSE);
+    $retained_id = $this->retainedOriginal($node)->id();
+    $node = $this->screen($node);
 
     $this->assertSame(1, $this->paragraphCount());
     $original = $this->retainedOriginal($node);
     $this->assertNotNull($original);
+    $this->assertSame($retained_id, $original->id());
+    $this->assertSame(RetainedPiiOriginal::remarkText($body), $original->get('field_internal_remark_text')->value);
     $this->assertSame((string) $node->id(), (string) $original->get('parent_id')->value);
     $this->assertSame('node', $original->get('parent_type')->value);
     $this->assertSame('field_internal_remark', $original->get('parent_field_name')->value);
@@ -444,13 +651,11 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $nodes = $this->nodeCount();
     $holds = count(PiiScreeningHold::heldIds());
 
-    $this->container->get('state')->set('markaspot_ai_pii_test.fail_report_save', TRUE);
+    $this->container->get('state')->set('markaspot_ai_pii_test.fail_report_insert', TRUE);
 
-    $this->nlpHandler->append($this->healthy(), $this->redacted(['name: ' . self::NAME]));
-    $redacted = $this->newReport(self::PROBE . ', ' . self::NAME . '.');
+    $redacted = $this->newReport(self::PROBE . ', ' . self::EMAIL . '.');
     $this->assertSaveFails($redacted);
 
-    $this->nlpHandler->append(new Response(503));
     $held = $this->newReport(self::PROBE . ' held.');
     $this->assertSaveFails($held);
 
@@ -461,13 +666,14 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   }
 
   /**
-   * Provider usage stays booked when the report save fails afterwards.
-   *
-   * Name detection runs inside the report's save transaction; its tokens are
-   * consumed either way, so the booking must not roll back with the report.
+   * Provider usage stays booked when applying the screening result fails.
    */
-  public function testProviderUsageSurvivesFailedReportSave(): void {
+  public function testProviderUsageSurvivesFailedScreeningUpdate(): void {
     $this->installSchema('markaspot_ai', ['markaspot_ai_token_usage']);
+    $this->container->set('keyvalue', new KeyValueDatabaseFactory(
+      $this->container->get('serialization.phpserialize'),
+      $this->container->get('database'),
+    ));
     putenv('MARKASPOT_AI_IONOS_KEY=test-key');
     $this->useProvider('ionos');
     $GLOBALS['config']['markaspot_ai.settings']['token_tracking'] = ['enabled' => TRUE, 'daily_limit' => 0];
@@ -493,13 +699,14 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $this->assertNotHeld($this->submit(self::PROBE . ' warm-up.'), 'The provider screened it clean.');
     $this->assertSame(1, $this->usageRowCount());
 
-    $this->container->get('state')->set('markaspot_ai_pii_test.fail_report_save', TRUE);
+    $node = $this->submit(self::PROBE . ' that fails to update.', FALSE);
+    $this->container->get('state')->set('markaspot_ai_pii_test.fail_report_update', TRUE);
     $answers->append($answer());
-    $nodes = $this->nodeCount();
-    $this->assertSaveFails($this->newReport(self::PROBE . ' that fails to save.'));
+    $this->screen($node);
 
-    $this->assertSame($nodes, $this->nodeCount(), 'The report rolled back.');
-    $this->assertSame(2, $this->usageRowCount(), 'The provider usage of the failed save stays booked.');
+    $this->assertFalse(Node::load($node->id())->isPublished());
+    $this->assertSame(PiiScreeningHold::PENDING, PiiScreeningHold::get($node)['reason']);
+    $this->assertSame(2, $this->usageRowCount(), 'Provider usage persists after the result transaction rolls back.');
     $this->assertSame(90, $this->container->get('markaspot_ai.token_tracking')->getDailyUsage()['total_tokens']);
   }
 
@@ -522,31 +729,33 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $node = $this->newReport(self::PROBE . ' moderated.');
     $node->set('moderation_state', 'published');
     $node->save();
-    $node = Node::load($node->id());
+    $this->assertFalse(PiiScreeningHold::get($node)['publish']);
+    $this->assertSame('draft', $node->get('moderation_state')->value);
+    $node = $this->screen($node);
 
     $this->assertHeld($node, NameScreeningResult::REASON_UNAVAILABLE);
     $this->assertSame('draft', $node->get('moderation_state')->value);
 
-    // A screened moderated report keeps the requested state.
+    // Staff decide whether a moderated report may be published.
     $this->nlpHandler->append($this->healthy(), $this->redacted([]));
     $clean = $this->newReport(self::PROBE . ' moderated clean.');
     $clean->set('moderation_state', 'published');
     $clean->save();
-    $this->assertNotHeld(Node::load($clean->id()));
+    $clean = $this->screen($clean);
+    $this->assertFalse($clean->isPublished());
+    $this->assertFalse(PiiScreeningHold::isHeld($clean));
   }
 
   /**
    * Automatic publication skips held reports.
    */
   public function testPublisherSkipsHeldReports(): void {
-    $this->nlpHandler->append(new Response(503));
-    $held = $this->submit(self::PROBE . ' held.');
-
-    // An unpublished report that was screened normally.
-    $this->nlpHandler->append($this->healthy(), $this->redacted([]));
+    // Make an unheld candidate, then leave the other report pending.
     $waiting = $this->newReport(self::PROBE . ' waiting.');
     $waiting->setUnpublished();
+    $waiting->setSyncing(TRUE);
     $waiting->save();
+    $held = $this->submit(self::PROBE . ' held.', FALSE);
 
     // The same tagged entity query markaspot_publisher builds.
     $nids = array_map('intval', $this->container->get('entity_type.manager')->getStorage('node')->getQuery()
@@ -564,10 +773,9 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
    * A stale queue item preserves a screening hold until explicit release.
    */
   public function testWorkerPreservesScreeningHold(): void {
-    $this->nlpHandler->append(new Response(503));
-    $node = $this->submit(self::PROBE . ' held for screening.');
+    $node = $this->submit(self::PROBE . ' held for screening.', FALSE);
     $this->preparePublisherReport($node);
-    $this->assertHeld($node, NameScreeningResult::REASON_UNAVAILABLE);
+    $this->assertSame(PiiScreeningHold::PENDING, PiiScreeningHold::get($node)['reason']);
 
     $this->assertWorkerHonoursScreeningHold($node, ['nid' => $node->id()]);
   }
@@ -714,11 +922,18 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   /**
    * Submits a report through the real presave path.
    */
-  private function submit(string $body): NodeInterface {
+  private function submit(string $body, bool $screen = TRUE): NodeInterface {
     $node = $this->newReport($body);
     $node->save();
-    $this->container->get('entity_type.manager')->getStorage('node')->resetCache();
-    return Node::load($node->id());
+    return $screen ? $this->screen($node) : $node;
+  }
+
+  /**
+   * Runs the request's post-response work and reloads a report.
+   */
+  private function screen(NodeInterface $node): NodeInterface {
+    $this->container->get('markaspot_ai.pending_name_screening')->destruct();
+    return $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($node->id());
   }
 
   /**
@@ -843,7 +1058,7 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
   /**
    * Adds a field to a bundle.
    */
-  private function addField(string $entityType, string $bundle, string $name, string $type, array $storage = [], array $settings = []): void {
+  private function addField(string $entityType, string $bundle, string $name, string $type, array $storage = [], array $settings = [], bool $translatable = FALSE): void {
     FieldStorageConfig::create([
       'field_name' => $name,
       'entity_type' => $entityType,
@@ -855,6 +1070,7 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
       'bundle' => $bundle,
       'label' => $name,
       'settings' => $settings,
+      'translatable' => $translatable,
     ])->save();
   }
 

@@ -7,18 +7,44 @@
 
 declare(strict_types=1);
 
+use Drupal\Core\Entity\EntityInterface;
 use Drupal\node\NodeInterface;
 
 /**
- * Implements hook_node_presave().
- *
- * Runs after markaspot_ai_node_presave() (module order) and fails the report
- * save on demand, after markaspot_ai has saved its remarks.
+ * Implements hook_entity_presave().
  */
-function markaspot_ai_pii_test_node_presave(NodeInterface $node): void {
-  if (\Drupal::state()->get('markaspot_ai_pii_test.fail_report_save')) {
+function markaspot_ai_pii_test_entity_presave(EntityInterface $entity): void {
+  if ($entity instanceof NodeInterface && $entity->isNew()
+    && \Drupal::state()->get('markaspot_ai_pii_test.unpublish_on_create')) {
+    $entity->setUnpublished();
+  }
+}
+
+/**
+ * Implements hook_node_insert().
+ *
+ * Fails the insert after the pending hold and any remarks were saved.
+ */
+function markaspot_ai_pii_test_node_insert(NodeInterface $node): void {
+  if (\Drupal::state()->get('markaspot_ai_pii_test.fail_report_insert')) {
     throw new \RuntimeException('Forced report save failure.');
   }
+}
+
+/**
+ * Implements hook_node_presave().
+ */
+function markaspot_ai_pii_test_node_presave(NodeInterface $node): void {
+  if (!$node->isNew() && \Drupal::state()->get('markaspot_ai_pii_test.fail_report_update')) {
+    throw new \RuntimeException('Forced report save failure.');
+  }
+}
+
+/**
+ * Implements hook_markaspot_publisher_hold_alter().
+ */
+function markaspot_ai_pii_test_markaspot_publisher_hold_alter(bool &$held, NodeInterface $node): void {
+  $held = $held || (int) $node->id() === \Drupal::state()->get('markaspot_ai_pii_test.publisher_veto');
 }
 
 /**

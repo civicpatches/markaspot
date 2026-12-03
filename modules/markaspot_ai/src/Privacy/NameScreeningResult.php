@@ -17,22 +17,22 @@ final class NameScreeningResult {
   /**
    * LLM request timeout in seconds.
    */
-  public const LLM_TIMEOUT = 8;
+  public const LLM_TIMEOUT = 15;
 
   /**
    * LLM connection timeout in seconds.
    */
-  public const LLM_CONNECT_TIMEOUT = 3;
+  public const LLM_CONNECT_TIMEOUT = 5;
 
   /**
    * NLP health check timeout in seconds.
    */
-  public const NLP_HEALTH_TIMEOUT = 2;
+  public const NLP_HEALTH_TIMEOUT = 3;
 
   /**
    * NLP redaction request timeout in seconds.
    */
-  public const NLP_REDACT_TIMEOUT = 5;
+  public const NLP_REDACT_TIMEOUT = 30;
 
   /**
    * Screening ran and found no personal names.
@@ -63,6 +63,11 @@ final class NameScreeningResult {
    * The screening service answered with an unusable payload.
    */
   public const REASON_MALFORMED = 'malformed';
+
+  /**
+   * The report description changed while screening was pending.
+   */
+  public const REASON_CHANGED = 'changed_before_screening';
 
   /**
    * Constructs a result; use the named constructors.

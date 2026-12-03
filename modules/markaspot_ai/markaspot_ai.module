@@ -16,7 +16,10 @@ use Drupal\Core\Database\Query\AlterableInterface;
 use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\Sql\SqlContentEntityStorage;
+use Drupal\Core\Hook\Attribute\LegacyHook;
+use Drupal\Core\Hook\Attribute\LegacyModuleImplementsAlter;
 use Drupal\group\Entity\GroupInterface;
+use Drupal\markaspot_ai\Hook\PiiScreeningHooks;
 use Drupal\markaspot_ai\Privacy\NameScreeningResult;
 use Drupal\markaspot_ai\Privacy\PiiScreeningHold;
 use Drupal\markaspot_ai\Privacy\RetainedPiiOriginal;
@@ -27,20 +30,8 @@ use Drupal\paragraphs\ParagraphInterface;
 /**
  * Implements hook_node_presave().
  *
- * Detects and redacts PII (personally identifiable information) from
- * service request body text before saving. Uses a two-layer approach:
- * 1. Regex for obvious patterns (phone, email, IBAN).
- * 2. Optional LLM call for name detection.
- *
- * Synchronous name screening has a timeout budget of about 15 seconds.
- *
- * Original text is preserved in an internal remark paragraph.
- *
- * Only runs on new nodes. Once a service request has been saved the body
- * has already been persisted, delivered to notification subscribers,
- * rendered on the dashboard and exposed via the Open311 API — redacting
- * the text at that point would be cosmetic and would pointlessly block
- * every dashboard edit with a synchronous LLM call.
+ * Redacts email addresses, phone numbers and IBANs on new reports before save.
+ * Holds reports for post-response screening when name detection is enabled.
  */
 function markaspot_ai_node_presave(NodeInterface $node): void {
   // Guard: only service requests.
@@ -48,15 +39,12 @@ function markaspot_ai_node_presave(NodeInterface $node): void {
     return;
   }
 
-  // Guard: only run PII redaction on the initial insert. Edits, status
-  // updates and cron-driven changes do not need to re-process the body —
-  // and must not block on a synchronous LLM call.
+  // Edits, status updates and cron-driven changes skip intake redaction.
   if (!$node->isNew()) {
     return;
   }
 
-  // Guard: skip during config sync and migration imports. Those paths
-  // are not citizen submissions and should never trigger an LLM call.
+  // Config sync and migration imports skip intake redaction.
   if ($node->isSyncing()) {
     return;
   }
@@ -72,119 +60,62 @@ function markaspot_ai_node_presave(NodeInterface $node): void {
     return;
   }
 
-  // Guard: prevent infinite loops via static variable.
-  static $pii_processing = [];
-  $node_key = $node->isNew() ? 'new:' . spl_object_id($node) : 'nid:' . $node->id();
-  if (isset($pii_processing[$node_key])) {
-    return;
-  }
-
-  // Guard: body field must exist and have content.
   if (!$node->hasField('body') || $node->get('body')->isEmpty()) {
     return;
   }
-
-  $body_text = $node->get('body')->value;
+  $body_text = (string) $node->get('body')->value;
   if (empty(trim($body_text))) {
     return;
   }
 
-  // Layer 1: Regex-based PII detection.
+  // Paragraphs and holds created in presave roll back with a failed insert.
+  $node_key = 'new:' . spl_object_id($node);
   $redaction = _markaspot_ai_redact_pii_regex($body_text, $node_key);
-  $redacted_text = $redaction['text'];
-  $pii_found = $redaction['pii_found'];
-
-  // Layer 2: provider-based name detection (optional).
-  $screening = NULL;
-  if (_markaspot_ai_is_name_detection_enabled($config)) {
-    // Check API key before attempting network call.
-    // PII defaults to 'ionos' (EU/DE residency), unlike embeddings which
-    // default to 'openai'. The key is resolved here as a pre-flight check;
-    // AiClientService::chat() resolves its own key internally.
-    $provider = SovereignPolicy::provider($config->get('pii_redaction.provider') ?: $config->get('default_provider') ?: 'ionos');
-    $provider_config = $config->get('providers.' . $provider) ?? [];
-    $api_key = _markaspot_ai_resolve_provider_key($provider, $provider_config);
-
-    $screening = _markaspot_ai_detect_names_via_llm($redacted_text, $provider, $api_key, $node_key);
-    foreach ($screening->names as $name) {
-      $escaped = preg_quote($name, '/');
-      $result = preg_replace('/\b' . $escaped . '\b/u', '[REDACTED name]', $redacted_text, -1, $count);
-      if ($result !== NULL && $count > 0) {
-        $redacted_text = $result;
-        $pii_found = TRUE;
-      }
-    }
-  }
-
-  // Name detection is enabled but did not run: the text may still carry
-  // personal names, so it must not go public unreviewed. Hold the report
-  // unpublished for staff review (see PiiScreeningHold); regex redaction of
-  // the other patterns below still applies.
-  $hold = $screening !== NULL && $screening->isFailed();
-  if (!$pii_found && !$hold) {
-    return;
-  }
-
-  // Mark as processing to prevent re-entry.
-  $pii_processing[$node_key] = TRUE;
-
-  // Remarks are saved here, not left to entity_reference_revisions: field
-  // preSave() runs before hook_node_presave(), so an unsaved paragraph
-  // appended now would never be saved. SqlContentEntityStorage::save() opens
-  // the database transaction before presave, so these saves roll back with a
-  // failed report save and leave no orphaned paragraph holding the original
-  // text. ERR's postSave() then fills in the parent ID of the new report.
-  if ($pii_found) {
-    if ($node->hasField('field_internal_remark')) {
-      $paragraph = Paragraph::create([
-        'type' => 'internal_remark',
-        'langcode' => $node->language()->getId(),
-      ]);
-
-      $paragraph->set('field_internal_remark_text', [
-        'value' => RetainedPiiOriginal::remarkText($body_text),
-        'format' => 'plain_text',
-      ]);
-      // Staff may read the original; AI prompts never get it back.
-      RetainedPiiOriginal::mark($paragraph);
-
-      // Privacy / data-integrity policy (markaspot/markaspot-ui#344):
-      // The original, unredacted text is intentionally RETAINED here for
-      // legitimate staff review and abuse checking. Read access to the
-      // internal_remark paragraph is gated to staff roles only (the
-      // 'view own field_internal_remark' grant was revoked from the
-      // authenticated role in markaspot_update_11917).
-      //
-      // Authorship: only attribute the remark to a real, authenticated user.
-      // For anonymous reports there is no human author, so field_author is
-      // left empty rather than being falsely attributed to uid 1 (User 1 /
-      // site admin). See _markaspot_ai_internal_remark_author_uid().
-      $author_uid = _markaspot_ai_internal_remark_author_uid((int) \Drupal::currentUser()->id());
-      if ($author_uid !== NULL) {
-        $paragraph->set('field_author', ['target_id' => $author_uid]);
-      }
-      _markaspot_ai_attach_remark($node, $paragraph);
-    }
-    else {
-      \Drupal::logger('markaspot_ai')->warning('PII redacted from node @key but field_internal_remark missing. Original text not preserved.', [
-        '@key' => $node_key,
-      ]);
-    }
-
-    // Replace body with redacted text.
+  $original_retained = FALSE;
+  if ($redaction['pii_found']) {
+    $original_retained = _markaspot_ai_retain_original($node, $body_text, $node_key);
     $node->set('body', [
-      'value' => $redacted_text,
+      'value' => $redaction['text'],
       'format' => $node->get('body')->first()?->format ?? 'plain_text',
     ]);
-
     \Drupal::logger('markaspot_ai')->debug('PII redacted from service request @key.', [
       '@key' => $node_key,
     ]);
   }
 
-  if ($hold) {
-    _markaspot_ai_hold_unscreened_report($node, (string) $screening->reason, $node_key);
+  if (_markaspot_ai_is_name_detection_enabled($config)) {
+    \Drupal::service('markaspot_ai.pending_name_screening')->noteCreation($node, $original_retained);
   }
+}
+
+/**
+ * Retains a description original in a staff-only remark excluded from AI.
+ */
+function _markaspot_ai_retain_original(NodeInterface $node, string $body_text, string $node_key): bool {
+  if (!$node->hasField('field_internal_remark')) {
+    \Drupal::logger('markaspot_ai')->warning('PII redacted from node @key but field_internal_remark missing. Original text not preserved.', [
+      '@key' => $node_key,
+    ]);
+    return FALSE;
+  }
+
+  $paragraph = Paragraph::create([
+    'type' => 'internal_remark',
+    'langcode' => $node->language()->getId(),
+  ]);
+  $paragraph->set('field_internal_remark_text', [
+    'value' => RetainedPiiOriginal::remarkText($body_text),
+    'format' => 'plain_text',
+  ]);
+  RetainedPiiOriginal::mark($paragraph);
+
+  // Attribute the remark only to a real, authenticated author.
+  $author_uid = _markaspot_ai_internal_remark_author_uid((int) \Drupal::currentUser()->id());
+  if ($author_uid !== NULL) {
+    $paragraph->set('field_author', ['target_id' => $author_uid]);
+  }
+  _markaspot_ai_attach_remark($node, $paragraph);
+  return TRUE;
 }
 
 /**
@@ -195,8 +126,7 @@ function markaspot_ai_node_presave(NodeInterface $node): void {
  * report by hand releases the hold (markaspot_ai_node_update()).
  */
 function _markaspot_ai_hold_unscreened_report(NodeInterface $node, string $reason, string $node_key): void {
-  $node->setUnpublished();
-  _markaspot_ai_set_unpublished_moderation_state($node);
+  _markaspot_ai_unpublish_translations($node);
   $message = t('Automatic personal-name screening failed (@reason). The report was saved unpublished: check the description for personal names before publishing it.', [
     '@reason' => $reason,
   ], ['langcode' => $node->language()->getId()]);
@@ -223,7 +153,7 @@ function _markaspot_ai_hold_unscreened_report(NodeInterface $node, string $reaso
 }
 
 /**
- * Saves an internal remark and references it from a report in presave.
+ * Saves an internal remark and references it from a report.
  */
 function _markaspot_ai_attach_remark(NodeInterface $node, ParagraphInterface $paragraph): void {
   $paragraph->set('parent_type', $node->getEntityTypeId());
@@ -242,8 +172,7 @@ function _markaspot_ai_attach_remark(NodeInterface $node, ParagraphInterface $pa
  * Moves a moderated report to an unpublished moderation state.
  *
  * Content Moderation derives the published flag from the moderation state
- * in its generic entity presave, which runs after hook_node_presave(); a
- * held report must therefore also carry an unpublished state.
+ * on save, so a held report must also carry an unpublished state.
  */
 function _markaspot_ai_set_unpublished_moderation_state(NodeInterface $node): void {
   if (!$node->hasField('moderation_state') || !\Drupal::hasService('content_moderation.moderation_information')) {
@@ -262,16 +191,33 @@ function _markaspot_ai_set_unpublished_moderation_state(NodeInterface $node): vo
 }
 
 /**
- * Implements hook_entity_presave().
- *
- * Runs after every hook_node_presave() and after Content Moderation's own
- * entity presave (module order): whatever re-derived the published flag, a
- * new report held after a failed name screening stays unpublished.
+ * Unpublishes every translation of a held report.
  */
+function _markaspot_ai_unpublish_translations(NodeInterface $node): void {
+  foreach ($node->getTranslationLanguages() as $langcode => $language) {
+    $translation = $node->getTranslation($langcode);
+    $translation->setUnpublished();
+    _markaspot_ai_set_unpublished_moderation_state($translation);
+  }
+}
+
+/**
+ * Implements hook_entity_presave().
+ */
+#[LegacyHook]
 function markaspot_ai_entity_presave(EntityInterface $entity): void {
-  if ($entity instanceof NodeInterface && $entity->bundle() === 'service_request'
-    && $entity->isNew() && $entity->isPublished() && PiiScreeningHold::isHeld($entity)) {
-    $entity->setUnpublished();
+  \Drupal::service(PiiScreeningHooks::class)->entityPresave($entity);
+}
+
+/**
+ * Implements hook_module_implements_alter() for older core versions.
+ */
+#[LegacyModuleImplementsAlter]
+function markaspot_ai_module_implements_alter(array &$implementations, string $hook): void {
+  if ($hook === 'entity_presave' && isset($implementations['markaspot_ai'])) {
+    $implementation = $implementations['markaspot_ai'];
+    unset($implementations['markaspot_ai']);
+    $implementations['markaspot_ai'] = $implementation;
   }
 }
 
@@ -299,8 +245,8 @@ function markaspot_ai_node_insert(NodeInterface $node): void {
   }
 
   // A screening hold placed in presave learns the new node ID.
-  if (PiiScreeningHold::isHeld($node)) {
-    PiiScreeningHold::bindId($node);
+  if (PiiScreeningHold::bindId($node)) {
+    \Drupal::service('markaspot_ai.pending_name_screening')->noteInsert((int) $node->id());
   }
 
   // Only queue published nodes.
@@ -358,18 +304,23 @@ function markaspot_ai_node_update(NodeInterface $node): void {
     return;
   }
 
-  // Publishing a report held after a failed name screening is the staff
+  // Publishing a report held for name screening is the staff
   // review decision: release the hold. The publisher's queue-time hold hook
   // prevents this path for held reports, except when a failed hold-store read
   // returns "not held" on a database error.
-  if ($node->isPublished() && PiiScreeningHold::isHeld($node)) {
+  if (PiiScreeningHold::isHeld($node)) {
     $original = $node->getOriginal();
-    if ($original === NULL || !$original->isPublished()) {
+    foreach ($node->getTranslationLanguages() as $langcode => $language) {
+      if (!$node->getTranslation($langcode)->isPublished()
+        || ($original instanceof NodeInterface && $original->hasTranslation($langcode) && $original->getTranslation($langcode)->isPublished())) {
+        continue;
+      }
       PiiScreeningHold::release($node);
       \Drupal::logger('markaspot_ai')->notice('Screening hold on node @nid released by publication (uid @uid).', [
         '@nid' => $node->id(),
         '@uid' => \Drupal::currentUser()->id(),
       ]);
+      break;
     }
   }
 
@@ -779,10 +730,13 @@ function markaspot_ai_markaspot_publisher_hold_alter(bool &$held, NodeInterface 
  * Implements hook_cron().
  *
  * Performs periodic AI maintenance tasks:
+ * - Recovers interrupted personal-name screening.
  * - Backfills embeddings for nodes that don't have them.
  * - Cleans up old token usage records.
  */
 function markaspot_ai_cron(): void {
+  \Drupal::service('markaspot_ai.pending_name_screening')->retryPending();
+
   $config = \Drupal::config('markaspot_ai.settings');
   // Check configured provider's API key (ENV first, then config).
   $provider = $config->get('default_provider') ?: 'openai';
