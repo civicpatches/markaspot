@@ -1,0 +1,5 @@
+name: Request ID schema test
+type: module
+description: Provides an alternate node storage schema for update tests.
+package: Testing
+core_version_requirement: ^11

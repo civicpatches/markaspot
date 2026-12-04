@@ -13,6 +13,8 @@ use Drupal\Core\Entity\EntityTypeInterface;
 use Drupal\Core\Field\BaseFieldDefinition;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\Language\LanguageInterface;
+use Drupal\markaspot_request_id\RequestIdNodeStorageSchema;
+use Drupal\node\NodeStorageSchema;
 
 /**
  * Implements hook_help().
@@ -27,6 +29,15 @@ function markaspot_request_id_help($route_name, RouteMatchInterface $route_match
       return $output;
 
     default:
+  }
+}
+
+/**
+ * Implements hook_entity_type_alter().
+ */
+function markaspot_request_id_entity_type_alter(array &$entity_types): void {
+  if (isset($entity_types['node']) && $entity_types['node']->getHandlerClass('storage_schema') === NodeStorageSchema::class) {
+    $entity_types['node']->setHandlerClass('storage_schema', RequestIdNodeStorageSchema::class);
   }
 }
 

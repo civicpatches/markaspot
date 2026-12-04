@@ -5,7 +5,9 @@
  * Install, update and uninstall functions for markaspot_request_id module.
  */
 
+use Drupal\Core\Utility\UpdateException;
 use Drupal\eca\EventSubscriber\DynamicSubscriber;
+use Drupal\markaspot_request_id\RequestIdNodeStorageSchema;
 
 /**
  * Defines the markaspot_request_id table schema.
@@ -481,30 +483,59 @@ function _markaspot_request_id_expand_node_request_id_columns(array &$messages):
  *   The Drupal table name without braces.
  * @param string $field
  *   The column name.
+ * @param bool $require_nullable
+ *   Whether to return a length only for a nullable column.
  *
  * @return int|null
- *   The varchar length, or NULL when it cannot be detected portably.
+ *   The varchar length, or NULL if the column does not match or cannot be read.
  */
-function _markaspot_request_id_current_varchar_length(string $table, string $field): ?int {
+function _markaspot_request_id_current_varchar_length(string $table, string $field, bool $require_nullable = FALSE): ?int {
   $connection = \Drupal::database();
-  if ($connection->databaseType() !== 'mysql') {
+  $driver = $connection->databaseType();
+  $options = $connection->getConnectionOptions();
+  $schema = match ($driver) {
+    'mysql' => $options['database'],
+    'pgsql' => $options['schema'] ?? 'public',
+    'sqlite' => 'main',
+    default => NULL,
+  };
+  if ($schema === NULL) {
     return NULL;
   }
 
+  $table = $connection->getPrefix() . $table;
+  if (str_contains($table, '.')) {
+    [$schema, $table] = explode('.', $table, 2);
+  }
+  $arguments = [':schema' => $schema, ':table' => $table, ':field' => $field];
+
   try {
-    $length = $connection->query(
-      'SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table AND COLUMN_NAME = :field',
-      [
-        ':table' => $connection->prefixTables('{' . $table . '}'),
-        ':field' => $field,
-      ]
-    )->fetchField();
+    if ($driver === 'sqlite') {
+      $column = $connection->query(
+        'SELECT type, [notnull], pk FROM pragma_table_info(:table, :schema) WHERE name = :field',
+        $arguments,
+      )->fetchAssoc();
+      if (!$column || ($require_nullable && ($column['notnull'] || $column['pk']))) {
+        return NULL;
+      }
+      return preg_match('/^varchar\((\d+)\)$/i', $column['type'], $matches) ? (int) $matches[1] : NULL;
+    }
+
+    $arguments[':type'] = $driver === 'mysql' ? 'varchar' : 'character varying';
+    $column = $connection->query(
+      'SELECT character_maximum_length AS column_length, is_nullable AS nullable
+       FROM information_schema.columns
+       WHERE table_schema = :schema AND table_name = :table AND column_name = :field AND data_type = :type',
+      $arguments,
+    )->fetchAssoc();
+    if (!$column || $column['column_length'] === NULL || ($require_nullable && $column['nullable'] !== 'YES')) {
+      return NULL;
+    }
+    return (int) $column['column_length'];
   }
   catch (\Throwable) {
     return NULL;
   }
-
-  return $length === FALSE || $length === NULL ? NULL : (int) $length;
 }
 
 /**
@@ -685,4 +716,62 @@ function markaspot_request_id_update_11902(array &$sandbox): string {
     '@nodes' => $sandbox['renumbered'],
     '@groups' => $sandbox['repaired_groups'],
   ]);
+}
+
+/**
+ * Adds the managed index on the request ID field.
+ */
+function markaspot_request_id_update_11903(): string {
+  $start = hrtime(TRUE);
+  $entity_type_manager = \Drupal::entityTypeManager();
+  // The update kernel can still see definitions cached before the alter hook.
+  $entity_type_manager->clearCachedDefinitions();
+  if ($entity_type_manager->getDefinition('node')->getHandlerClass('storage_schema') !== RequestIdNodeStorageSchema::class) {
+    throw new UpdateException('Cannot add the request ID index because the node entity uses a different storage schema handler. The schema was not changed.');
+  }
+
+  $schema = \Drupal::database()->schema();
+  $tables = ['node_field_data', 'node_field_revision'];
+  foreach ($tables as $table) {
+    if (!$schema->tableExists($table) || !$schema->fieldExists($table, 'request_id') || _markaspot_request_id_current_varchar_length($table, 'request_id', TRUE) !== 64) {
+      throw new UpdateException("Cannot add the request ID index because $table.request_id could not be verified as nullable varchar(64). The schema was not changed.");
+    }
+  }
+
+  $schema_store = \Drupal::keyValue('entity.storage_schema.sql');
+  $schema_key = 'node.field_schema_data.request_id';
+  $stored_schema = $schema_store->get($schema_key, []);
+  $repaired_schema = $stored_schema;
+  foreach ($tables as $table) {
+    if (!isset($repaired_schema[$table]['fields']['request_id']['length'])) {
+      throw new UpdateException("Cannot add the request ID index because the stored field schema for $table.request_id is incomplete. The schema was not changed.");
+    }
+    $repaired_schema[$table]['fields']['request_id']['length'] = 64;
+  }
+
+  // SQL storage uses the installed entity definition for its schema handler.
+  $schema_repository = \Drupal::service('entity.last_installed_schema.repository');
+  $installed_node_type = $schema_repository->getLastInstalledDefinition('node');
+  if ($installed_node_type && $installed_node_type->getHandlerClass('storage_schema') !== RequestIdNodeStorageSchema::class) {
+    $installed_node_type->setHandlerClass('storage_schema', RequestIdNodeStorageSchema::class);
+    $schema_repository->setLastInstalledDefinition($installed_node_type);
+  }
+
+  $index_name = 'node_field__request_id';
+  if ($repaired_schema !== $stored_schema) {
+    // The earlier widening updated the columns and field definition but left
+    // the recorded SQL lengths at 32. Align them before Drupal adds the index.
+    $schema_store->set($schema_key, $repaired_schema);
+  }
+  elseif (($stored_schema['node_field_data']['indexes'][$index_name] ?? NULL) === ['request_id'] && $schema->indexExists('node_field_data', $index_name)) {
+    return 'The request ID index is already up to date.';
+  }
+
+  $definitions = \Drupal::service('entity_field.manager')->getFieldStorageDefinitions('node');
+  \Drupal::entityDefinitionUpdateManager()->updateFieldStorageDefinition($definitions['request_id']);
+  if (!$schema->indexExists('node_field_data', $index_name)) {
+    throw new UpdateException('The node_field__request_id index is missing from node_field_data after the field schema update.');
+  }
+
+  return sprintf('Updated the request ID index in %.2f ms.', (hrtime(TRUE) - $start) / 1_000_000);
 }

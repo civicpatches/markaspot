@@ -1,0 +1,17 @@
+<?php
+
+/**
+ * @file
+ * Provides an alternate node storage schema for update tests.
+ */
+
+use Drupal\Core\Entity\Sql\SqlContentEntityStorageSchema;
+
+/**
+ * Implements hook_entity_type_build().
+ */
+function request_id_schema_test_entity_type_build(array &$entity_types): void {
+  if (\Drupal::state()->get('request_id_schema_test.use_alternate_handler', FALSE)) {
+    $entity_types['node']->setHandlerClass('storage_schema', SqlContentEntityStorageSchema::class);
+  }
+}

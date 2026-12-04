@@ -467,6 +467,7 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     // Optimize query for common cases - direct ID lookup is fastest.
     if (isset($parameters['id'])) {
       self::applyRequestIdFilter($query, $parameters['id']);
+      $query->sort('nid', 'ASC');
       return $this->georeportProcessor->getResults($query, $this->currentUser, $parameters, $readScope);
     }
 

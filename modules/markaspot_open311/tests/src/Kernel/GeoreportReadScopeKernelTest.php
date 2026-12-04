@@ -4,12 +4,20 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_open311\Kernel;
 
+use Drupal\Core\Database\Database;
+use Drupal\Core\Flood\FloodInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
+use Drupal\markaspot_group\Service\JurisdictionScopeValidator;
+use Drupal\markaspot_group\Service\WorkspaceVisibilityInterface;
+use Drupal\markaspot_open311\Plugin\rest\resource\GeoreportRequestIndexResource;
 use Drupal\markaspot_open311\Service\GeoreportProcessorService;
+use Drupal\markaspot_open311\Service\SearchApiQueryService;
 use Drupal\markaspot_open311\Service\StatusClassifier;
+use Drupal\markaspot_validation\Service\BoundaryValidator;
 use Drupal\node\Entity\Node;
 use Drupal\taxonomy\Entity\Term;
 use Drupal\taxonomy\Entity\Vocabulary;
@@ -18,6 +26,7 @@ use Drupal\Tests\user\Traits\UserCreationTrait;
 use Drupal\user\RoleInterface;
 use Drupal\user\Entity\User;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpFoundation\Request;
 
 /**
  * Kernel coverage for Open311 read-scope response shaping.
@@ -47,6 +56,8 @@ final class GeoreportReadScopeKernelTest extends KernelTestBase {
     'filter',
     'text',
     'node',
+    'serialization',
+    'rest',
     'taxonomy',
     'markaspot_request_id',
   ];
@@ -139,6 +150,57 @@ final class GeoreportReadScopeKernelTest extends KernelTestBase {
     $output = json_encode($result, JSON_THROW_ON_ERROR);
     $this->assertStringNotContainsString('field_feedback', $output);
     $this->assertStringNotContainsString('Fictional private citizen feedback', $output);
+  }
+
+  /**
+   * ID lists use ascending node order regardless of request number order.
+   */
+  public function testRequestIdListUsesNodeOrder(): void {
+    $this->createServiceRequestNode('900');
+    $this->createServiceRequestNode('100');
+    $this->createServiceRequestNode('200');
+    $this->setCurrentUser(User::getAnonymousUser());
+    $request_stack = $this->container->get('request_stack');
+    $request_stack->push(Request::create('/georeport/v2/requests.json?id=200,900,100'));
+    $flood = $this->createStub(FloodInterface::class);
+    $flood->method('isAllowed')->willReturn(TRUE);
+    $resource = new GeoreportRequestIndexResource(
+      [],
+      'georeport_request_index',
+      [],
+      ['json'],
+      $this->container->get('logger.factory')->get('markaspot_open311'),
+      $this->container->get('current_user'),
+      $this->container->get('config.factory'),
+      $this->container->get('string_translation'),
+      $this->container->get('datetime.time'),
+      $request_stack,
+      $this->container->get('entity_type.manager'),
+      $this->createProcessor(FALSE),
+      $this->container->get('language_manager'),
+      $this->createStub(SearchApiQueryService::class),
+      $flood,
+      $this->createStub(JurisdictionHierarchyResolverInterface::class),
+      $this->createStub(WorkspaceVisibilityInterface::class),
+      $this->createStub(JurisdictionScopeValidator::class),
+      $this->createStub(BoundaryValidator::class),
+    );
+
+    try {
+      Database::startLog('request_id_list');
+      $result = $resource->get();
+    }
+    finally {
+      $queries = Database::getLog('request_id_list');
+      $request_stack->pop();
+    }
+
+    $this->assertSame(['900', '100', '200'], array_column($result, 'service_request_id'));
+    // The test must also catch a missing sort when the optimizer happens to
+    // return this fixture in node order.
+    $lookup = preg_grep('/\brequest_id["`]?\s+IN\s*\(/i', array_column($queries, 'query'));
+    $this->assertCount(1, $lookup);
+    $this->assertMatchesRegularExpression('/\bORDER BY [\w."`]*\bnid["`]? ASC\b/i', reset($lookup));
   }
 
   /**
@@ -243,13 +305,13 @@ final class GeoreportReadScopeKernelTest extends KernelTestBase {
   /**
    * Creates the service request node under test.
    */
-  private function createServiceRequestNode(): int {
+  private function createServiceRequestNode(string $request_id = 'REQ-476'): int {
     $node = Node::create([
       'type' => 'service_request',
       'title' => 'Scoped request',
       'status' => 1,
       'uid' => 1,
-      'request_id' => 'REQ-476',
+      'request_id' => $request_id,
       'field_category' => $this->categoryTid,
       'field_e_mail' => 'citizen@example.test',
       'field_first_name' => 'Ada',
