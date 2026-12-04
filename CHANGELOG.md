@@ -1,5 +1,19 @@
 # Changelog
 
+## [11.9.266](https://github.com/civicpatches/markaspot/compare/11.9.265...11.9.266) (2026-12-04)
+
+### Features
+
+* **health:** report API key accounts holding the group draft permission ([0fdd913](https://github.com/civicpatches/markaspot/commit/0fdd9135f4698f2c19729de07fcd641e39813761))
+* **health:** report permissions anonymous visitors hold beyond the expected set ([b7925e8](https://github.com/civicpatches/markaspot/commit/b7925e8c582e380edec1760e5b75a9d56c0289f1))
+* **markaspot_ai:** screen personal names after the response instead of during save ([fa54fe9](https://github.com/civicpatches/markaspot/commit/fa54fe917ad8e674d64feb485f86654657e536f3))
+
+### Bug Fixes
+
+* **markaspot_ai:** bound synchronous PII name screening to about 15 seconds ([b77a8fc](https://github.com/civicpatches/markaspot/commit/b77a8fcedbe672df3c98ba5a846a25774e6506a5))
+* **markaspot_ai:** retry transient provider errors during background name screening ([df8125b](https://github.com/civicpatches/markaspot/commit/df8125b1f35fdc5f56c2f0fd634446e21ecc3d35))
+* **markaspot_ai:** screen all translations and keep new translations of held reports unpublished ([e8cc4a5](https://github.com/civicpatches/markaspot/commit/e8cc4a5c1499b84307d8342c86923baf598947bd))
+
 ## [11.9.265](https://github.com/civicpatches/markaspot/compare/11.9.264...11.9.265) (2026-12-01)
 
 ### Bug Fixes
