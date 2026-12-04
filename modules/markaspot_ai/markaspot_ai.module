@@ -1195,7 +1195,7 @@ PROMPT;
         'temperature' => 0.1,
         'max_tokens' => 300,
         'provider' => $provider,
-        'max_attempts' => 1,
+        'max_attempts' => NameScreeningResult::LLM_MAX_ATTEMPTS,
         'timeout' => NameScreeningResult::LLM_TIMEOUT,
         'connect_timeout' => NameScreeningResult::LLM_CONNECT_TIMEOUT,
         // AiClientService books the usage under this operation.

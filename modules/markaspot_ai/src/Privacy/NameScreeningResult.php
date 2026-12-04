@@ -20,6 +20,11 @@ final class NameScreeningResult {
   public const LLM_TIMEOUT = 15;
 
   /**
+   * LLM attempts for transient provider errors (client backoff 10 s, 20 s).
+   */
+  public const LLM_MAX_ATTEMPTS = 3;
+
+  /**
    * LLM connection timeout in seconds.
    */
   public const LLM_CONNECT_TIMEOUT = 5;

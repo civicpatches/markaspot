@@ -133,7 +133,8 @@ final class PendingNameScreening implements DestructableInterface {
    */
   private function process(int $nid): void {
     $lock_name = self::LOCK_PREFIX . $nid;
-    // The primary and fallback calls together have a 48-second timeout.
+    // Up to three 15-second attempts with 10 s and 20 s backoff plus the
+    // fallback stay well inside the lock.
     // Allow time for database and hook work before the lock can expire.
     if (!$this->lock->acquire($lock_name, 300.0)) {
       return;

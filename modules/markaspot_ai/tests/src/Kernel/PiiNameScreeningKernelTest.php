@@ -646,7 +646,7 @@ final class PiiNameScreeningKernelTest extends KernelTestBase {
     $node = $this->submit(self::PROBE . '.');
 
     $this->assertSame(1, $this->providerCalls);
-    $this->assertSame(1, $this->providerOptions['max_attempts']);
+    $this->assertSame(NameScreeningResult::LLM_MAX_ATTEMPTS, $this->providerOptions['max_attempts']);
     $this->assertSame(15, $this->providerOptions['timeout']);
     $this->assertSame(5, $this->providerOptions['connect_timeout']);
     $this->assertNotHeld($node);
