@@ -1,5 +1,11 @@
 # Changelog
 
+## [11.9.267](https://github.com/civicpatches/markaspot/compare/11.9.266...11.9.267) (2026-12-05)
+
+### Performance
+
+* **request_id:** index the request number for access-filtered lookups ([e2e7d71](https://github.com/civicpatches/markaspot/commit/e2e7d713d268169a1858bc642086da7ba3926731))
+
 ## [11.9.266](https://github.com/civicpatches/markaspot/compare/11.9.265...11.9.266) (2026-12-04)
 
 ### Features
