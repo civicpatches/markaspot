@@ -120,7 +120,7 @@ class RequestIdGeneratorTest extends UnitTestCase {
   }
 
   /**
-   * The node base field is large enough for prefixed request IDs.
+   * Prefixed request IDs have matching base-field and upgrade definitions.
    */
   public function testRequestIdBaseFieldLengthIsExpanded(): void {
     $module = file_get_contents(dirname(__DIR__, 3) . '/markaspot_request_id.module');
@@ -130,12 +130,10 @@ class RequestIdGeneratorTest extends UnitTestCase {
     $install = file_get_contents(dirname(__DIR__, 3) . '/markaspot_request_id.install');
     $this->assertIsString($install);
     $this->assertStringContainsString("changeField(\$table, 'request_id'", $install);
-    $this->assertStringContainsString('CHARACTER_MAXIMUM_LENGTH', $install);
-    $this->assertStringContainsString('$current_length > 64', $install);
+    $this->assertStringContainsString("'length' => 64", $install);
     $this->assertStringContainsString('$seen === count($tables)', $install);
     $this->assertStringContainsString('expected storage columns are incomplete', $install);
     $this->assertStringContainsString('setLastInstalledFieldStorageDefinition', $install);
-    $this->assertStringNotContainsString('updateFieldStorageDefinition', $install);
     $storageUpdatePosition = strpos($install, '_markaspot_request_id_expand_node_request_id_columns($messages)');
     $groupGuardPosition = strpos($install, "moduleExists('group')");
     $this->assertNotFalse($storageUpdatePosition);
@@ -145,6 +143,20 @@ class RequestIdGeneratorTest extends UnitTestCase {
       $storageUpdatePosition,
       'The base-field schema update must not depend on group/jur availability.'
     );
+
+    // The kernel tests exercise column validation, schema repair and indexing.
+    $indexUpdate = strstr($install, 'function markaspot_request_id_update_11903(');
+    $this->assertIsString($indexUpdate);
+    $this->assertStringContainsString(
+      "_markaspot_request_id_current_varchar_length(\$table, 'request_id', TRUE) !== 64",
+      $indexUpdate
+    );
+    $this->assertStringContainsString(
+      "\$repaired_schema[\$table]['fields']['request_id']['length'] = 64",
+      $indexUpdate
+    );
+    $this->assertStringContainsString('$schema_store->set($schema_key, $repaired_schema)', $indexUpdate);
+    $this->assertStringContainsString("if (!\$schema->indexExists('node_field_data', \$index_name))", $indexUpdate);
   }
 
   /**
