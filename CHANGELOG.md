@@ -1,5 +1,15 @@
 # Changelog
 
+## [11.9.268](https://github.com/civicpatches/markaspot/compare/11.9.267...11.9.268) (2026-12-06)
+
+### Features
+
+* save audit notes with bulk responsibility changes ([c3c03ba](https://github.com/civicpatches/markaspot/commit/c3c03ba1b171010df39fda00a9d1544d3ae85818))
+
+### Bug Fixes
+
+* preserve moderator access to bulk reassignment ([af5ebd3](https://github.com/civicpatches/markaspot/commit/af5ebd3b68d223c92b7025f6c1d3a0dd61b51fe4))
+
 ## [11.9.267](https://github.com/civicpatches/markaspot/compare/11.9.266...11.9.267) (2026-12-05)
 
 ### Performance
