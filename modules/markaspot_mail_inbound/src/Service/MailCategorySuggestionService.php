@@ -11,6 +11,7 @@ use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Logger\LoggerChannelInterface;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_mail_inbound\Entity\InboundMail;
+use Drupal\markaspot_vision\Exception\ContentSafetyRefusalException;
 
 /**
  * AI-powered category suggestion for staged inbound mails.
@@ -290,6 +291,12 @@ class MailCategorySuggestionService {
       $this->logger->info('Vision suggestion done for mail @id: tid @tid.', [
         '@id' => $mailId,
         '@tid' => $tid,
+      ]);
+    }
+    catch (ContentSafetyRefusalException $e) {
+      $this->setStatus($mail, InboundMail::SUGGESTION_FAILED);
+      $this->logger->warning('Vision suggestion failed for mail @id: image refused by provider content safety filter.', [
+        '@id' => $mailId,
       ]);
     }
     catch (\Throwable $e) {

@@ -15,6 +15,7 @@ use Symfony\Component\HttpFoundation\Request;
 use Drupal\markaspot_fastmap\Service\TierConfigService;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Drupal\markaspot_vision\Exception\ContentSafetyRefusalException;
 use Drupal\markaspot_vision\Service\ImageProcessingService;
 use Drupal\markaspot_vision\Service\MediaAnalysisAccessGuard;
 use Drupal\markaspot_vision\Service\MediaTenantScopeResolver;
@@ -184,6 +185,8 @@ class ImageProcessingController extends ControllerBase {
     $event = $is_staff ? 'markaspot_vision.analyze_staff' : 'markaspot_vision.analyze';
     $budget_lock_name = NULL;
     $intake_locks = [];
+    $media_entities = [];
+    $jurisdictionId = NULL;
 
     // A zero limit is an explicit operational kill switch for this limiter.
     if ($rate_limit_max > 0) {
@@ -797,6 +800,18 @@ class ImageProcessingController extends ControllerBase {
       }
       return new JsonResponse($response_result);
 
+    }
+    catch (ContentSafetyRefusalException $e) {
+      $media_ids = array_keys($media_entities);
+      $this->logger->warning('Image analysis refused by provider content safety filter (media: @media_ids, jurisdiction: @jid): @reason', [
+        '@media_ids' => $media_ids ? implode(',', $media_ids) : 'none',
+        '@jid' => $jurisdictionId !== NULL ? (string) $jurisdictionId : 'none',
+        '@reason' => $e->getMessage(),
+      ]);
+      return new JsonResponse([
+        'status' => 'image_rejected',
+        'message' => 'Image could not be analyzed automatically.',
+      ], 422);
     }
     catch (\Exception $e) {
       $this->logger->error('Error in getAIResults: @message', ['@message' => $e->getMessage()]);

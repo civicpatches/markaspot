@@ -33,6 +33,45 @@ final class ProviderError {
   }
 
   /**
+   * Detects an explicit provider content-safety or content-policy refusal.
+   *
+   * Restricted to HTTP 400 and 422 rejections carrying explicit policy codes
+   * or refusal wording so outages, auth failures and parameter errors keep
+   * surfacing as server errors.
+   */
+  public static function isContentSafetyRefusal(array $decoded, int $status): bool {
+    if ($status !== 400 && $status !== 422) {
+      return FALSE;
+    }
+    $error = $decoded['error'] ?? NULL;
+    if (!is_array($error)) {
+      return FALSE;
+    }
+    $codes = [];
+    foreach ([$error['code'] ?? NULL, $error['innererror']['code'] ?? NULL] as $candidate) {
+      if (is_string($candidate) && $candidate !== '') {
+        $codes[] = strtolower($candidate);
+      }
+    }
+    $policyCodes = [
+      'content_policy_violation',
+      'content_filter',
+      'responsibleaipolicyviolation',
+    ];
+    if (array_intersect($codes, $policyCodes) !== []) {
+      return TRUE;
+    }
+    $message = $error['message'] ?? '';
+    if (!is_string($message) || $message === '') {
+      return FALSE;
+    }
+    return (bool) preg_match(
+      '/\b(?:safety\s+system|content\s+management\s+policy|content\s+filtering\s+policy|content\s+policy\s+violation)\b/i',
+      $message,
+    );
+  }
+
+  /**
    * Limits provider-derived text including any surrounding diagnostic prefix.
    */
   public static function message(string $body, int $status): string {

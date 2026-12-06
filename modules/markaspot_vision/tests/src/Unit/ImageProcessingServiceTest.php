@@ -22,6 +22,7 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\File\FileSystemInterface;
 use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\markaspot_ai\Service\NodeAnalysisService;
+use Drupal\markaspot_vision\Exception\ContentSafetyRefusalException;
 use Drupal\markaspot_vision\Service\ImageProcessingService;
 use Drupal\markaspot_ai\Service\AiClientService;
 use Drupal\markaspot_ai\Service\TokenTrackingService;
@@ -1251,6 +1252,146 @@ class ImageProcessingServiceTest extends UnitTestCase {
     $service = $this->createAnsweringService(new Response(403, [], '{"error":{"message":"denied"}}'), $sent);
 
     $this->assertNull($service->screenPrivacy(self::validImage(), 'image/jpeg'));
+  }
+
+  /**
+   * A provider content-safety refusal propagates without retries or error logs.
+   */
+  public function testProcessImagesRethrowsContentSafetyRefusalWithoutErrorLog(): void {
+    $tmp = tempnam(sys_get_temp_dir(), 'msv_refusal_');
+    file_put_contents($tmp, self::validImage());
+    $calls = 0;
+    try {
+      $style = $this->createMock(ImageStyleInterface::class);
+      $style->method('buildUri')->willReturn($tmp);
+      $imageStorage = $this->createMock(EntityStorageInterface::class);
+      $imageStorage->method('load')->with('ai_analysis')->willReturn($style);
+      $termStorage = $this->createMock(EntityStorageInterface::class);
+      $termStorage->method('loadByProperties')->willReturn([]);
+      $entities = $this->createMock(EntityTypeManagerInterface::class);
+      $entities->method('getStorage')->willReturnMap([
+        ['image_style', $imageStorage],
+        ['taxonomy_term', $termStorage],
+      ]);
+
+      $handler = function () use (&$calls) {
+        $calls++;
+        return new FulfilledPromise(new Response(400, [], json_encode([
+          'error' => [
+            'message' => 'Your input image may contain content that is not allowed by our content safety system',
+            'type' => 'invalid_request_error',
+          ],
+        ])));
+      };
+      $service = $this->createService([], $entities, new Client(['handler' => $handler]));
+      $this->logger->expects($this->never())->method('error');
+
+      $this->expectException(ContentSafetyRefusalException::class);
+      $this->expectExceptionCode(400);
+      $service->processImages([$tmp], 'en');
+    }
+    finally {
+      @unlink($tmp);
+      $this->assertSame(1, $calls);
+    }
+  }
+
+  /**
+   * An HTTP 200 content_filter finish reason also throws ContentSafetyRefusal.
+   */
+  public function testSendRequestWithRetryDetectsHttp200ContentFilter(): void {
+    $service = $this->createAnsweringService(new Response(200, [], json_encode([
+      'choices' => [['message' => ['content' => ''], 'finish_reason' => 'content_filter']],
+    ])), $sent);
+    $this->logger->expects($this->never())->method('error');
+
+    $this->expectException(ContentSafetyRefusalException::class);
+    $this->invokeMethod($service, 'sendRequestWithRetry', [
+      ['url' => 'https://api.openai.com/v1/chat/completions', 'headers' => [], 'model' => 'gpt-4o'],
+      ['messages' => []],
+    ]);
+  }
+
+  /**
+   * An HTTP 200 message.refusal throws without leaking model prose into logs.
+   */
+  public function testSendRequestWithRetryDetectsHttp200MessageRefusal(): void {
+    $service = $this->createAnsweringService(new Response(200, [], json_encode([
+      'choices' => [[
+        'message' => [
+          'content' => '',
+          'refusal' => 'I cannot analyze this photo showing a private citizen face.',
+        ],
+        'finish_reason' => 'stop',
+      ]],
+    ])), $sent);
+    $this->logger->expects($this->never())->method('error');
+
+    try {
+      $this->invokeMethod($service, 'sendRequestWithRetry', [
+        ['url' => 'https://api.openai.com/v1/chat/completions', 'headers' => [], 'model' => 'gpt-4o'],
+        ['messages' => []],
+      ]);
+      $this->fail('Expected ContentSafetyRefusalException.');
+    }
+    catch (ContentSafetyRefusalException $e) {
+      $this->assertSame(422, $e->getCode());
+      $this->assertSame('Vision model refused image analysis.', $e->getMessage());
+      $this->assertStringNotContainsString('private citizen face', $e->getMessage());
+    }
+  }
+
+  /**
+   * Content-safety refusal takes precedence over 400 parameter adaptation.
+   */
+  public function testSendRequestWithRetryRefusesBeforeParameterAdaptation(): void {
+    $calls = 0;
+    $handler = static function (RequestInterface $request) use (&$calls): FulfilledPromise {
+      $calls++;
+      return new FulfilledPromise(new Response(400, [], json_encode([
+        'error' => [
+          'code' => 'content_policy_violation',
+          'param' => 'max_tokens',
+          'message' => 'Unsupported parameter: max_tokens and content policy violation.',
+        ],
+      ])));
+    };
+    $service = $this->createService([], NULL, new Client(['handler' => $handler]));
+    $this->logger->expects($this->never())->method('error');
+
+    try {
+      $this->invokeMethod($service, 'sendRequestWithRetry', [
+        ['url' => 'https://api.openai.com/v1/chat/completions', 'headers' => [], 'model' => 'gpt-4o'],
+        ['messages' => [], 'max_tokens' => 500],
+      ]);
+      $this->fail('Expected ContentSafetyRefusalException.');
+    }
+    catch (ContentSafetyRefusalException $e) {
+      $this->assertSame(400, $e->getCode());
+      $this->assertSame(1, $calls);
+    }
+  }
+
+  /**
+   * Privacy re-check logs warning with media ID and fails closed on refusal.
+   */
+  public function testScreenPrivacyLogsWarningOnContentSafetyRefusal(): void {
+    $service = $this->createAnsweringService(new Response(400, [], json_encode([
+      'error' => [
+        'code' => 'content_policy_violation',
+        'message' => 'Your input image may contain content that is not allowed by our content safety system',
+      ],
+    ])), $sent);
+    $this->logger->expects($this->never())->method('error');
+    $this->logger->expects($this->once())
+      ->method('warning')
+      ->with(
+        $this->stringContains('media: @mid'),
+        $this->callback(static fn (array $ctx): bool => ($ctx['@mid'] ?? '') === '42'
+          && !str_contains($ctx['@reason'] ?? '', 'Your input image')),
+      );
+
+    $this->assertNull($service->screenPrivacy(self::validImage(), 'image/jpeg', [], 42));
   }
 
 }

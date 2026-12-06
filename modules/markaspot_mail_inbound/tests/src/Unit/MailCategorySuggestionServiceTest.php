@@ -21,6 +21,7 @@ use Drupal\markaspot_mail_inbound\Service\InboundMailPromoter;
 use Drupal\markaspot_mail_inbound\Service\MailCategorySuggestionService;
 use Drupal\markaspot_mail_inbound\Service\PromotableCategoryRepository;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Drupal\markaspot_vision\Exception\ContentSafetyRefusalException;
 use Drupal\node\NodeInterface;
 use Drupal\taxonomy\TermInterface;
 use Drupal\Tests\UnitTestCase;
@@ -382,6 +383,44 @@ class MailCategorySuggestionServiceTest extends UnitTestCase {
     $svc->suggest($mail);
 
     $this->assertTrue($visionMock->called);
+  }
+
+  /**
+   * Vision path: content-safety refusal logs warning (not error) -> failed.
+   *
+   * @covers ::suggestVision
+   */
+  public function testVisionContentSafetyRefusalLogsWarningAndMarksFailed(): void {
+    $visionMock = new class {
+
+      /**
+       * Throws a content-safety refusal exception.
+       */
+      public function processImages(array $uris, ?string $lang, ?int $jur): ?array {
+        throw new ContentSafetyRefusalException('Provider content-safety policy refusal (HTTP 400).', 400);
+      }
+
+    };
+
+    $logger = $this->createMock(LoggerChannelInterface::class);
+    $logger->expects($this->once())
+      ->method('warning')
+      ->with(
+        'Vision suggestion failed for mail @id: image refused by provider content safety filter.',
+        ['@id' => 99],
+      );
+    $logger->expects($this->never())->method('error');
+
+    $svc = $this->service(vision: $visionMock, categories: [], logger: $logger);
+    $svc->overrideAttachmentUris = ['public://test.jpg'];
+
+    $mail = $this->mail(jurId: 1, attachmentIds: [10]);
+    $mail->expects($this->once())
+      ->method('setSuggestionStatus')
+      ->with(InboundMail::SUGGESTION_FAILED);
+    $mail->expects($this->never())->method('setSuggestedCategoryTid');
+
+    $svc->suggest($mail);
   }
 
   /**

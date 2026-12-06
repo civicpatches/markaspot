@@ -15,6 +15,7 @@ use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\file\FileInterface;
 use Drupal\file\FileUsage\FileUsageInterface;
 use Drupal\markaspot_group\Trait\JurisdictionIdResolverTrait;
+use Drupal\markaspot_vision\Exception\ContentSafetyRefusalException;
 use Drupal\markaspot_vision\Utility\UploadFileUsage;
 use Drupal\media\MediaInterface;
 use GuzzleHttp\ClientInterface;
@@ -107,6 +108,9 @@ class ImageProcessingService {
    *
    * @return array|null
    *   The normal vision result.
+   *
+   * @throws \Drupal\markaspot_vision\Exception\ContentSafetyRefusalException
+   *   When the vision provider refuses the image for content-safety reasons.
    */
   public function processScreenedImages(array $screenedUris, ?string $langcode = NULL, ?int $jurisdictionId = NULL, ?array $fileUris = NULL, ?int $mediaId = NULL, bool $retryTransient = TRUE): ?array {
     $this->screenedUris = $screenedUris;
@@ -632,6 +636,9 @@ class ImageProcessingService {
    *
    * @return array|null
    *   The AI processing result or NULL on failure.
+   *
+   * @throws \Drupal\markaspot_vision\Exception\ContentSafetyRefusalException
+   *   When the vision provider refuses the image for content-safety reasons.
    */
   public function processImages(array $file_uris, ?string $langcode = NULL, ?int $jurisdictionId = NULL, ?int $mediaId = NULL): ?array {
     $previousOptions = $this->accountingOptions;
@@ -855,6 +862,9 @@ class ImageProcessingService {
       ];
 
     }
+    catch (ContentSafetyRefusalException $e) {
+      throw $e;
+    }
     catch (\Exception $e) {
       $this->logger->error('Error processing image set: @message', ['@message' => mb_substr($e->getMessage(), 0, 300)]);
       return NULL;
@@ -942,6 +952,13 @@ class ImageProcessingService {
         'privacy_flag' => $result['privacy_flag'] || !empty($issues),
         'privacy_issues' => $issues,
       ];
+    }
+    catch (ContentSafetyRefusalException $e) {
+      $this->logger->warning('Privacy re-check after an escalated blur was refused by the provider content filter (media: @mid): @reason', [
+        '@mid' => $mediaId !== NULL ? (string) $mediaId : 'unknown',
+        '@reason' => $e->getMessage(),
+      ]);
+      return NULL;
     }
     catch (\Exception $e) {
       $this->logger->error('Privacy re-check after an escalated blur failed: @message', ['@message' => mb_substr($e->getMessage(), 0, 300)]);
@@ -1164,6 +1181,9 @@ class ImageProcessingService {
           });
           $this->aiClient->accountChatResponse($provider, $model, $this->accountingOptions + ['operation' => 'vision'], $decoded, $request_payload);
         }
+        if ($status !== 200 && is_array($decoded) && ProviderError::isContentSafetyRefusal($decoded, $status)) {
+          throw new ContentSafetyRefusalException(sprintf('Provider content-safety policy refusal (HTTP %d).', $status), $status);
+        }
         if ($status === 400 && !$adapted && $this->adaptRejectedParameter($request_payload, (array) json_decode($body, TRUE), $api_config)) {
           $adapted = TRUE;
           $attempt--;
@@ -1173,8 +1193,19 @@ class ImageProcessingService {
           throw new \RuntimeException(ProviderError::message($body, $status), $status);
         }
         $decoded = json_decode($body, TRUE, 512, JSON_THROW_ON_ERROR);
-        $content = $decoded['choices'][0]['message']['content'] ?? '';
-        if ((!is_string($content) || trim($content) === '') && ($decoded['choices'][0]['finish_reason'] ?? '') === 'length') {
+        $message = $decoded['choices'][0]['message'] ?? [];
+        $content = is_array($message) ? ($message['content'] ?? '') : '';
+        $finish_reason = $decoded['choices'][0]['finish_reason'] ?? '';
+        $refusal = is_array($message) && is_string($message['refusal'] ?? NULL) ? trim($message['refusal']) : '';
+        if ((!is_string($content) || trim($content) === '') && ($finish_reason === 'content_filter' || $refusal !== '')) {
+          throw new ContentSafetyRefusalException(
+            $finish_reason === 'content_filter'
+              ? 'Vision response blocked by content filter.'
+              : 'Vision model refused image analysis.',
+            422,
+          );
+        }
+        if ((!is_string($content) || trim($content) === '') && $finish_reason === 'length') {
           $this->logger->error('Vision token budget exhausted; increase markaspot_vision.settings.max_tokens.');
           throw new \RuntimeException('Vision token budget exhausted; increase markaspot_vision.settings.max_tokens.');
         }
@@ -1194,6 +1225,9 @@ class ImageProcessingService {
         return $decoded;
       }
       catch (\Exception $e) {
+        if ($e instanceof ContentSafetyRefusalException) {
+          throw $e;
+        }
         // Parameter repairs never consume or reset the transient retry budget.
         $code = $e->getCode();
         $retryable = $code === 429 || ($code >= 500 && $code <= 599) || $e instanceof TransferException;

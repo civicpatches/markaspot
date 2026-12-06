@@ -29,6 +29,7 @@ use Drupal\Core\Session\AccountProxyInterface;
 use Drupal\Core\Site\Settings;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
 use Drupal\markaspot_vision\Controller\ImageProcessingController;
+use Drupal\markaspot_vision\Exception\ContentSafetyRefusalException;
 use Drupal\markaspot_vision\Service\ImageProcessingService;
 use Drupal\markaspot_vision\Service\MediaAnalysisAccessGuard;
 use Drupal\markaspot_vision\Service\MediaTenantScope;
@@ -2512,6 +2513,76 @@ class ImageProcessingControllerTest extends UnitTestCase {
     $this->controller->getAIResults($this->createJsonRequest(['media_ids' => ['uuid-1']]));
 
     $this->assertSame(['retain', 'overwrite'], $calls);
+  }
+
+  /**
+   * Content-safety refusals answer 422 image_rejected and log once at warning.
+   */
+  public function testContentSafetyRefusalReturns422AndLogsWarningOnce(): void {
+    $this->flood->method('isAllowed')->willReturn(TRUE);
+    $media = $this->createMockMedia(1);
+    $media->expects($this->never())->method('setPublished');
+    $media->expects($this->never())->method('save');
+    $this->mediaStorage->method('loadByProperties')->willReturn([1 => $media]);
+    $this->imageProcessingService->method('processImages')->willThrowException(
+      new ContentSafetyRefusalException('Provider content-safety policy refusal (HTTP 400).', 400),
+    );
+    $this->logger->expects($this->once())
+      ->method('warning')
+      ->with(
+        'Image analysis refused by provider content safety filter (media: @media_ids, jurisdiction: @jid): @reason',
+        $this->callback(static fn (array $ctx): bool => ($ctx['@media_ids'] ?? '') === '1'
+          && array_key_exists('@jid', $ctx)
+          && ($ctx['@reason'] ?? '') === 'Provider content-safety policy refusal (HTTP 400).'),
+      );
+    $this->logger->expects($this->never())->method('error');
+
+    $response = $this->controller->getAIResults($this->createJsonRequest(['media_ids' => ['uuid-1']]));
+
+    $this->assertSame(422, $response->getStatusCode());
+    $this->assertSame([
+      'status' => 'image_rejected',
+      'message' => 'Image could not be analyzed automatically.',
+    ], json_decode($response->getContent(), TRUE));
+  }
+
+  /**
+   * Content-safety refusals still release acquired intake locks cleanly.
+   */
+  public function testContentSafetyRefusalReleasesIntakeLock(): void {
+    $this->flood->method('isAllowed')->willReturn(TRUE);
+    $media = $this->createMockMedia(1);
+    $this->mediaStorage->method('loadByProperties')->willReturn([1 => $media]);
+    $this->mediaStorage->method('loadUnchanged')->with(1)->willReturn($media);
+    $store = new KeyValueMemoryFactory();
+    $store->get(MediaIntakeScreening::STORE)->set(1, ['status' => 'pending']);
+    (new \ReflectionProperty($this->controller, 'keyValueFactory'))->setValue($this->controller, $store);
+    $lock = $this->createMock(LockBackendInterface::class);
+    $lock->expects($this->once())->method('acquire')->with('markaspot_media_intake:1', 900)->willReturn(TRUE);
+    $lock->expects($this->once())->method('release')->with('markaspot_media_intake:1');
+    (new \ReflectionProperty($this->controller, 'operationLock'))->setValue($this->controller, $lock);
+    $this->imageProcessingService->method('processImages')->willThrowException(
+      new ContentSafetyRefusalException('Provider content-safety policy refusal (HTTP 400).', 400),
+    );
+
+    $response = $this->controller->getAIResults($this->createJsonRequest(['media_ids' => ['uuid-1']]));
+
+    $this->assertSame(422, $response->getStatusCode());
+  }
+
+  /**
+   * Non-refusal provider failures continue returning 500 and logging error.
+   */
+  public function testProviderFailureStillReturns500AndLogsError(): void {
+    $this->flood->method('isAllowed')->willReturn(TRUE);
+    $media = $this->createMockMedia(1);
+    $this->mediaStorage->method('loadByProperties')->willReturn([1 => $media]);
+    $this->imageProcessingService->method('processImages')->willReturn(NULL);
+    $this->logger->expects($this->once())->method('error');
+
+    $response = $this->controller->getAIResults($this->createJsonRequest(['media_ids' => ['uuid-1']]));
+
+    $this->assertSame(500, $response->getStatusCode());
   }
 
 }
