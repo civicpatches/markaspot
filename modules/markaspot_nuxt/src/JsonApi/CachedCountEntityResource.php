@@ -18,9 +18,13 @@ use Drupal\jsonapi\Query\OffsetPage;
 use Drupal\jsonapi\Query\Filter;
 use Drupal\jsonapi\Query\Sort;
 use Drupal\jsonapi\ResourceType\ResourceType;
+use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_request_index\RequestIndexReader;
 use Drupal\node\NodeInterface;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
 /**
  * Performance-optimised JSON:API collection handler for service_request.
@@ -91,6 +95,135 @@ final class CachedCountEntityResource extends EntityResource {
         \Drupal::service('markaspot_dashboard.staff_intake_context')->clear($request);
       }
     }
+  }
+
+  /**
+   * Attaches the required internal remark to a bulk organisation change.
+   *
+   * Core still authorizes, validates and saves the complete resource update.
+   * Single-report responsibility actions use their existing dedicated routes.
+   */
+  public function patchIndividual(ResourceType $resource_type, EntityInterface $entity, Request $request) {
+    if ($entity instanceof NodeInterface && $entity->bundle() === 'service_request'
+      && $entity->hasField('field_organisation') && $entity->hasField('field_jurisdiction')) {
+      $body = json_decode($request->getContent(), TRUE);
+      $relationships = $body['data']['relationships'] ?? [];
+      $organisation_field = $resource_type->getPublicName('field_organisation');
+      if (is_array($relationships) && array_key_exists($organisation_field, $relationships)
+        && $entity->get('field_organisation')->access('edit', $this->user)
+        && $this->requiresBulkAssignmentNote($resource_type, $entity, $relationships)) {
+        return $this->patchOrganisationWithNote($resource_type, $entity, $request, $body, $organisation_field);
+      }
+    }
+    return parent::patchIndividual($resource_type, $entity, $request);
+  }
+
+  /**
+   * Checks both tenant policies if the jurisdiction changes.
+   */
+  private function requiresBulkAssignmentNote(ResourceType $resource_type, NodeInterface $node, array $relationships): bool {
+    // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (Core controller constructor remains compatible)
+    $resolver = \Drupal::service('markaspot_nuxt.feature_scope_resolver');
+    $jurisdiction = $node->get('field_jurisdiction')->entity;
+    if ($jurisdiction instanceof GroupInterface
+      && $resolver->isEnabledEffective('bulkAssignmentNoteRequired', $jurisdiction, FALSE)) {
+      return TRUE;
+    }
+
+    $field = $resource_type->getPublicName('field_jurisdiction');
+    $target = $relationships[$field]['data'] ?? NULL;
+    if (!is_array($target) || !$node->get('field_jurisdiction')->access('edit', $this->user)) {
+      return FALSE;
+    }
+    $ids = array_filter(array_column(isset($target['id']) ? [$target] : $target, 'id'), 'is_string');
+    if ($ids === []) {
+      return FALSE;
+    }
+    foreach ($this->entityTypeManager->getStorage('group')->loadByProperties(['uuid' => $ids, 'type' => 'jur']) as $new_jurisdiction) {
+      if ($new_jurisdiction instanceof GroupInterface
+        && $new_jurisdiction->access('view', $this->user)
+        && $resolver->isEnabledEffective('bulkAssignmentNoteRequired', $new_jurisdiction, FALSE)) {
+        return TRUE;
+      }
+    }
+    return FALSE;
+  }
+
+  /**
+   * Serializes note-aware resource updates and stages the note for Core's save.
+   */
+  private function patchOrganisationWithNote(ResourceType $resource_type, NodeInterface $node, Request $request, array $body, string $organisation_field) {
+    // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (Core controller constructor remains compatible)
+    $lock_backend = \Drupal::lock();
+    $lock = 'markaspot_nuxt:bulk-responsibility:' . $node->id();
+    if (!$lock_backend->acquire($lock)) {
+      throw new ConflictHttpException('This responsibility is currently being updated. Please retry.');
+    }
+
+    try {
+      $fresh = $this->entityTypeManager->getStorage('node')->loadUnchanged($node->id());
+      $langcode = $node->language()->getId();
+      if (!$fresh instanceof NodeInterface || !$fresh->hasTranslation($langcode)) {
+        throw new ConflictHttpException('The report has changed. Please retry.');
+      }
+      $fresh = $fresh->getTranslation($langcode);
+      if ($fresh->getRevisionId() !== $node->getRevisionId()
+        || $fresh->get('field_organisation')->getValue() !== $node->get('field_organisation')->getValue()) {
+        throw new ConflictHttpException('The report has changed. Please retry.');
+      }
+
+      $relationships = $body['data']['relationships'];
+      if ($this->changesOrganisation($fresh, $relationships[$organisation_field]['data'] ?? NULL)) {
+        $note = $body['meta']['bulk_assignment_note'] ?? NULL;
+        if (!is_string($note) || trim($note) === '' || mb_strlen(trim($note)) > 2000) {
+          throw new UnprocessableEntityHttpException('A note of 1 to 2000 characters is required for bulk reassignment.');
+        }
+        if (!$fresh->hasField('field_internal_remark') || !$fresh->get('field_internal_remark')->access('edit', $this->user)) {
+          throw new AccessDeniedHttpException('An internal note may not be added.');
+        }
+        $remark_field = $resource_type->getPublicName('field_internal_remark');
+        if (array_key_exists($remark_field, $relationships)
+          || isset($body['data']['attributes'][$remark_field])) {
+          throw new UnprocessableEntityHttpException('Existing notes cannot be replaced during bulk reassignment.');
+        }
+        $remark = $this->entityTypeManager->getStorage('paragraph')->create([
+          'type' => 'internal_remark',
+          'langcode' => $langcode,
+          'field_internal_remark_text' => ['value' => trim($note), 'format' => 'plain_text'],
+          'field_author' => $this->user->id(),
+        ]);
+        // The entity reference saves the new paragraph inside the node's
+        // storage transaction. No note is written if Core rejects the patch.
+        $fresh->get('field_internal_remark')->appendItem(['entity' => $remark]);
+      }
+
+      return parent::patchIndividual($resource_type, $fresh, $request);
+    }
+    finally {
+      $lock_backend->release($lock);
+    }
+  }
+
+  /**
+   * Compares the relationship identifier set with the assigned organisations.
+   */
+  private function changesOrganisation(NodeInterface $node, mixed $data): bool {
+    if ($data !== NULL && !is_array($data)) {
+      // Let JSON:API handle malformed relationship data.
+      return FALSE;
+    }
+    $identifiers = isset($data['id']) ? [$data] : ($data ?? []);
+    $incoming = array_column($identifiers, 'id');
+    if (count($incoming) !== count(array_unique($incoming))) {
+      throw new UnprocessableEntityHttpException('Select each responsible organisation once.');
+    }
+    $current = array_map(
+      static fn(EntityInterface $organisation): string => $organisation->uuid(),
+      $node->get('field_organisation')->referencedEntities(),
+    );
+    sort($incoming, SORT_STRING);
+    sort($current, SORT_STRING);
+    return $incoming !== $current;
   }
 
   /**

@@ -149,6 +149,12 @@
           "description": "Show staff request creation in the dashboard navigation and request list.",
           "default": true
         },
+        "bulkAssignmentNoteRequired": {
+          "type": "boolean",
+          "title": "Require an internal note for bulk reassignment",
+          "description": "Require one internal note that is recorded with its author in every reassigned report.",
+          "default": false
+        },
         "operationsDashboard": {
           "type": "boolean",
           "title": "Operations Dashboard",

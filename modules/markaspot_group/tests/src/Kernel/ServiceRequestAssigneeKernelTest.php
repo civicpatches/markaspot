@@ -1533,6 +1533,74 @@ final class ServiceRequestAssigneeKernelTest extends KernelTestBase {
   }
 
   /**
+   * Requires and preserves the bulk note in the same JSON:API resource save.
+   */
+  public function testBulkResponsibilityPatchSavesNoteWithOtherChanges(): void {
+    $this->createField('paragraph', 'internal_remark', 'field_author', 'entity_reference', ['target_type' => 'user']);
+    $this->jurisdiction->set('field_nuxt_config', json_encode([
+      'features' => ['bulkAssignmentNoteRequired' => TRUE],
+    ], JSON_THROW_ON_ERROR))->save();
+    $editor = $this->createUser(['access content', 'edit any service_request content'], 'bulk-editor');
+    $this->jurisdiction->addMember($editor);
+    GroupRole::create([
+      'id' => 'org-bulk-viewer',
+      'label' => 'Bulk assignment target viewer',
+      'group_type' => 'org',
+      'scope' => 'individual',
+      'permissions' => ['view group'],
+    ])->save();
+    $this->parksOrganisation->addMember($editor, ['group_roles' => ['org-bulk-viewer']]);
+    $this->container->get('current_user')->setAccount($editor);
+    $report = $this->createServiceRequest($this->organisation);
+    $resource = $this->container->get('jsonapi.resource_type.repository')->get('node', 'service_request');
+    $controller = $this->container->get('jsonapi.entity_resource');
+    $target = ['type' => 'group--org', 'id' => $this->parksOrganisation->uuid()];
+    $patch = fn(?string $note, string $title, bool $duplicate = FALSE): Request => Request::create(
+      '/',
+      'PATCH',
+      server: ['CONTENT_TYPE' => 'application/vnd.api+json', 'HTTP_ACCEPT' => 'application/vnd.api+json'],
+      content: json_encode([
+        'data' => [
+          'type' => 'node--service_request',
+          'id' => $report->uuid(),
+          'attributes' => ['title' => $title],
+          'relationships' => ['field_organisation' => ['data' => $duplicate ? [$target, $target] : [$target]]],
+        ],
+        ...($note === NULL ? [] : ['meta' => ['bulk_assignment_note' => $note]]),
+      ], JSON_THROW_ON_ERROR),
+    );
+
+    foreach ([$patch(NULL, 'Renamed'), $patch('For the parks team.', ''), $patch('For the parks team.', 'Renamed', TRUE)] as $request) {
+      try {
+        $controller->patchIndividual($resource, $report, $request);
+        $this->fail('The incomplete bulk update must be rejected.');
+      }
+      catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+        $this->assertSame(422, $exception->getStatusCode());
+      }
+      $report = $this->reloadNode($report);
+      $this->assertSame([(int) $this->organisation->id()], $this->organisationIds($report));
+      $this->assertTrue($report->get('field_internal_remark')->isEmpty());
+    }
+
+    try {
+      $response = $controller->patchIndividual($resource, $report, $patch('For the parks team.', 'Renamed'));
+    }
+    catch (\Drupal\jsonapi\Exception\UnprocessableHttpEntityException $exception) {
+      $this->fail((string) $exception->getViolations());
+    }
+    $this->assertSame(200, $response->getStatusCode());
+    $report = $this->reloadNode($report);
+    $this->assertSame([(int) $this->parksOrganisation->id()], $this->organisationIds($report));
+    $this->assertSame('Renamed', $report->label());
+    $this->assertSame('For the parks team.', $this->latestInternalRemarkText($report));
+    $this->assertEquals($editor->id(), $report->get('field_internal_remark')->entity->get('field_author')->target_id);
+
+    $controller->patchIndividual($resource, $report, $patch('For the parks team.', 'Renamed'));
+    $this->assertCount(1, $this->reloadNode($report)->get('field_internal_remark'));
+  }
+
+  /**
    * Responsibility updates enforce the effective single-org setting.
    */
   public function testResponsibilityControllerRejectsMultipleOrganisationsInSingleMode(): void {

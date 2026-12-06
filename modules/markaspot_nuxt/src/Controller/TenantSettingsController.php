@@ -83,6 +83,7 @@ final class TenantSettingsController extends ControllerBase {
     'onboardingTour',
     'loginLink',
     'delegationNoteRequired',
+    'bulkAssignmentNoteRequired',
     'reviewBeforePublish',
     'assignmentSyncsOrganisation',
     'personalAssignment',
@@ -2396,6 +2397,7 @@ final class TenantSettingsController extends ControllerBase {
         'contactForm' => $this->getBooleanFeatureValue($features, 'contactForm', FALSE),
         'privacyBlockOnFlag' => $this->getBooleanFeatureValue($features, 'privacyBlockOnFlag', FALSE),
         'delegationNoteRequired' => $this->getBooleanFeatureValue($features, 'delegationNoteRequired', FALSE),
+        'bulkAssignmentNoteRequired' => $this->getBooleanFeatureValue($features, 'bulkAssignmentNoteRequired', FALSE),
         // Root-only: new reports of the whole tenant are saved unpublished
         // until staff publish them (ReviewBeforePublish).
         'reviewBeforePublish' => $this->getBooleanFeatureValue($features, 'reviewBeforePublish', FALSE),

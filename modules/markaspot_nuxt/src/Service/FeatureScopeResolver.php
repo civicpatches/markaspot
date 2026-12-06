@@ -36,6 +36,7 @@ class FeatureScopeResolver {
     'assignmentSyncsOrganisation' => 'tenant',
     'personalAssignment' => 'tenant',
     'delegationNoteRequired' => 'tenant',
+    'bulkAssignmentNoteRequired' => 'tenant',
     // Review before publish holds every new report of the tenant, so one
     // value at the root decides for all of its jurisdictions.
     'reviewBeforePublish' => 'tenant',
@@ -107,6 +108,7 @@ class FeatureScopeResolver {
     // on in the dashboard features settings.
     'personalAssignment' => FALSE,
     'delegationNoteRequired' => FALSE,
+    'bulkAssignmentNoteRequired' => FALSE,
     // Off: new reports follow the publish default of the content type.
     'reviewBeforePublish' => FALSE,
     'dashboard' => TRUE,
