@@ -17,6 +17,7 @@ use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
+use Drupal\jsonapi\Exception\UnprocessableHttpEntityException;
 use Drupal\KernelTests\KernelTestBase;
 use Drupal\markaspot_group\Controller\RequestAssigneesController;
 use Drupal\markaspot_group\Controller\RequestResponsibilityController;
@@ -27,9 +28,12 @@ use Drupal\paragraphs\Entity\ParagraphsType;
 use Drupal\Tests\user\Traits\UserCreationTrait;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
+use Drupal\user\PermissionHandlerInterface;
 use Drupal\user\UserInterface;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
  * Tests per-user service request assignment access and validation.
@@ -1537,21 +1541,40 @@ final class ServiceRequestAssigneeKernelTest extends KernelTestBase {
    */
   public function testBulkResponsibilityPatchSavesNoteWithOtherChanges(): void {
     $this->createField('paragraph', 'internal_remark', 'field_author', 'entity_reference', ['target_type' => 'user']);
+    FieldStorageConfig::loadByName('node', 'field_internal_remark')
+      ->setThirdPartySetting('field_permissions', 'permission_type', 'custom')->save();
     $this->jurisdiction->set('field_nuxt_config', json_encode([
       'features' => ['bulkAssignmentNoteRequired' => TRUE],
     ], JSON_THROW_ON_ERROR))->save();
-    $editor = $this->createUser(['access content', 'edit any service_request content'], 'bulk-editor');
-    $this->jurisdiction->addMember($editor);
+
+    // The dashboard module is outside this kernel fixture.
+    $permissions = $this->container->get('user.permissions')->getPermissions();
+    $permissions['manage dashboard notes'] = ['title' => 'Manage dashboard notes', 'provider' => 'markaspot_dashboard'];
+    $permission_handler = $this->createStub(PermissionHandlerInterface::class);
+    $permission_handler->method('getPermissions')->willReturn($permissions);
+    $this->container->set('user.permissions', $permission_handler);
+
+    $editor_permissions = ['access content', 'edit any service_request content', 'view field_internal_remark'];
+    $editor = $this->createUser([...$editor_permissions, 'manage dashboard notes'], 'bulk-editor');
+    $editor_without_notes = $this->createUser($editor_permissions, 'bulk-editor-without-notes');
+    $outside_editor = $this->createUser([...$editor_permissions, 'manage dashboard notes'], 'bulk-outside-editor');
     GroupRole::create([
-      'id' => 'org-bulk-viewer',
-      'label' => 'Bulk assignment target viewer',
+      'id' => 'org-bulk-editor',
+      'label' => 'Bulk assignment organisation editor',
       'group_type' => 'org',
       'scope' => 'individual',
-      'permissions' => ['view group'],
+      'permissions' => ['view group', 'update any group_node:service_request entity'],
     ])->save();
-    $this->parksOrganisation->addMember($editor, ['group_roles' => ['org-bulk-viewer']]);
+    $membership = ['group_roles' => ['org-bulk-editor']];
+    foreach ([$editor, $editor_without_notes, $outside_editor] as $staff) {
+      $this->jurisdiction->addMember($staff);
+      $this->parksOrganisation->addMember($staff, $membership);
+    }
+    $this->organisation->addMember($editor, $membership);
+    $this->organisation->addMember($editor_without_notes, $membership);
     $this->container->get('current_user')->setAccount($editor);
     $report = $this->createServiceRequest($this->organisation);
+    $this->assertFalse($report->get('field_internal_remark')->access('edit', $editor));
     $resource = $this->container->get('jsonapi.resource_type.repository')->get('node', 'service_request');
     $controller = $this->container->get('jsonapi.entity_resource');
     $target = ['type' => 'group--org', 'id' => $this->parksOrganisation->uuid()];
@@ -1570,12 +1593,39 @@ final class ServiceRequestAssigneeKernelTest extends KernelTestBase {
       ], JSON_THROW_ON_ERROR),
     );
 
-    foreach ([$patch(NULL, 'Renamed'), $patch('For the parks team.', ''), $patch('For the parks team.', 'Renamed', TRUE)] as $request) {
+    $this->assertTrue($report->access('update', $editor_without_notes));
+    $this->assertFalse($report->access('update', $outside_editor));
+    $denied_editors = [
+      [$editor_without_notes, 'An internal note may not be added.'],
+      [$outside_editor, 'The report may not be updated.'],
+    ];
+    foreach ($denied_editors as [$staff, $reason]) {
+      $this->container->get('current_user')->setAccount($staff);
+      $this->assertTrue($report->get('field_organisation')->access('edit', $staff));
+      try {
+        $controller->patchIndividual($resource, $report, $patch('For the parks team.', 'Renamed'));
+        $this->fail($reason);
+      }
+      catch (AccessDeniedHttpException $exception) {
+        $this->assertSame($reason, $exception->getMessage());
+      }
+      $report = $this->reloadNode($report);
+      $this->assertSame([(int) $this->organisation->id()], $this->organisationIds($report));
+      $this->assertTrue($report->get('field_internal_remark')->isEmpty());
+    }
+    $this->container->get('current_user')->setAccount($editor);
+
+    $invalid_patches = [
+      $patch(NULL, 'Renamed'),
+      $patch('For the parks team.', ''),
+      $patch('For the parks team.', 'Renamed', TRUE),
+    ];
+    foreach ($invalid_patches as $request) {
       try {
         $controller->patchIndividual($resource, $report, $request);
         $this->fail('The incomplete bulk update must be rejected.');
       }
-      catch (\Symfony\Component\HttpKernel\Exception\HttpException $exception) {
+      catch (HttpException $exception) {
         $this->assertSame(422, $exception->getStatusCode());
       }
       $report = $this->reloadNode($report);
@@ -1586,7 +1636,7 @@ final class ServiceRequestAssigneeKernelTest extends KernelTestBase {
     try {
       $response = $controller->patchIndividual($resource, $report, $patch('For the parks team.', 'Renamed'));
     }
-    catch (\Drupal\jsonapi\Exception\UnprocessableHttpEntityException $exception) {
+    catch (UnprocessableHttpEntityException $exception) {
       $this->fail((string) $exception->getViolations());
     }
     $this->assertSame(200, $response->getStatusCode());

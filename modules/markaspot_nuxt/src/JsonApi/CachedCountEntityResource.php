@@ -171,6 +171,9 @@ final class CachedCountEntityResource extends EntityResource {
         || $fresh->get('field_organisation')->getValue() !== $node->get('field_organisation')->getValue()) {
         throw new ConflictHttpException('The report has changed. Please retry.');
       }
+      if (!$fresh->access('update', $this->user)) {
+        throw new AccessDeniedHttpException('The report may not be updated.');
+      }
 
       $relationships = $body['data']['relationships'];
       if ($this->changesOrganisation($fresh, $relationships[$organisation_field]['data'] ?? NULL)) {
@@ -178,7 +181,9 @@ final class CachedCountEntityResource extends EntityResource {
         if (!is_string($note) || trim($note) === '' || mb_strlen(trim($note)) > 2000) {
           throw new UnprocessableEntityHttpException('A note of 1 to 2000 characters is required for bulk reassignment.');
         }
-        if (!$fresh->hasField('field_internal_remark') || !$fresh->get('field_internal_remark')->access('edit', $this->user)) {
+        // Match the dashboard's permission for appending an internal remark.
+        // Direct writes to the field remain subject to its own edit access.
+        if (!$fresh->hasField('field_internal_remark') || !$this->user->hasPermission('manage dashboard notes')) {
           throw new AccessDeniedHttpException('An internal note may not be added.');
         }
         $remark_field = $resource_type->getPublicName('field_internal_remark');
