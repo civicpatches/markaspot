@@ -1,5 +1,11 @@
 # Changelog
 
+## [11.9.269](https://github.com/civicpatches/markaspot/compare/11.9.268...11.9.269) (2026-12-06)
+
+### Features
+
+* enforce shared dashboard layouts per tenant ([ccc2777](https://github.com/civicpatches/markaspot/commit/ccc277783a563d7870491edafee5a43ac9effede))
+
 ## [11.9.268](https://github.com/civicpatches/markaspot/compare/11.9.267...11.9.268) (2026-12-06)
 
 ### Features
