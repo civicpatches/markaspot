@@ -95,6 +95,18 @@ final class FormLayoutPreferencesController extends ControllerBase {
         : $this->respond(['error' => 'Demo accounts keep no preferences.'], 403);
     }
 
+    if ($this->workspaceLayouts?->enforcesSharedLayout($jurisdiction)) {
+      return $request->isMethodSafe()
+        ? $this->respond([
+          'layout' => NULL,
+          'writable' => FALSE,
+          'sharedLayoutEnforced' => TRUE,
+          'workspaceDefault' => $this->workspaceDefault($jurisdiction),
+          'workspaceDefaultWritable' => $this->workspaceDefaultWritable($jurisdiction),
+        ])
+        : $this->respond(['error' => 'The workspace uses the shared form layout.'], 403);
+    }
+
     $uid = (int) $this->currentUser->id();
     $key = 'form_layout.' . $jurisdiction;
     if ($request->isMethodSafe()) {

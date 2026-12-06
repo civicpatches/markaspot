@@ -1420,6 +1420,12 @@
             "type": "boolean"
           }
         },
+        "enforceSharedLayout": {
+          "type": "boolean",
+          "title": "Enforce shared dashboard layout",
+          "description": "Use shared request form placement and request list column defaults instead of personal preferences.",
+          "default": false
+        },
         "createDefaultPublished": {
           "type": "boolean",
           "title": "Create Requests Published By Default",

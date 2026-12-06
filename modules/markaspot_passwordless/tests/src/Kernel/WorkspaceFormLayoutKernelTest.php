@@ -223,6 +223,32 @@ final class WorkspaceFormLayoutKernelTest extends KernelTestBase {
   }
 
   /**
+   * Shared layout enforcement pauses writes without deleting preferences.
+   */
+  public function testSharedLayoutEnforcementPreservesPersonalPreference(): void {
+    $jurisdiction = $this->jurisdictions['root'];
+    $id = (string) $this->jurisdictions['child']->id();
+    $member = $this->account('member', [], [['child', 'member']]);
+    $preferences = $this->personal($member);
+    $own = ['version' => 1, 'left' => FormLayoutPreferencesController::SECTIONS, 'right' => []];
+    $write = Request::create('/', 'PATCH', [], [], [], [], json_encode(['layout' => $own]));
+    $this->json($preferences->preferences($write, $id));
+
+    $config = $this->storedConfig($jurisdiction);
+    $config['dashboard']['enforceSharedLayout'] = TRUE;
+    $jurisdiction->set('field_nuxt_config', json_encode($config))->save();
+    $locked = $this->json($preferences->preferences(Request::create('/'), $id));
+    $this->assertFalse($locked['writable']);
+    $this->assertTrue($locked['sharedLayoutEnforced']);
+    $this->assertNull($locked['layout']);
+    $this->json($preferences->preferences($write, $id), 403);
+
+    $config['dashboard']['enforceSharedLayout'] = FALSE;
+    $jurisdiction->set('field_nuxt_config', json_encode($config))->save();
+    $this->assertSame($own, $this->json($preferences->preferences(Request::create('/'), $id))['layout']);
+  }
+
+  /**
    * A sub-jurisdiction admin reads the default but cannot change the root.
    */
   public function testSubJurisdictionAdminCannotWriteRootDefault(): void {

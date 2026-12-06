@@ -3419,13 +3419,30 @@ final class TenantSettingsController extends ControllerBase {
     $config = $this->getNuxtConfig($group);
 
     $columns = $config['dashboard']['columns'] ?? (object) [];
+    $root = $this->dashboardRoot($group);
+    $root_config = $this->getNuxtConfig($root);
+    $enforced = ($root_config['dashboard']['enforceSharedLayout'] ?? FALSE) === TRUE;
+    $is_root = (int) $root->id() === (int) $group->id();
 
     return new JsonResponse([
       'jurisdiction_id' => (int) $group->id(),
       'dashboard' => [
-        'columns' => $columns,
+        'columns' => $enforced ? (object) ($root_config['dashboard']['columns'] ?? []) : $columns,
+        'enforceSharedLayout' => $enforced,
+        'sharedLayoutSettingWritable' => $is_root,
       ],
     ]);
+  }
+
+  /**
+   * Finds the scope that controls mandatory shared dashboard defaults.
+   */
+  private function dashboardRoot(GroupInterface $group): GroupInterface {
+    $root_id = $this->hierarchyResolver->getRootJurisdictionId((int) $group->id());
+    if ($root_id === NULL || $root_id === (int) $group->id()) {
+      return $group;
+    }
+    return $this->loadJurisdictionGroup((string) $root_id) ?? $group;
   }
 
   /**
@@ -3433,8 +3450,8 @@ final class TenantSettingsController extends ControllerBase {
    *
    * Accepts a JSON body with a columns object mapping column IDs to booleans.
    * Validates all keys against the known DASHBOARD_COLUMN_IDS constant, then
-   * updates only the dashboard.columns key inside the field_nuxt_config JSON
-   * blob. Other config keys are preserved.
+   * updates dashboard.columns and optionally dashboard.enforceSharedLayout
+   * in field_nuxt_config. Other config keys are preserved.
    *
    * @param \Symfony\Component\HttpFoundation\Request $request
    *   The HTTP request carrying a JSON body.
@@ -3461,6 +3478,17 @@ final class TenantSettingsController extends ControllerBase {
     if (!is_array($columns)) {
       return new JsonResponse(['error' => '"columns" must be an object.'], 422);
     }
+    if (array_key_exists('enforceSharedLayout', $data) && !is_bool($data['enforceSharedLayout'])) {
+      return new JsonResponse(['error' => '"enforceSharedLayout" must be a boolean.'], 422);
+    }
+    $root = $this->dashboardRoot($group);
+    if ((int) $root->id() !== (int) $group->id()) {
+      $root_config = $this->getNuxtConfig($root);
+      if (array_key_exists('enforceSharedLayout', $data)
+        || ($root_config['dashboard']['enforceSharedLayout'] ?? FALSE) === TRUE) {
+        return new JsonResponse(['error' => 'The shared dashboard layout is managed at the tenant root.'], 403);
+      }
+    }
 
     // Validate each column key and value.
     foreach ($columns as $key => $value) {
@@ -3472,7 +3500,7 @@ final class TenantSettingsController extends ControllerBase {
       }
     }
 
-    // Read-modify-write: load existing config, update only dashboard.columns.
+    // Load the existing config and preserve unrelated dashboard settings.
     $config = [];
     if ($group->hasField('field_nuxt_config') && !$group->get('field_nuxt_config')->isEmpty()) {
       $decoded = json_decode($group->get('field_nuxt_config')->value, TRUE);
@@ -3486,6 +3514,9 @@ final class TenantSettingsController extends ControllerBase {
     }
 
     $config['dashboard']['columns'] = $columns;
+    if (array_key_exists('enforceSharedLayout', $data)) {
+      $config['dashboard']['enforceSharedLayout'] = $data['enforceSharedLayout'];
+    }
 
     // Write back the full config JSON.
     $group->set('field_nuxt_config', json_encode($config, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));

@@ -76,6 +76,15 @@ class WorkspaceFormLayoutStore {
   }
 
   /**
+   * Whether the jurisdiction uses shared layout instead of preferences.
+   */
+  public function enforcesSharedLayout(int $jurisdictionId): bool {
+    $group = $this->entityTypeManager->getStorage('group')->load($this->rootId($jurisdictionId));
+    return $group instanceof GroupInterface
+      && (self::nuxtConfig($group)['dashboard']['enforceSharedLayout'] ?? FALSE) === TRUE;
+  }
+
+  /**
    * Stores or removes the workspace default on the root jurisdiction.
    *
    * @param int $jurisdictionId

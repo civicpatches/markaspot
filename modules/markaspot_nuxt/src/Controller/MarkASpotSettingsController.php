@@ -476,6 +476,18 @@ class MarkASpotSettingsController extends ControllerBase {
         $settings['i18n']['entities'] = $entityVocabulary;
       }
       $settings['features'] = $this->featureScopeResolver->resolveEffectiveFeatures($group);
+      if ($rootGroup instanceof GroupInterface && $rootGroup->hasField('field_nuxt_config')) {
+        $root_config = json_decode((string) $rootGroup->get('field_nuxt_config')->value, TRUE);
+        $shared_dashboard = $root_config['dashboard'] ?? [];
+        if (is_array($shared_dashboard) && ($shared_dashboard['enforceSharedLayout'] ?? FALSE) === TRUE) {
+          $settings['dashboard'] = is_array($settings['dashboard'] ?? NULL) ? $settings['dashboard'] : [];
+          $settings['dashboard']['enforceSharedLayout'] = TRUE;
+          $settings['dashboard']['columns'] = (object) (is_array($shared_dashboard['columns'] ?? NULL) ? $shared_dashboard['columns'] : []);
+        }
+        else {
+          unset($settings['dashboard']['enforceSharedLayout']);
+        }
+      }
       // The GDPR consent requirement only couples to an EXPLICIT operator
       // decision. An unset platform flag keeps the legacy behaviour: the
       // disclosure stays visible (NULL resolves to enabled) without newly
