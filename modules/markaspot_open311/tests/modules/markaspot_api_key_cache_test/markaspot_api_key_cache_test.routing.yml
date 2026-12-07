@@ -1,0 +1,20 @@
+markaspot_api_key_cache_test.anonymous:
+  path: '/api-key-cache-test/anonymous'
+  defaults:
+    _controller: '\Drupal\markaspot_api_key_cache_test\Controller\CacheTestController::identity'
+  requirements:
+    # The fixture must be accessible to anonymous requests to test caching.
+    _access: 'TRUE'
+  methods: [GET, HEAD]
+
+markaspot_api_key_cache_test.identity:
+  path: '/api-key-cache-test/identity'
+  defaults:
+    _controller: '\Drupal\markaspot_api_key_cache_test\Controller\CacheTestController::identity'
+    _format: 'json'
+  requirements:
+    # The fixture must be accessible to anonymous requests to test caching.
+    _access: 'TRUE'
+  options:
+    _auth: [api_key_auth, cookie]
+  methods: [GET, HEAD, POST]

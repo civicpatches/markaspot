@@ -75,3 +75,9 @@ services:
     arguments: ['@config.factory']
     tags:
       - { name: event_subscriber }
+
+  markaspot_open311.api_key_request_policy:
+    class: Drupal\markaspot_open311\PageCache\ApiKeyRequestPolicy
+    arguments: ['@config.factory']
+    tags:
+      - { name: page_cache_request_policy }

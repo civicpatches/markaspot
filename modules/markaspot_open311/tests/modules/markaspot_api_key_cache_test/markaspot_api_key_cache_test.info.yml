@@ -1,0 +1,5 @@
+name: 'Mark-a-Spot API key cache test'
+type: module
+description: 'Provides cacheable routes with and without API key authentication.'
+package: Testing
+core_version_requirement: ^10 || ^11
