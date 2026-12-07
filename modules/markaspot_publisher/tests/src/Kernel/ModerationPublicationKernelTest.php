@@ -60,6 +60,14 @@ final class ModerationPublicationKernelTest extends PublisherKernelTest {
     $hidden->setTitle('Edited after moderation')->save();
     $this->age($hidden);
     $normal = $this->report(31);
+    // Add an earlier revision with an explicit civic.revision.v1 message to
+    // verify the publisher revision replaces it instead of carrying it over.
+    RevisionLog::setMessage($normal, 'Initial staff note.');
+    $normal->setNewRevision(TRUE);
+    $normal->save();
+    $this->age($normal);
+    $normal = $this->reload($normal);
+    $normalInitialVid = (int) $normal->getRevisionId();
 
     markaspot_publisher_cron();
     $queue = $this->container->get('queue')->get('markaspot_publisher_queue_worker');
@@ -69,7 +77,24 @@ final class ModerationPublicationKernelTest extends PublisherKernelTest {
     $this->worker()->processItem($item->data);
     $queue->deleteItem($item);
     $this->assertFalse($this->reload($hidden)->isPublished());
-    $this->assertTrue($this->reload($normal)->isPublished());
+    $publishedNormal = $this->reload($normal);
+    $this->assertTrue($publishedNormal->isPublished());
+    $this->assertGreaterThan($normalInitialVid, (int) $publishedNormal->getRevisionId());
+    $this->assertNotNull($publishedNormal->get('revision_uid')->target_id);
+    $this->assertSame('0', (string) $publishedNormal->getRevisionUserId());
+    $decoded = RevisionLog::decode((string) $publishedNormal->getRevisionLogMessage());
+    $this->assertNotNull($decoded);
+    $this->assertSame(['published'], $decoded['events']);
+    $this->assertSame(
+      'Published automatically after 30 days (status #' . $this->status->id() . ').',
+      $decoded['message'],
+    );
+    $this->assertStringNotContainsString('Open', $decoded['message']);
+    $this->assertStringNotContainsString('Initial staff note.', $decoded['message']);
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $previousRevision = $storage->loadRevision($normalInitialVid);
+    $this->assertFalse($previousRevision->isPublished());
+    $this->assertSame('Initial staff note.', RevisionLog::message((string) $previousRevision->getRevisionLogMessage()));
   }
 
   /**

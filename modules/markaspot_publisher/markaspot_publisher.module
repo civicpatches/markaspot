@@ -9,6 +9,8 @@ use Drupal\Core\Database\Query\AlterableInterface;
 use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Routing\RouteMatchInterface;
+use Drupal\markaspot_publisher\PublisherService;
+use Drupal\markaspot_publisher\PublishSchedule;
 use Drupal\markaspot_publisher\UnpublishHold;
 use Drupal\node\NodeInterface;
 
@@ -31,23 +33,40 @@ function markaspot_publisher_help($route_name, RouteMatchInterface $route_match)
 /**
  * Implements hook_cron().
  */
-
-/**
- * Implements hook_cron().
- */
 function markaspot_publisher_cron() {
   $config = \Drupal::config('markaspot_publisher.settings');
   // Bail out if cron-based publishing is disabled.
   if ($config->get('cron_enable') === 0) {
     return;
   }
+  $time = \Drupal::time();
+  $state = \Drupal::state();
+  $current_time = $time->getCurrentTime();
+  /** @var \Drupal\markaspot_publisher\PublisherServiceInterface $publisher */
+  $publisher = \Drupal::service('markaspot_publisher.publisher');
+  $is_allowed = static fn(int $timestamp): bool => $publisher instanceof PublisherService
+    ? $publisher->isPublishingAllowed($timestamp)
+    : PublishSchedule::isAllowedForConfig(\Drupal::configFactory(), $timestamp);
+
+  // Pause enqueueing on disallowed weekdays without advancing last_run.
+  if (!$is_allowed($current_time)) {
+    if (PublishSchedule::normalizeFromConfig($config) === []) {
+      $last_warned = (int) $state->get('markaspot_publisher.empty_weekdays_warned', 0);
+      if (($current_time - $last_warned) >= 86400) {
+        $state->set('markaspot_publisher.empty_weekdays_warned', $current_time);
+        \Drupal::logger('markaspot_publisher')->warning('Automatic publication skipped: no valid weekdays are enabled in publish_weekdays.');
+      }
+    }
+    return;
+  }
+  $now = $time->getRequestTime();
   $always = (bool) $config->get('cron_always_run');
   $interval = (int) $config->get('cron_interval');
-  $state = \Drupal::state();
-  $now = \Drupal::time()->getRequestTime();
-  if (!$always && $interval > 0) {
-    $last_run = $state->get('markaspot_publisher.last_run', 0);
-    if (($now - $last_run) < $interval) {
+  $tracks_interval = !$always && $interval > 0;
+  $previous_last_run = NULL;
+  if ($tracks_interval) {
+    $previous_last_run = $state->get('markaspot_publisher.last_run', 0);
+    if (($now - $previous_last_run) < $interval) {
       // Not yet time to run again.
       return;
     }
@@ -56,7 +75,13 @@ function markaspot_publisher_cron() {
   }
 
   // Get all nodes eligible for publishing from the service.
-  $publishables = \Drupal::service('markaspot_publisher.publisher')->load();
+  $publishables = $publisher->load();
+  if (!$is_allowed($time->getCurrentTime())) {
+    if ($tracks_interval) {
+      $state->set('markaspot_publisher.last_run', $previous_last_run);
+    }
+    return;
+  }
   $queue = \Drupal::queue('markaspot_publisher_queue_worker');
   $count = 0;
   foreach ($publishables as $publishable) {

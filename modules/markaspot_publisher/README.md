@@ -19,7 +19,16 @@ Navigate to **Admin → Configuration → Mark-a-Spot → Publisher Settings** (
 - Default publishing period (days)
 - Manual unpublish detection threshold
 - Cron settings (enable/disable, interval)
+- Allowed publication weekdays (`publish_weekdays`, keyed boolean map for ISO-8601 `1` = Monday through `7` = Sunday in the site time zone; defaults to all seven days)
 - Category-specific overrides
+
+## Weekday pause and publication revisions
+
+When `publish_weekdays` sets a day to `false` (for example `6: false` and `7: false` for Saturday and Sunday), cron skips enqueueing on that day without advancing `markaspot_publisher.last_run`, and the queue worker suspends the queue (`SuspendQueueException`) so queued items stay intact until the next allowed weekday.
+
+When overriding `publish_weekdays` via `settings.php`, always use keyed booleans and explicitly set paused days to `FALSE` (`[6 => FALSE, 7 => FALSE]` works on both fresh and upgraded sites; set all seven keys to `FALSE` or `NULL` to pause all days). Do not pass a partial positive-only map like `[1 => TRUE, ..., 5 => TRUE]`, because omitted keys default to enabled. Mixed list-over-map overrides fail closed.
+
+Each automatic publication saves a new system revision (`uid 0`) with a revision log message describing the configured period and status ID (for example `Published automatically after 30 days (status #5).`). When `service_request` is enabled, the message is wrapped in the `civic.revision.v1` envelope alongside the `published` event. If a presave hook keeps the report unpublished, the save is rolled back so no bogus publication revision is written, and the report is placed on unpublish hold so it does not starve later candidates in the same category.
 
 ## Unpublish hold
 

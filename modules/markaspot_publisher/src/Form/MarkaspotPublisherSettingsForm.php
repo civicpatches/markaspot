@@ -7,6 +7,7 @@ use Drupal\Core\Entity\EntityTypeManager;
 use Drupal\Core\Form\ConfigFormBase;
 use Drupal\Core\Form\FormStateInterface;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
+use Drupal\markaspot_publisher\PublishSchedule;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 
 /**
@@ -126,6 +127,22 @@ class MarkaspotPublisherSettingsForm extends ConfigFormBase {
       '#default_value' => $config->get('manual_unpublish_threshold') ?: 6,
       '#description' => $this->t('If a node was modified more than this many hours after creation, it will be considered manually unpublished and not republished automatically.'),
     ];
+
+    $form['markaspot_publisher']['publish_weekdays'] = [
+      '#type' => 'checkboxes',
+      '#title' => $this->t('Allowed publication weekdays'),
+      '#options' => [
+        1 => $this->t('Monday'),
+        2 => $this->t('Tuesday'),
+        3 => $this->t('Wednesday'),
+        4 => $this->t('Thursday'),
+        5 => $this->t('Friday'),
+        6 => $this->t('Saturday'),
+        7 => $this->t('Sunday'),
+      ],
+      '#default_value' => PublishSchedule::normalizeFromConfig($config),
+      '#description' => $this->t('Automatic publication runs only on the selected weekdays in the site time zone. Uncheck Saturday and Sunday to pause publication over the weekend.'),
+    ];
     return parent::buildForm($form, $form_state);
   }
 
@@ -134,7 +151,15 @@ class MarkaspotPublisherSettingsForm extends ConfigFormBase {
    */
   public function submitForm(array &$form, FormStateInterface $form_state) {
     $values = $form_state->getValues();
-    $this->config('markaspot_publisher.settings')
+    $config = $this->config('markaspot_publisher.settings');
+    $weekdays = array_key_exists('publish_weekdays', $values)
+      ? PublishSchedule::normalizeWeekdays($values['publish_weekdays'], TRUE)
+      : PublishSchedule::normalizeFromConfig($config);
+    if ($weekdays === []) {
+      $this->messenger()->addWarning($this->t('No publication weekdays are selected. Automatic publication stays paused until at least one weekday is enabled.'));
+    }
+
+    $config
       ->set('tax_status', $values['tax_status'])
       ->set('status_publishable', $values['status_publishable'])
       ->set('cron_enable', $values['cron_enable'])
@@ -142,6 +167,7 @@ class MarkaspotPublisherSettingsForm extends ConfigFormBase {
       ->set('cron_interval', $values['cron_interval'])
       ->set('default_days', $values['default_days'])
       ->set('manual_unpublish_threshold', $values['manual_unpublish_threshold'])
+      ->set('publish_weekdays', PublishSchedule::toConfigMap($weekdays))
       ->save();
 
     parent::submitForm($form, $form_state);

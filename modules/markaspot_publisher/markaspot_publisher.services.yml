@@ -1,7 +1,7 @@
 services:
   markaspot_publisher.publisher:
     class: Drupal\markaspot_publisher\PublisherService
-    arguments: ['@entity_type.manager', '@config.factory']
+    arguments: ['@entity_type.manager', '@config.factory', '@datetime.time']
   markaspot_publisher.unpublish_hold:
     class: Drupal\markaspot_publisher\UnpublishHold
     arguments: ['@keyvalue', '@datetime.time']
