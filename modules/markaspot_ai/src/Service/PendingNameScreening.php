@@ -13,6 +13,7 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Entity\Sql\SqlContentEntityStorage;
 use Drupal\Core\Extension\ModuleHandlerInterface;
 use Drupal\Core\Lock\LockBackendInterface;
+use Drupal\markaspot_ai\Privacy\NameCandidateFilter;
 use Drupal\markaspot_ai\Privacy\NameScreeningResult;
 use Drupal\markaspot_ai\Privacy\PiiScreeningHold;
 use Drupal\markaspot_ai\Privacy\RetainedPiiOriginal;
@@ -382,7 +383,14 @@ final class PendingNameScreening implements DestructableInterface {
   }
 
   /**
-   * Replaces complete names with the same word boundaries as presave used.
+   * Replaces detected names using merged byte spans and marker protection.
+   *
+   * Merges overlapping candidate spans (for example "Anna", "Anna Maria", and
+   * "Maria Schmidt" on "Anna Maria Schmidt") into a single replacement, uses
+   * Unicode-aware wrapper stripping so multi-byte UTF-8 letters such as "Ü"
+   * are never corrupted, subtracts genuine generated [REDACTED ...] markers so
+   * they cannot be damaged while spoofed markers like "[REDACTED Anna]" are
+   * still redacted, and throws on PCRE failure so the screening hold stays.
    *
    * @param string $text
    *   The description text.
@@ -390,11 +398,146 @@ final class PendingNameScreening implements DestructableInterface {
    *   The detected names.
    */
   private function replaceNames(string $text, array $names): string {
+    $candidates = [];
     foreach ($names as $name) {
-      $escaped = preg_quote($name, '/');
-      $text = preg_replace('/\b' . $escaped . '\b/u', '[REDACTED name]', $text) ?? $text;
+      $clean = NameCandidateFilter::stripOuterPunctuation($name);
+      if ($clean !== '' && mb_strlen($clean, 'UTF-8') >= 2) {
+        $candidates[] = $clean;
+      }
     }
-    return $text;
+    $candidates = array_values(array_unique($candidates));
+    if ($candidates === []) {
+      return $text;
+    }
+
+    $markers = [];
+    $marker_result = @preg_match_all('/\[REDACTED (?:IBAN|email|phone|name)\]/', $text, $marker_matches, PREG_OFFSET_CAPTURE);
+    if ($marker_result === FALSE) {
+      throw new \RuntimeException('Failed to locate existing PII redaction markers.');
+    }
+    foreach ($marker_matches[0] as [$matched_text, $offset]) {
+      $markers[] = [$offset, $offset + strlen($matched_text)];
+    }
+
+    $spans = [];
+    foreach ($candidates as $candidate) {
+      // Lookahead captures overlapping occurrences of the same candidate
+      // (for example "Anna Anna" on "Anna Anna Anna.").
+      $pattern = '/(?<![\p{L}\p{N}])(?=(' . preg_quote($candidate, '/') . '(?![\p{L}\p{N}])))/iu';
+      $match_result = @preg_match_all($pattern, $text, $matches, PREG_OFFSET_CAPTURE);
+      if ($match_result === FALSE) {
+        throw new \RuntimeException('Failed to match detected personal name during redaction.');
+      }
+      foreach ($matches[1] as [$matched_text, $offset]) {
+        $spans[] = [$offset, $offset + strlen($matched_text)];
+      }
+    }
+
+    if ($spans === []) {
+      return $text;
+    }
+
+    usort($spans, static fn(array $a, array $b): int => $a[0] <=> $b[0] ?: $b[1] <=> $a[1]);
+    $merged = [];
+    foreach ($spans as [$start, $end]) {
+      $last = array_key_last($merged);
+      if ($last !== NULL && $start <= $merged[$last][1]) {
+        $merged[$last][1] = max($merged[$last][1], $end);
+      }
+      else {
+        $merged[] = [$start, $end];
+      }
+    }
+
+    $final_spans = $this->subtractMarkerSpans($merged, $markers, $text);
+    if ($final_spans === []) {
+      return $text;
+    }
+
+    $out = '';
+    $cursor = 0;
+    foreach ($final_spans as [$start, $end]) {
+      $out .= substr($text, $cursor, $start - $cursor) . '[REDACTED name]';
+      $cursor = $end;
+    }
+    return $out . substr($text, $cursor);
+  }
+
+  /**
+   * Subtracts sorted generated markers from sorted disjoint spans in O(S + K).
+   *
+   * @param list<array{0: int, 1: int}> $spans
+   *   Sorted, disjoint candidate byte intervals.
+   * @param list<array{0: int, 1: int}> $markers
+   *   Sorted, disjoint byte intervals of genuine [REDACTED ...] markers.
+   * @param string $text
+   *   The source text being rewritten.
+   *
+   * @return list<array{0: int, 1: int}>
+   *   Non-empty letter-or-digit-bearing byte intervals outside genuine markers.
+   */
+  private function subtractMarkerSpans(array $spans, array $markers, string $text): array {
+    $marker_count = count($markers);
+    $marker_index = 0;
+    $pieces = [];
+
+    foreach ($spans as [$span_start, $span_end]) {
+      while ($marker_index < $marker_count && $markers[$marker_index][1] <= $span_start) {
+        $marker_index++;
+      }
+
+      $cursor = $span_start;
+      $scan = $marker_index;
+      while ($scan < $marker_count && $markers[$scan][0] < $span_end) {
+        [$marker_start, $marker_end] = $markers[$scan];
+        if ($marker_start > $cursor) {
+          $pieces[] = [$cursor, $marker_start];
+        }
+        $cursor = max($cursor, $marker_end);
+        if ($cursor >= $span_end) {
+          break;
+        }
+        $scan++;
+      }
+      if ($cursor < $span_end) {
+        $pieces[] = [$cursor, $span_end];
+      }
+    }
+
+    $result = [];
+    foreach ($pieces as [$piece_start, $piece_end]) {
+      $segment = substr($text, $piece_start, $piece_end - $piece_start);
+      $lead_match = @preg_match('/^\s+/u', $segment, $leading);
+      if ($lead_match === FALSE) {
+        throw new \RuntimeException('Failed to trim leading whitespace during redaction.');
+      }
+      if ($lead_match === 1) {
+        $piece_start += strlen($leading[0]);
+      }
+      if ($piece_start >= $piece_end) {
+        continue;
+      }
+      $segment = substr($text, $piece_start, $piece_end - $piece_start);
+      $trail_match = @preg_match('/\s+$/u', $segment, $trailing);
+      if ($trail_match === FALSE) {
+        throw new \RuntimeException('Failed to trim trailing whitespace during redaction.');
+      }
+      if ($trail_match === 1) {
+        $piece_end -= strlen($trailing[0]);
+      }
+      if ($piece_start >= $piece_end) {
+        continue;
+      }
+      $trimmed = substr($text, $piece_start, $piece_end - $piece_start);
+      $alnum_match = @preg_match('/[\p{L}\p{N}]/u', $trimmed);
+      if ($alnum_match === FALSE) {
+        throw new \RuntimeException('Failed to validate redacted span during redaction.');
+      }
+      if ($alnum_match === 1) {
+        $result[] = [$piece_start, $piece_end];
+      }
+    }
+    return $result;
   }
 
 }

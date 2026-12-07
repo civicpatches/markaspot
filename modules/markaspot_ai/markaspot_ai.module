@@ -20,6 +20,7 @@ use Drupal\Core\Hook\Attribute\LegacyHook;
 use Drupal\Core\Hook\Attribute\LegacyModuleImplementsAlter;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_ai\Hook\PiiScreeningHooks;
+use Drupal\markaspot_ai\Privacy\NameCandidateFilter;
 use Drupal\markaspot_ai\Privacy\NameScreeningResult;
 use Drupal\markaspot_ai\Privacy\PiiScreeningHold;
 use Drupal\markaspot_ai\Privacy\RetainedPiiOriginal;
@@ -1202,7 +1203,7 @@ PROMPT;
         'operation' => 'pii_name_detection',
       ]);
 
-      $names = _markaspot_ai_parse_names_response($response);
+      $names = _markaspot_ai_parse_names_response($response, $text);
       if ($names !== NULL) {
         return NameScreeningResult::withNames($names);
       }
@@ -1281,7 +1282,7 @@ function _markaspot_ai_detect_names_via_nlp(string $text, string $node_key): Nam
         $raw[] = $entity['value'];
       }
     }
-    $names = _markaspot_ai_validate_names($raw);
+    $names = _markaspot_ai_validate_names($raw, $text);
     return $names === NULL
       ? NameScreeningResult::failed(NameScreeningResult::REASON_MALFORMED)
       : NameScreeningResult::withNames($names);
@@ -1301,12 +1302,14 @@ function _markaspot_ai_detect_names_via_nlp(string $text, string $node_key): Nam
  *
  * @param array $response
  *   The chat completion response.
+ * @param string|null $source_text
+ *   Original screened text used for context-aware candidate filtering.
  *
  * @return string[]|null
  *   Validated list of names (empty when the provider reported none), or NULL
  *   when the answer holds no parseable names_found list.
  */
-function _markaspot_ai_parse_names_response(array $response): ?array {
+function _markaspot_ai_parse_names_response(array $response, ?string $source_text = NULL): ?array {
   $content = $response['choices'][0]['message']['content'] ?? '';
   if (!is_string($content) || $content === '') {
     return NULL;
@@ -1323,39 +1326,49 @@ function _markaspot_ai_parse_names_response(array $response): ?array {
     return NULL;
   }
 
-  return _markaspot_ai_validate_names($parsed['names_found']);
+  return _markaspot_ai_validate_names($parsed['names_found'], $source_text);
 }
 
 /**
- * Validates a detector's name list.
+ * Validates and filters a detector's name list.
  *
- * Any entry that is not a usable name makes the whole answer unusable: a
- * partially understood list could silently leave names in the text. The
- * bounds also guard against prompt injection steering the redaction.
+ * Any entry that is not structurally valid makes the whole answer unusable: a
+ * partially understood list could silently leave names in the text. The bounds
+ * also guard against prompt injection steering the redaction. Structurally
+ * valid non-name false positives (such as common nouns) are skipped cleanly.
  *
  * @param array $raw
  *   Names as returned by the detector.
+ * @param string|null $source_text
+ *   Original screened text used for context-aware candidate filtering.
  *
  * @return string[]|null
- *   Trimmed names (single characters skipped), or NULL when the list holds a
+ *   Deduplicated, validated names to redact, or NULL when the list holds a
  *   non-string, an empty or overlong entry, or more than 50 names.
  */
-function _markaspot_ai_validate_names(array $raw): ?array {
+function _markaspot_ai_validate_names(array $raw, ?string $source_text = NULL): ?array {
   if (count($raw) > 50) {
     return NULL;
   }
   $names = [];
+  $seen = [];
   foreach ($raw as $name) {
     if (!is_string($name)) {
       return NULL;
     }
-    $name = trim($name);
-    $length = mb_strlen($name);
+    // Strip Unicode whitespace and control characters so blank NBSP/NUL
+    // entries fail closed with NULL (REASON_MALFORMED).
+    $trimmed = preg_replace('/^[\s\p{C}]+|[\s\p{C}]+$/u', '', $name);
+    if ($trimmed === NULL) {
+      return NULL;
+    }
+    $length = mb_strlen($trimmed, 'UTF-8');
     if ($length === 0 || $length > 100) {
       return NULL;
     }
-    if ($length >= 2) {
-      $names[] = $name;
+    if ($length >= 2 && NameCandidateFilter::shouldRedact($trimmed, $source_text) && !isset($seen[$trimmed])) {
+      $names[] = $trimmed;
+      $seen[$trimmed] = TRUE;
     }
   }
   return $names;
