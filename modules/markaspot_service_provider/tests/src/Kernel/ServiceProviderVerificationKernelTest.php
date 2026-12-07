@@ -448,6 +448,167 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
   }
 
   /**
+   * Authenticated responses return canonical request_id and body fields.
+   */
+  public function testAuthenticatedResponseIncludesCanonicalRequestIdAndBody(): void {
+    $this->attachNodeField('request_id', 'string');
+    $this->attachNodeField('body', 'text_with_summary');
+
+    $report = Node::create([
+      'type' => 'service_request',
+      'title' => 'Damaged sign',
+      'uid' => 0,
+      'status' => 1,
+      'field_service_provider' => $this->provider->id(),
+      'request_id' => '42-2026',
+      'body' => [
+        'value' => 'Street sign is bent near the crossing.',
+        'format' => 'plain_text',
+      ],
+    ]);
+    $report->save();
+
+    $response = $this->send('authenticateServiceProvider', 'POST', $report->uuid(), 'provider@example.org');
+    $this->assertSame(200, $response->getStatusCode());
+    $data = json_decode((string) $response->getContent(), TRUE);
+    $this->assertSame('42-2026', $data['request_id']);
+    $this->assertSame('Street sign is bent near the crossing.', $data['description']);
+
+    // String zero values must not be treated as empty.
+    $zero_report = Node::create([
+      'type' => 'service_request',
+      'title' => 'Zero value check',
+      'uid' => 0,
+      'status' => 1,
+      'field_service_provider' => $this->provider->id(),
+      'request_id' => '0',
+      'body' => [
+        'value' => '0',
+        'format' => 'plain_text',
+      ],
+    ]);
+    $zero_report->save();
+
+    $zero_response = $this->send('authenticateServiceProvider', 'POST', $zero_report->uuid(), 'provider@example.org');
+    $this->assertSame(200, $zero_response->getStatusCode());
+    $zero_data = json_decode((string) $zero_response->getContent(), TRUE);
+    $this->assertSame('0', $zero_data['request_id']);
+    $this->assertSame('0', $zero_data['description']);
+
+    // Empty canonical fields resolve to NULL.
+    $empty_report = $this->report();
+    $empty_response = $this->send('authenticateServiceProvider', 'POST', $empty_report->uuid(), 'provider@example.org');
+    $this->assertSame(200, $empty_response->getStatusCode());
+    $empty_data = json_decode((string) $empty_response->getContent(), TRUE);
+    $this->assertNull($empty_data['request_id']);
+    $this->assertNull($empty_data['description']);
+  }
+
+  /**
+   * Legacy field_request_id and field_description work as fallback only.
+   */
+  public function testAuthenticatedResponseFallsBackToLegacyFields(): void {
+    $this->attachNodeField('field_request_id', 'string');
+    $this->attachNodeField('field_description', 'text_long');
+
+    $legacy_only = Node::create([
+      'type' => 'service_request',
+      'title' => 'Legacy fields report',
+      'uid' => 0,
+      'status' => 1,
+      'field_service_provider' => $this->provider->id(),
+      'field_request_id' => 'LEGACY-7',
+      'field_description' => [
+        'value' => 'Legacy description text.',
+        'format' => 'plain_text',
+      ],
+    ]);
+    $legacy_only->save();
+
+    $legacy_response = $this->send('authenticateServiceProvider', 'POST', $legacy_only->uuid(), 'provider@example.org');
+    $this->assertSame(200, $legacy_response->getStatusCode());
+    $legacy_data = json_decode((string) $legacy_response->getContent(), TRUE);
+    $this->assertSame('LEGACY-7', $legacy_data['request_id']);
+    $this->assertSame('Legacy description text.', $legacy_data['description']);
+
+    // Canonical fields take precedence over legacy fields when populated,
+    // and empty canonical values still fall back to legacy values.
+    $this->attachNodeField('request_id', 'string');
+    $this->attachNodeField('body', 'text_with_summary');
+
+    $both = Node::create([
+      'type' => 'service_request',
+      'title' => 'Both fields report',
+      'uid' => 0,
+      'status' => 1,
+      'field_service_provider' => $this->provider->id(),
+      'request_id' => 'CANON-9',
+      'field_request_id' => 'LEGACY-9',
+      'body' => [
+        'value' => 'Canonical body text.',
+        'format' => 'plain_text',
+      ],
+      'field_description' => [
+        'value' => 'Legacy body text.',
+        'format' => 'plain_text',
+      ],
+    ]);
+    $both->save();
+
+    $both_response = $this->send('authenticateServiceProvider', 'POST', $both->uuid(), 'provider@example.org');
+    $this->assertSame(200, $both_response->getStatusCode());
+    $both_data = json_decode((string) $both_response->getContent(), TRUE);
+    $this->assertSame('CANON-9', $both_data['request_id']);
+    $this->assertSame('Canonical body text.', $both_data['description']);
+
+    $fallback = Node::create([
+      'type' => 'service_request',
+      'title' => 'Empty canonical fallback report',
+      'uid' => 0,
+      'status' => 1,
+      'field_service_provider' => $this->provider->id(),
+      'request_id' => '   ',
+      'field_request_id' => 'FALLBACK-10',
+      'body' => [
+        'value' => "  \t\n ",
+        'format' => 'plain_text',
+      ],
+      'field_description' => [
+        'value' => 'Fallback description text.',
+        'format' => 'plain_text',
+      ],
+    ]);
+    $fallback->save();
+
+    $fallback_response = $this->send('authenticateServiceProvider', 'POST', $fallback->uuid(), 'provider@example.org');
+    $this->assertSame(200, $fallback_response->getStatusCode());
+    $fallback_data = json_decode((string) $fallback_response->getContent(), TRUE);
+    $this->assertSame('FALLBACK-10', $fallback_data['request_id']);
+    $this->assertSame('Fallback description text.', $fallback_data['description']);
+  }
+
+  /**
+   * Attaches a field to service_request nodes for payload assertions.
+   */
+  private function attachNodeField(string $field_name, string $field_type): void {
+    if (!FieldStorageConfig::loadByName('node', $field_name)) {
+      FieldStorageConfig::create([
+        'field_name' => $field_name,
+        'entity_type' => 'node',
+        'type' => $field_type,
+      ])->save();
+    }
+    if (!FieldConfig::loadByName('node', 'service_request', $field_name)) {
+      FieldConfig::create([
+        'field_name' => $field_name,
+        'entity_type' => 'node',
+        'bundle' => 'service_request',
+        'label' => $field_name,
+      ])->save();
+    }
+  }
+
+  /**
    * Counts real database flood rows, including the initially absent table.
    */
   private function floodCount(?string $event = NULL): int {

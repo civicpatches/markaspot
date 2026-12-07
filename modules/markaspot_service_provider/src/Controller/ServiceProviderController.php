@@ -17,6 +17,7 @@ use Drupal\Core\Datetime\DateFormatterInterface;
 use Drupal\Core\Mail\MailManagerInterface;
 use Drupal\markaspot_service_provider\Event\ServiceProviderResponseEvent;
 use Drupal\markaspot_service_provider\ServiceProviderOrganisationScopeHelper;
+use Drupal\node\NodeInterface;
 use Drupal\taxonomy\TermInterface;
 
 /**
@@ -447,8 +448,8 @@ class ServiceProviderController extends ControllerBase {
       'changed' => $node->getChangedTime(),
       'authenticated' => TRUE,
 
-          // Request ID.
-      'request_id' => $node->hasField('field_request_id') ? $node->get('field_request_id')->value : NULL,
+          // Request ID (canonical base field first, legacy fallback).
+      'request_id' => $this->firstNonEmptyFieldValue($node, ['request_id', 'field_request_id']),
 
           // Status with term name.
       'status' => [
@@ -468,8 +469,8 @@ class ServiceProviderController extends ControllerBase {
           // Geolocation.
       'geolocation' => $this->getGeolocation($node),
 
-          // Description.
-      'description' => $node->hasField('field_description') ? $node->get('field_description')->value : NULL,
+          // Description (canonical body field first, legacy fallback).
+      'description' => $this->firstNonEmptyFieldValue($node, ['body', 'field_description']),
 
           // Photos/Media.
       'photos' => $this->getMediaUrls($node),
@@ -498,6 +499,32 @@ class ServiceProviderController extends ControllerBase {
     $response_data['last_note_from_sp'] = $last_note_from_sp;
 
     return $response_data;
+  }
+
+  /**
+   * Returns the first non-empty scalar value from candidate node fields.
+   *
+   * @param \Drupal\node\NodeInterface $node
+   *   The service request node.
+   * @param string[] $field_names
+   *   Field names checked in order of preference.
+   *
+   * @return string|null
+   *   The field value, or NULL when none of the fields have a non-empty value.
+   */
+  protected function firstNonEmptyFieldValue(NodeInterface $node, array $field_names): ?string {
+    foreach ($field_names as $field_name) {
+      if ($node->hasField($field_name) && !$node->get($field_name)->isEmpty()) {
+        $value = $node->get($field_name)->value;
+        if (is_string($value) && trim($value) !== '') {
+          return $value;
+        }
+        if (is_int($value) || is_float($value)) {
+          return (string) $value;
+        }
+      }
+    }
+    return NULL;
   }
 
   /**
