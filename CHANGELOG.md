@@ -1,5 +1,19 @@
 # Changelog
 
+## [11.9.270](https://github.com/civicpatches/markaspot/compare/11.9.269...11.9.270) (2026-12-07)
+
+### Features
+
+* **publisher:** add weekday publication pause and system revision audit ([ed44bbe](https://github.com/civicpatches/markaspot/commit/ed44bbec2ce92dcebd0daff2aba5a0798c512c3e))
+
+### Bug Fixes
+
+* **ai:** filter common report nouns from PII name redaction candidates ([3b3ee85](https://github.com/civicpatches/markaspot/commit/3b3ee852e6c9aa8b88f8d8ce9b3a4319d1c5010e))
+* **cache:** keep requests that carry an API key out of the page cache ([a0d01a7](https://github.com/civicpatches/markaspot/commit/a0d01a7b4373a7d686b10ff7bef9f8059c2b0ff9))
+* **nuxt:** require CSRF header token on content translation creation ([066290c](https://github.com/civicpatches/markaspot/commit/066290c5a16161ec6758f272d00b0d2e8f312a6a))
+* **service-provider:** read canonical request_id and body fields in response payload ([0e74c94](https://github.com/civicpatches/markaspot/commit/0e74c94da19d441dc499a0fe1f286583990619bc))
+* **vision:** return 422 image_rejected on provider content-safety refusals ([f9beda3](https://github.com/civicpatches/markaspot/commit/f9beda326a01d006ea201c2aa6d8ba1187afe9c3))
+
 ## [11.9.269](https://github.com/civicpatches/markaspot/compare/11.9.268...11.9.269) (2026-12-06)
 
 ### Features
