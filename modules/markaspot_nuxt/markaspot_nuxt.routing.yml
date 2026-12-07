@@ -409,6 +409,7 @@ markaspot_nuxt.content_translation_create:
   methods: [POST]
   requirements:
     _custom_access: '\Drupal\markaspot_nuxt\Controller\ContentTranslationController::accessCheck'
+    _csrf_request_header_token: 'TRUE'
     entity_type: '[a-z_]+'
     uuid: '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
     langcode: '[a-z]{2}(-[A-Z]{2})?'
