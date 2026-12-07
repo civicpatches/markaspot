@@ -419,6 +419,17 @@ final class NameCandidateFilterTest extends UnitTestCase {
   }
 
   /**
+   * The given-name cue requires an uppercase initial on every PCRE2 version.
+   */
+  public function testGivenNameCueStaysCaseSensitive(): void {
+    $this->assertFalse(NameCandidateFilter::shouldRedact('Muell', 'Dr liegt Muell im Park.'));
+    $this->assertFalse(NameCandidateFilter::shouldRedact('Muell', 'Kontakt liegt Muell im Park.'));
+    $this->assertFalse(NameCandidateFilter::shouldRedact('Muell', 'Gemeldet von viel Muell'));
+    $this->assertTrue(NameCandidateFilter::shouldRedact('Muell', 'Herr Peter Muell'));
+    $this->assertTrue(NameCandidateFilter::shouldRedact('Muell', 'Kontakt: Erika Muell'));
+  }
+
+  /**
    * Context safeguards stay strictly linear on repeated titles and spaces.
    */
   public function testContextSafeguardsRemainLinearOnAdversarialInputs(): void {

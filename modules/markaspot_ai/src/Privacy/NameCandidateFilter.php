@@ -340,7 +340,9 @@ final class NameCandidateFilter {
     $title_words = '(?:Herrn?|Frau|Hr\.?|Fr\.?|Fam\.?|Familie|Eheleute|Nachbarn?|Nachbarin|Hausmeister|Mr\.?|Mrs\.?|Ms\.?|Miss|Monsieur|Madame|Mademoiselle|M\.|Mme|Mlle|Dhr\.?|Mevr\.?|Dr\.?|Prof\.?)';
     $dot_titles = '(?:Hr\.|Fr\.|Fam\.|M\.|Dr\.|Prof\.)';
     $academic = '(?:Dr\.?|Prof\.?)';
-    $given_name = '(?:\s++[\p{Lu}][\p{L}.-]{0,30})?';
+    // Keep the uppercase check case-sensitive. PCRE2 10.45+ treats \p{Lu}
+    // as any cased letter under /i.
+    $given_name = '(?:\s++(?-i:\p{Lu})[\p{L}.-]{0,30})?';
 
     $patterns = [
       // Dotted titles allow optional space ("Dr.Muell", "Hr.Muell").
@@ -350,7 +352,7 @@ final class NameCandidateFilter {
       // Explicit contact / reporter attribution cues with optional given name.
       // Allows immediate opening quote ("Kontakt„Muell“") while requiring a
       // colon for "Von:" so "Ablagerung von Muell" does not match.
-      '/(?<!\p{L})(?:(?:Kontakt|Name|Ansprechpartner(?:in)?|Absender|Gemeldet\s++von|Meldung\s++von)(?:\s*+[:,-]\s*+|\s++|(?=["\'„“«»(]))|Von\s*+:\s*+)(?:[\p{Lu}][\p{L}.-]{0,30}\s++)?' . $open_quote . $escaped . '(?!\p{L})/iu',
+      '/(?<!\p{L})(?:(?:Kontakt|Name|Ansprechpartner(?:in)?|Absender|Gemeldet\s++von|Meldung\s++von)(?:\s*+[:,-]\s*+|\s++|(?=["\'„“«»(]))|Von\s*+:\s*+)(?:(?-i:\p{Lu})[\p{L}.-]{0,30}\s++)?' . $open_quote . $escaped . '(?!\p{L})/iu',
     ];
 
     foreach ($patterns as $pattern) {
