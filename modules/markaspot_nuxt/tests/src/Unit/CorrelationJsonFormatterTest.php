@@ -76,6 +76,35 @@ final class CorrelationJsonFormatterTest extends UnitTestCase {
   }
 
   /**
+   * Scheme addresses are redacted through spaces and internal apostrophes.
+   */
+  public function testSchemeAddressesAreRedactedToTheEnd(): void {
+    $formatter = new CorrelationJsonFormatter(new LogMessageParser());
+    $cases = [
+      "Could not load metadata from 'public://2026-12/Erika Mustermann Foto 1.jpg' because it does not exist." =>
+        "Could not load metadata from 'public://[redacted]' because it does not exist.",
+      'Could not load metadata from public://2026-12/Erika Mustermann Foto 1.jpg' =>
+        'Could not load metadata from public://[redacted]',
+      'Could not load metadata from "private://2026-12/Erika Mustermann Foto 1.jpg" because it does not exist.' =>
+        'Could not load metadata from "private://[redacted]" because it does not exist.',
+      'Could not load metadata from temporary://2026-12/Erika Mustermann Foto 1.jpg' =>
+        'Could not load metadata from temporary://[redacted]',
+      "Could not load metadata from 'public://x/O'Brien Anna.jpg' because it does not exist." =>
+        "Could not load metadata from 'public://[redacted]' because it does not exist.",
+      "Missing public://a b.jpg\nnext line" => "Missing public://[redacted]\nnext line",
+      's3://bucket/Erika Mustermann.pdf' => 's3://[redacted]',
+    ];
+    foreach ($cases as $message => $expected) {
+      $record = new LogRecord(new \DateTimeImmutable(), 'test', Level::Error, $message);
+      $line = $formatter->format($record);
+      $this->assertSame($expected, json_decode($line, TRUE, 512, JSON_THROW_ON_ERROR)['message']);
+      foreach (['Erika', 'Mustermann', 'Brien', 'Anna'] as $forbidden) {
+        $this->assertStringNotContainsString($forbidden, $line);
+      }
+    }
+  }
+
+  /**
    * Each batch record remains one line, with valid JSON for malformed UTF-8.
    */
   public function testBatchAndLevels(): void {

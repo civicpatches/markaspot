@@ -82,14 +82,18 @@ final class CorrelationJsonFormatter implements FormatterInterface {
    * Removes common personal identifiers and credential literals from messages.
    */
   private function redact(string $message): string {
-    return preg_replace([
-      '~https?://[^\s<>"\']+~i',
-      '/[A-Z0-9.!#$%&\'*+\/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i',
-      '/\b(?:\d{1,3}\.){3}\d{1,3}\b/',
-      '/\b(?:[a-f0-9]{0,4}:){2,}[a-f0-9:.]*\b/i',
-      '/\bBearer\s+\S+/i',
-      '/(?<![a-z0-9])(?:cookie|authorization|user-agent|token|password|secret|api_key|apikey|x-api-key|pass)\s*[:=]\s*[^\r\n]*/i',
-    ], '[redacted]', $message);
+    $rules = [
+      // Keep the scheme. Redact through spaces to the last matching quote on
+      // the line, leaving it intact to handle apostrophes in file names.
+      // Unquoted addresses run to the line end. Newlines always stop redaction.
+      '~(["\'])?\b([a-z][a-z0-9+.\-]*://)(?(1)[^\r\n]*(?=\1)|[^\r\n]*)~i' => '$1$2[redacted]',
+      '/[A-Z0-9.!#$%&\'*+\/=?^_`{|}~-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i' => '[redacted]',
+      '/\b(?:\d{1,3}\.){3}\d{1,3}\b/' => '[redacted]',
+      '/\b(?:[a-f0-9]{0,4}:){2,}[a-f0-9:.]*\b/i' => '[redacted]',
+      '/\bBearer\s+\S+/i' => '[redacted]',
+      '/(?<![a-z0-9])(?:cookie|authorization|user-agent|token|password|secret|api_key|apikey|x-api-key|pass)\s*[:=]\s*[^\r\n]*/i' => '[redacted]',
+    ];
+    return preg_replace(array_keys($rules), array_values($rules), $message);
   }
 
   /**
