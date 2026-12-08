@@ -381,6 +381,69 @@ final class DemoWorkspaceSeedResetKernelTest extends KernelTestBase {
   }
 
   /**
+   * Re-seeding evicts report revisions cached during the transaction.
+   */
+  #[DataProvider('seedTransactionOutcomes')]
+  public function testReseedClearsStaleReportEntityCache(bool $rollBack): void {
+    $this->enableModules(['markaspot_fastmap_seed_cache_test']);
+    $seed = DemoSeed::fromFile($this->seedDir . '/demo-school-routes.yml');
+    $groupId = $this->seeder()->seed($seed)['group_id'];
+    $originalVids = array_map(static fn(NodeInterface $node): int => (int) $node->getRevisionId(), $this->reports($groupId));
+    $this->assertCount(count($seed->data['reports']), $originalVids);
+
+    $this->container->get('state')->set('markaspot_fastmap_seed_cache_test.outcome', $rollBack ? 'rollback' : 'commit');
+    $error = NULL;
+    try {
+      $this->seeder()->seed($seed);
+    }
+    catch (\RuntimeException $e) {
+      $error = $e;
+    }
+    if ($rollBack) {
+      $this->assertNotNull($error);
+      $this->assertStringContainsString('Seed cache test forced rollback.', $error->getMessage());
+    }
+    elseif ($error !== NULL) {
+      throw $error;
+    }
+
+    $database = $this->container->get('database');
+    $entityTypeManager = $this->container->get('entity_type.manager');
+    $nodeType = $entityTypeManager->getDefinition('node');
+    $storage = $entityTypeManager->createHandlerInstance($nodeType->getStorageClass(), $nodeType);
+    $cache = $this->container->get('cache.entity');
+    foreach ($originalVids as $nid => $originalVid) {
+      $vid = (int) $database->select('node_field_data', 'n')
+        ->fields('n', ['vid'])
+        ->condition('nid', $nid)
+        ->condition('default_langcode', 1)
+        ->execute()
+        ->fetchField();
+      if ($rollBack) {
+        $this->assertSame($originalVid, $vid);
+      }
+      else {
+        $this->assertGreaterThan($originalVid, $vid);
+      }
+      $cached = $cache->get('values:node:' . $nid);
+      if ($cached !== FALSE) {
+        $this->assertSame($vid, (int) $cached->data->getRevisionId(), sprintf('Report %s has a stale cached revision.', $nid));
+      }
+      $this->assertSame($vid, (int) $storage->load($nid)->getRevisionId());
+    }
+  }
+
+  /**
+   * Provides transaction outcomes for the cache regression test.
+   */
+  public static function seedTransactionOutcomes(): array {
+    return [
+      'commit' => [FALSE],
+      'rollback' => [TRUE],
+    ];
+  }
+
+  /**
    * Template demos stay outside the lifecycle, also with the switch on.
    *
    * The seeder creates its groups itself and never calls the provisioning

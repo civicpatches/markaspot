@@ -1,0 +1,7 @@
+name: Mark-a-Spot Demo Seed Cache Test
+type: module
+description: Simulates a concurrent entity cache write during demo seeding.
+package: Testing
+core_version_requirement: ^11
+dependencies:
+  - drupal:node

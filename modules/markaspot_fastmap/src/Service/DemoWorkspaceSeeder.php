@@ -10,6 +10,7 @@ use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\ContentEntityInterface;
 use Drupal\Core\Entity\EntityFieldManagerInterface;
+use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Entity\FieldableEntityInterface;
 use Drupal\Core\File\FileExists;
@@ -21,6 +22,7 @@ use Drupal\Core\Session\AccountSwitcherInterface;
 use Drupal\Core\State\StateInterface;
 use Drupal\group\PermissionScopeInterface;
 use Drupal\group\Entity\GroupInterface;
+use Drupal\group\Entity\GroupRelationshipInterface;
 use Drupal\group\Entity\GroupRoleInterface;
 use Drupal\markaspot_fastmap\Demo\DemoSeed;
 use Drupal\markaspot_fastmap\Demo\DemoWorkspace;
@@ -72,6 +74,13 @@ final class DemoWorkspaceSeeder {
    */
   private const MANUAL_MEDIA_PUBLICATION = 'markaspot_open311.media_publication_manual';
 
+  /**
+   * IDs touched by the current seed, deduplicated per entity type.
+   *
+   * @var array<string, array<int|string, int|string>>
+   */
+  private array $touchedEntityIds = [];
+
   public function __construct(
     private readonly EntityTypeManagerInterface $entityTypeManager,
     private readonly EntityFieldManagerInterface $entityFieldManager,
@@ -120,10 +129,85 @@ final class DemoWorkspaceSeeder {
           ]);
           throw new \RuntimeException(sprintf('Seeding "%s" failed: %s', $slug, $e->getMessage()), 0, $e);
         }
+        finally {
+          $this->resetTouchedEntityCaches();
+        }
       });
     }
     finally {
       $this->lock->release($lockName);
+    }
+  }
+
+  /**
+   * Evicts touched entities once the database transaction has ended.
+   */
+  private function resetTouchedEntityCaches(): void {
+    $touched = $this->touchedEntityIds;
+    $this->touchedEntityIds = [];
+    // Concurrent readers can repopulate the persistent cache with old rows
+    // during the transaction. A rollback can also leave uncommitted entities.
+    $reset = function () use ($touched): void {
+      foreach ($touched as $type => $ids) {
+        $this->entityTypeManager->getStorage($type)->resetCache(array_values($ids));
+      }
+    };
+    if ($this->database->inTransaction()) {
+      $this->database->transactionManager()->addPostTransactionCallback($reset);
+    }
+    else {
+      $reset();
+    }
+  }
+
+  /**
+   * Records an entity ID for cache eviction.
+   */
+  private function trackEntity(string $type, int|string|null $id): void {
+    if ($id !== NULL) {
+      $this->touchedEntityIds[$type][$id] = $id;
+    }
+  }
+
+  /**
+   * Saves an entity and records its ID, including on an exception from a hook.
+   */
+  private function saveEntity(EntityInterface $entity): void {
+    try {
+      $entity->save();
+    }
+    finally {
+      $this->trackEntity($entity->getEntityTypeId(), $entity->id());
+    }
+  }
+
+  /**
+   * Records relationships that save hooks or provisioning may change.
+   */
+  private function trackRelationships(array $properties, bool $includeMembers = FALSE): void {
+    $relationships = $this->entityTypeManager->getStorage('group_relationship')->loadByProperties($properties);
+    foreach ($relationships as $relationship) {
+      assert($relationship instanceof GroupRelationshipInterface);
+      $this->trackEntity('group_relationship', $relationship->id());
+      // Group re-saves a member when its relationship is added or deleted.
+      if ($includeMembers && $relationship->getPluginId() === 'group_membership') {
+        $this->trackEntity('user', $relationship->getEntityId());
+      }
+    }
+  }
+
+  /**
+   * Tracks memberships created by group insert hooks.
+   */
+  private function saveGroup(GroupInterface $group): void {
+    $isNew = $group->isNew();
+    try {
+      $this->saveEntity($group);
+    }
+    finally {
+      if ($isNew && $group->id() !== NULL) {
+        $this->trackRelationships(['gid' => $group->id()], TRUE);
+      }
     }
   }
 
@@ -207,6 +291,12 @@ final class DemoWorkspaceSeeder {
    */
   private function apply(DemoSeed $seed): array {
     $data = $seed->data;
+    if ($this->entityTypeManager->hasDefinition('configurable_language')) {
+      $languages = $this->entityTypeManager->getStorage('configurable_language')->loadMultiple($data['languages']);
+      foreach (array_diff($data['languages'], array_keys($languages)) as $langcode) {
+        $this->trackEntity('configurable_language', $langcode);
+      }
+    }
     $this->provisioning->ensureLanguagesExist($data['languages']);
 
     [$group, $created] = $this->upsertWorkspace($seed);
@@ -266,7 +356,7 @@ final class DemoWorkspaceSeeder {
     // request ID comes from the live node: IDs count per workspace and year.
     $config[DemoWorkspace::CONFIG_KEY]['showcase_request_id'] = $requestIds[$data['reports'][0]['key']] ?? NULL;
     $group->set('field_nuxt_config', $this->encode($config));
-    $group->save();
+    $this->saveEntity($group);
 
     if ($data['operator'] !== NULL && $this->legalNoticeGenerator !== NULL) {
       try {
@@ -384,14 +474,30 @@ final class DemoWorkspaceSeeder {
       $this->setIfField($group, 'field_jurisdiction_e_mail', $data['operator']['email']);
       $this->setIfField($group, 'field_jurisdiction_address', $data['operator']['address']);
     }
-    $group->save();
-
+    $this->saveGroup($group);
     if ($created) {
       // Needs the group ID: the signet lands in the group's logo directory.
       $this->provisioning->attachPlaceholderSignet($group, $slug, $data['template']);
-      $group->save();
+      $uri = 'public://jurisdictions/' . $group->id() . '/logos/signet.svg';
+      foreach ($this->entityTypeManager->getStorage('file')->loadByProperties(['uri' => $uri]) as $file) {
+        $this->trackEntity('file', $file->id());
+      }
+      $this->saveEntity($group);
     }
-    $this->provisioning->addApiUserMembership($group);
+
+    try {
+      $this->provisioning->addApiUserMembership($group);
+    }
+    finally {
+      $apiUsers = $this->entityTypeManager->getStorage('user')->loadByProperties(['name' => 'api_user']);
+      if ($apiUser = reset($apiUsers)) {
+        $this->trackRelationships([
+          'gid' => $group->id(),
+          'entity_id' => $apiUser->id(),
+          'plugin_id' => 'group_membership',
+        ], TRUE);
+      }
+    }
 
     return [$group, $created];
   }
@@ -462,7 +568,10 @@ final class DemoWorkspaceSeeder {
     if ($account->hasField('field_tos_accepted_at') && $account->get('field_tos_accepted_at')->isEmpty()) {
       $account->set('field_tos_accepted_at', $this->time->getRequestTime());
     }
-    $account->save();
+    if (!$account->isNew()) {
+      $this->trackRelationships(['plugin_id' => 'group_membership', 'entity_id' => $account->id()]);
+    }
+    $this->saveEntity($account);
 
     $relationshipStorage = $this->entityTypeManager->getStorage('group_relationship');
     $own = NULL;
@@ -471,14 +580,24 @@ final class DemoWorkspaceSeeder {
         $own = $membership;
         continue;
       }
+      $this->trackEntity('group_relationship', $membership->id());
       $membership->delete();
     }
     if ($own === NULL) {
-      $group->addMember($account, ['group_roles' => $roleIds]);
+      try {
+        $group->addMember($account, ['group_roles' => $roleIds]);
+      }
+      finally {
+        $this->trackRelationships([
+          'gid' => $group->id(),
+          'entity_id' => $account->id(),
+          'plugin_id' => 'group_membership',
+        ]);
+      }
     }
     elseif (array_column($own->get('group_roles')->getValue(), 'target_id') !== $roleIds) {
       $own->set('group_roles', $roleIds);
-      $own->save();
+      $this->saveEntity($own);
     }
   }
 
@@ -508,7 +627,7 @@ final class DemoWorkspaceSeeder {
       $this->setIfField($term, $field, $value);
     }
     $this->syncTranslations($term, $seed, static fn(string $langcode): array => ['name' => $names[$langcode]]);
-    $term->save();
+    $this->saveEntity($term);
     return $term;
   }
 
@@ -545,7 +664,8 @@ final class DemoWorkspaceSeeder {
         ]);
       }
       $org->set('label', $organisation['name']);
-      $org->save();
+      assert($org instanceof GroupInterface);
+      $this->saveGroup($org);
       $ids[$organisation['key']] = (int) $org->id();
     }
     return $ids;
@@ -593,11 +713,12 @@ final class DemoWorkspaceSeeder {
     if ($page instanceof NodeInterface && !$isNew) {
       $page->setNewRevision(FALSE);
     }
-    $page->save();
+    $this->saveEntity($page);
 
     if ($isNew || $groupCreated) {
       try {
-        $group->addRelationship($page, 'group_node:page');
+        $relationship = $group->addRelationship($page, 'group_node:page');
+        $this->trackEntity('group_relationship', $relationship->id());
       }
       catch (\Exception $e) {
         $this->logger->warning('Could not relate the demo start page to group @gid: @msg', [
@@ -651,12 +772,7 @@ final class DemoWorkspaceSeeder {
 
     // Status history is rebuilt below; internal remarks added in the
     // dashboard are dropped. Both old paragraph sets go after the save.
-    $oldParagraphIds = [];
-    foreach (['field_status_notes', 'field_internal_remark'] as $field) {
-      if ($node !== NULL && $node->hasField($field)) {
-        $oldParagraphIds = array_merge($oldParagraphIds, array_map('intval', array_column($node->get($field)->getValue(), 'target_id')));
-      }
-    }
+    $oldParagraphIds = $node !== NULL ? $this->reportParagraphIds($node) : [];
 
     $notes = [];
     $paragraphStorage = $this->entityTypeManager->getStorage('paragraph');
@@ -669,7 +785,7 @@ final class DemoWorkspaceSeeder {
       ]);
       $this->setIfField($paragraph, 'field_status_term', ['target_id' => $statusIds[$entry['status']]]);
       $this->setIfField($paragraph, 'field_status_note', ['value' => $entry['note'][$default], 'format' => 'plain_text']);
-      $paragraph->save();
+      $this->saveEntity($paragraph);
       $notes[] = ['target_id' => $paragraph->id(), 'target_revision_id' => $paragraph->getRevisionId()];
     }
 
@@ -706,7 +822,7 @@ final class DemoWorkspaceSeeder {
     // hook in service_request finds its note already present and adds none.
     $this->setIfField($node, 'field_status_notes', $notes);
     $this->setIfField($node, 'field_status', ['target_id' => $finalStatus]);
-    $node->save();
+    $this->saveReport($node);
     // Seed photos have an explicit editorial decision, but only publish once
     // their report exists. A failed report save leaves an unpublished upload.
     if ($mediaId !== NULL) {
@@ -718,7 +834,7 @@ final class DemoWorkspaceSeeder {
       $photo = $this->entityTypeManager->getStorage('media')->loadUnchanged($mediaId);
       if ($stored->isPublished()) {
         $photo->setPublished();
-        $photo->save();
+        $this->saveEntity($photo);
       }
     }
 
@@ -744,7 +860,7 @@ final class DemoWorkspaceSeeder {
       $saved->setNewRevision(TRUE);
       $saved->setRevisionUserId(0);
       $saved->setRevisionCreationTime($this->time->getRequestTime());
-      $saved->save();
+      $this->saveReport($saved);
       $saved = $nodeStorage->loadUnchanged($node->id());
     }
 
@@ -759,15 +875,61 @@ final class DemoWorkspaceSeeder {
       ->condition('nid', $saved->id())->execute();
     foreach (array_keys($revision_ids) as $revision_id) {
       if ((int) $revision_id !== (int) $saved->getRevisionId()) {
+        $revision = $nodeStorage->loadRevision($revision_id);
+        if ($revision instanceof NodeInterface) {
+          foreach ($this->reportParagraphIds($revision) as $id) {
+            $this->trackEntity('paragraph', $id);
+          }
+        }
         $nodeStorage->deleteRevision($revision_id);
       }
     }
     $staleParagraphs = array_diff($oldParagraphIds, array_map('intval', array_column($notes, 'target_id')));
     if ($staleParagraphs !== []) {
+      foreach ($staleParagraphs as $id) {
+        $this->trackEntity('paragraph', $id);
+      }
       $paragraphStorage->delete($paragraphStorage->loadMultiple($staleParagraphs));
     }
 
     return $saved instanceof NodeInterface ? $saved : $node;
+  }
+
+  /**
+   * Saves a report and tracks side effects of node save hooks.
+   */
+  private function saveReport(NodeInterface $node): void {
+    $relationshipProperties = ['plugin_id' => 'group_node:service_request'];
+    if (!$node->isNew()) {
+      $this->trackRelationships($relationshipProperties + ['entity_id' => $node->id()]);
+    }
+    try {
+      $this->saveEntity($node);
+    }
+    finally {
+      if ($node->id() !== NULL) {
+        $this->trackRelationships($relationshipProperties + ['entity_id' => $node->id()]);
+      }
+      foreach ($this->reportParagraphIds($node) as $id) {
+        $this->trackEntity('paragraph', $id);
+      }
+    }
+  }
+
+  /**
+   * Returns the paragraph IDs referenced by a report revision.
+   *
+   * @return int[]
+   *   Status note and internal remark IDs.
+   */
+  private function reportParagraphIds(NodeInterface $node): array {
+    $ids = [];
+    foreach (['field_status_notes', 'field_internal_remark'] as $field) {
+      if ($node->hasField($field)) {
+        $ids = array_merge($ids, array_map('intval', array_column($node->get($field)->getValue(), 'target_id')));
+      }
+    }
+    return $ids;
   }
 
   /**
@@ -850,7 +1012,7 @@ final class DemoWorkspaceSeeder {
     }
     $media->set('name', $report['title'][$default]);
     $media->setUnpublished();
-    $media->save();
+    $this->saveEntity($media);
     $this->keyValueFactory->get(self::MANUAL_MEDIA_PUBLICATION)->set($media->id(), TRUE);
 
     return (int) $media->id();
@@ -889,7 +1051,7 @@ final class DemoWorkspaceSeeder {
     $file->set('filemime', (string) (mime_content_type($source) ?: 'application/octet-stream'));
     $file->set('filesize', filesize($source));
     $file->set('status', 1);
-    $file->save();
+    $this->saveEntity($file);
     return $file;
   }
 
