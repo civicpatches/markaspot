@@ -1304,8 +1304,10 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
     $slug = trim($data['slug'] ?? '');
     $email = trim($data['email'] ?? '');
     $categories = $data['categories'] ?? [];
-    $lat = max(-90.0, min(90.0, (float) ($data['lat'] ?? 0)));
-    $lng = max(-180.0, min(180.0, (float) ($data['lng'] ?? 0)));
+    $rawLat = is_numeric($data['lat'] ?? NULL) ? (float) $data['lat'] : NULL;
+    $rawLng = is_numeric($data['lng'] ?? NULL) ? (float) $data['lng'] : NULL;
+    $lat = max(-90.0, min(90.0, (float) ($rawLat ?? 0.0)));
+    $lng = max(-180.0, min(180.0, (float) ($rawLng ?? 0.0)));
     $zoom = (int) ($data['zoom'] ?? 13);
     $template = self::resolveTemplate(is_string($data['template'] ?? NULL) ? $data['template'] : '');
     $requestedLang = $data['language'] ?? '';
@@ -1359,7 +1361,16 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
       throw new \RuntimeException('Maximum ' . self::MAX_CATEGORIES . ' categories allowed');
     }
 
-    $boundaryJson = $this->buildBoundaryJson($boundary, $name);
+    $resolvedBoundary = WorkspaceBoundary::resolve($boundary, $rawLat, $rawLng);
+    if ($resolvedBoundary['used_fallback']) {
+      $this->logger->info('Using @radius km fallback circle boundary for workspace @slug (@lat, @lng).', [
+        '@radius' => WorkspaceBoundary::FALLBACK_RADIUS_KM,
+        '@slug' => $slug,
+        '@lat' => round($lat, 4),
+        '@lng' => round($lng, 4),
+      ]);
+    }
+    $boundaryJson = $this->buildBoundaryJson($resolvedBoundary['geometry'], $name);
 
     // Provisioning invariant: while the lifecycle switch is on, no customer
     // workspace is created without a valid acceptance, whoever calls this.
@@ -3521,24 +3532,7 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
    *   GeoJSON Polygon geometry.
    */
   public function generateCircleBoundary(float $lat, float $lng, float $radiusKm, int $points = 32): array {
-    $coords = [];
-    $latOffset = $radiusKm / 111.0;
-    $lngOffset = abs($lat) < 89.9 ? $radiusKm / (111.0 * cos(deg2rad($lat))) : $latOffset;
-
-    for ($i = 0; $i < $points; $i++) {
-      $angle = 2 * M_PI * $i / $points;
-      $coords[] = [
-        round($lng + $lngOffset * cos($angle), 6),
-        round($lat + $latOffset * sin($angle), 6),
-      ];
-    }
-    // Close the ring.
-    $coords[] = $coords[0];
-
-    return [
-      'type' => 'Polygon',
-      'coordinates' => [$coords],
-    ];
+    return WorkspaceBoundary::generateCircle($lat, $lng, $radiusKm, $points);
   }
 
   /**

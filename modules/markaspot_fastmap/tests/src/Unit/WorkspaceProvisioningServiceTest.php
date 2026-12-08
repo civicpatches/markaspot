@@ -1443,13 +1443,53 @@ class WorkspaceProvisioningServiceTest extends UnitTestCase {
   }
 
   /**
-   * Legacy pending signups cannot invent a radius during verification.
+   * Missing boundary without valid coordinates rejects before writes.
    */
-  public function testProvisioningRejectsMissingBoundaryBeforeWrites(): void {
+  public function testProvisioningRejectsMissingBoundaryWithoutCoordinatesBeforeWrites(): void {
     $this->database->expects($this->never())->method('startTransaction');
     $this->groupStorage->expects($this->never())->method('create');
     $this->expectException(\InvalidArgumentException::class);
-    $this->service->provisionWorkspace($this->validData(['boundary' => NULL]));
+    $this->service->provisionWorkspace($this->validData([
+      'boundary' => NULL,
+      'lat' => 0,
+      'lng' => 0,
+    ]));
+  }
+
+  /**
+   * Malformed boundary rejects before writes even when coordinates are valid.
+   */
+  public function testProvisioningRejectsMalformedBoundaryBeforeWrites(): void {
+    $this->database->expects($this->never())->method('startTransaction');
+    $this->groupStorage->expects($this->never())->method('create');
+    $this->expectException(\InvalidArgumentException::class);
+    $this->service->provisionWorkspace($this->validData([
+      'boundary' => ['type' => 'Point', 'coordinates' => [6.9, 50.9]],
+    ]));
+  }
+
+  /**
+   * Missing boundary with valid coordinates provisions a 10 km fallback circle.
+   */
+  public function testProvisioningUsesTenKmFallbackCircleWhenBoundaryIsNull(): void {
+    $createdGroupFields = NULL;
+    $this->setupSuccessfulProvisioning(42, 10, $createdGroupFields);
+
+    $result = $this->service->provisionWorkspace($this->validData([
+      'boundary' => NULL,
+      'lat' => 50.9,
+      'lng' => 6.9,
+    ]));
+
+    $this->assertEquals(42, $result['group_id']);
+    $boundary = json_decode($createdGroupFields['field_boundary'], TRUE, 512, JSON_THROW_ON_ERROR);
+    $this->assertSame('FeatureCollection', $boundary['type']);
+    $geometry = $boundary['features'][0]['geometry'];
+    $this->assertSame('Polygon', $geometry['type']);
+    $ring = $geometry['coordinates'][0];
+    $this->assertCount(33, $ring);
+    $lats = array_column($ring, 1);
+    $this->assertEqualsWithDelta(10.0 / 111.0, max($lats) - 50.9, 0.001);
   }
 
   /**

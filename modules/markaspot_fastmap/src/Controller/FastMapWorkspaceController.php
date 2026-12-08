@@ -334,11 +334,26 @@ class FastMapWorkspaceController extends ControllerBase {
       return new JsonResponse(['error' => $e->getMessage()], 400);
     }
 
+    $rawLat = is_numeric($data['lat'] ?? NULL) ? (float) $data['lat'] : NULL;
+    $rawLng = is_numeric($data['lng'] ?? NULL) ? (float) $data['lng'] : NULL;
     try {
-      $boundary = WorkspaceBoundary::validate($data['boundary'] ?? NULL);
+      $resolvedBoundary = WorkspaceBoundary::resolve($data['boundary'] ?? NULL, $rawLat, $rawLng);
     }
     catch (WorkspaceBoundaryException $e) {
+      $this->fastmapLogger->warning('Workspace signup rejected for @slug: @reason', [
+        '@slug' => $slug,
+        '@reason' => $e->getMessage(),
+      ]);
       return new JsonResponse(['error' => $e->getMessage(), 'code' => 'boundary_confirmation_required'], 422);
+    }
+    $boundary = $resolvedBoundary['geometry'];
+    if ($resolvedBoundary['used_fallback']) {
+      $this->fastmapLogger->info('Using @radius km fallback circle boundary for pending workspace @slug (@lat, @lng).', [
+        '@radius' => WorkspaceBoundary::FALLBACK_RADIUS_KM,
+        '@slug' => $slug,
+        '@lat' => round((float) $rawLat, 4),
+        '@lng' => round((float) $rawLng, 4),
+      ]);
     }
 
     // Validate optional explicit category icons: index-aligned with the
@@ -756,6 +771,9 @@ class FastMapWorkspaceController extends ControllerBase {
         return $this->releasePendingSignup((int) $record['id'], $token, (int) $record['created']);
       }
       catch (WorkspaceBoundaryException $e) {
+        $this->fastmapLogger->warning('Workspace verification rejected due to boundary validation: @reason', [
+          '@reason' => $e->getMessage(),
+        ]);
         return $this->sensitiveJsonResponse(['error' => $e->getMessage(), 'code' => 'boundary_confirmation_required'], 422);
       }
       catch (\RuntimeException $e) {

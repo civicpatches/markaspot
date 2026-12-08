@@ -354,12 +354,86 @@ class FastMapWorkspaceControllerTest extends UnitTestCase {
   }
 
   /**
-   * Boundary validation precedes pending signup, mail and provisioning writes.
+   * Missing boundary with valid coordinates falls back to a 10 km circle.
    */
-  public function testMissingBoundaryRequiresConfirmationBeforeSignup(): void {
+  public function testMissingBoundaryWithValidCoordinatesUsesFallbackCircle(): void {
+    $insertedFields = NULL;
+    $statement = $this->createMock(StatementInterface::class);
+    $statement->method('fetchField')->willReturn(FALSE);
+
+    $select = $this->createMock(SelectInterface::class);
+    $select->method('fields')->willReturnSelf();
+    $select->method('where')->willReturnSelf();
+    $select->method('range')->willReturnSelf();
+    $select->method('execute')->willReturn($statement);
+
+    $insert = $this->createMock(Insert::class);
+    $insert->method('fields')
+      ->willReturnCallback(function (array $fields) use (&$insertedFields, $insert) {
+        $insertedFields = $fields;
+        return $insert;
+      });
+    $insert->method('execute')->willReturn('1');
+
+    $delete = $this->createMock(Delete::class);
+    $delete->method('condition')->willReturnSelf();
+    $delete->method('execute')->willReturn(0);
+
+    $this->database->method('select')->willReturn($select);
+    $this->database->method('insert')->willReturn($insert);
+    $this->database->method('delete')->willReturn($delete);
+    $this->mailManager->method('mail')->willReturn(['result' => TRUE]);
+
+    $this->logger->expects($this->once())
+      ->method('info')
+      ->with(
+        $this->stringContains('fallback circle boundary'),
+        $this->callback(static fn(array $ctx) => ($ctx['@radius'] ?? NULL) === 10.0 && ($ctx['@slug'] ?? NULL) === 'test-ws')
+      );
+
+    $request = Request::create('/api/fastmap/create-workspace', 'POST', [], [], [], [], json_encode($this->validRequestData(['boundary' => NULL])));
+    $response = $this->controller->createWorkspace($request);
+    $this->assertSame(202, $response->getStatusCode());
+
+    $this->assertIsArray($insertedFields);
+    $stored = json_decode($insertedFields['workspace_data'], TRUE);
+    $this->assertSame('Polygon', $stored['boundary']['type'] ?? NULL);
+    $this->assertCount(33, $stored['boundary']['coordinates'][0] ?? []);
+  }
+
+  /**
+   * Missing boundary without valid coordinates rejects and logs a warning.
+   */
+  public function testMissingBoundaryWithoutCoordinatesRequiresConfirmationBeforeSignup(): void {
     $this->database->expects($this->never())->method('insert');
     $this->mailManager->expects($this->never())->method('mail');
-    $request = Request::create('/api/fastmap/create-workspace', 'POST', [], [], [], [], json_encode($this->validRequestData(['boundary' => NULL])));
+    $this->logger->expects($this->once())
+      ->method('warning')
+      ->with($this->stringContains('Workspace signup rejected'), $this->arrayHasKey('@slug'));
+
+    $request = Request::create('/api/fastmap/create-workspace', 'POST', [], [], [], [], json_encode($this->validRequestData([
+      'boundary' => NULL,
+      'lat' => 0,
+      'lng' => 0,
+    ])));
+    $response = $this->controller->createWorkspace($request);
+    $this->assertSame(422, $response->getStatusCode());
+    $this->assertSame('boundary_confirmation_required', json_decode($response->getContent(), TRUE)['code']);
+  }
+
+  /**
+   * Malformed non-NULL boundary still fails even when coordinates are valid.
+   */
+  public function testMalformedBoundaryRejectsBeforeSignup(): void {
+    $this->database->expects($this->never())->method('insert');
+    $this->mailManager->expects($this->never())->method('mail');
+    $this->logger->expects($this->once())
+      ->method('warning')
+      ->with($this->stringContains('Workspace signup rejected'), $this->arrayHasKey('@slug'));
+
+    $request = Request::create('/api/fastmap/create-workspace', 'POST', [], [], [], [], json_encode($this->validRequestData([
+      'boundary' => ['type' => 'Point', 'coordinates' => [6.9, 50.9]],
+    ])));
     $response = $this->controller->createWorkspace($request);
     $this->assertSame(422, $response->getStatusCode());
     $this->assertSame('boundary_confirmation_required', json_decode($response->getContent(), TRUE)['code']);
