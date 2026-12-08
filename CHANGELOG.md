@@ -1,5 +1,17 @@
 # Changelog
 
+## [11.9.271](https://github.com/civicpatches/markaspot/compare/11.9.270...11.9.271) (2026-12-08)
+
+### Bug Fixes
+
+* **ai:** filter common report nouns from PII name redaction candidates ([3d7d7b3](https://github.com/civicpatches/markaspot/commit/3d7d7b3dd9fa6f98a23cabd95f11fd0620d24908))
+* **ai:** keep the PII given-name cue case-sensitive on PCRE2 10.45 and later ([22687e3](https://github.com/civicpatches/markaspot/commit/22687e391f33e7b871adbbf408b5644417ef9ef7))
+* **fastmap:** clear entity caches after the demo workspace seed transaction ([53d6436](https://github.com/civicpatches/markaspot/commit/53d6436a4053027bfc10cc3c137039a10f6d6e8c))
+* **fastmap:** fall back to a 10 km circle boundary when geocoding returns coordinates only ([fe78c95](https://github.com/civicpatches/markaspot/commit/fe78c9589b91e312b70b1eec522cdc166004784a))
+* **fastmap:** omit location data from fallback boundary logs ([079929b](https://github.com/civicpatches/markaspot/commit/079929b0fc755ac5ed106a32671cc5621687238f))
+* **logging:** redact the full path of scheme addresses in log messages ([31bcf61](https://github.com/civicpatches/markaspot/commit/31bcf6186f18eb44475e777cd663e7327c8ead68))
+* **logging:** redact the whole message when a redaction pattern fails ([c113e5f](https://github.com/civicpatches/markaspot/commit/c113e5fa06b0e4c44b4b8fc893120d83d8574fe6))
+
 ## [11.9.270](https://github.com/civicpatches/markaspot/compare/11.9.269...11.9.270) (2026-12-07)
 
 ### Features
