@@ -387,8 +387,8 @@ class FastMapWorkspaceControllerTest extends UnitTestCase {
     $this->logger->expects($this->once())
       ->method('info')
       ->with(
-        $this->stringContains('fallback circle boundary'),
-        $this->callback(static fn(array $ctx) => ($ctx['@radius'] ?? NULL) === 10.0 && ($ctx['@slug'] ?? NULL) === 'test-ws')
+        'Using @radius km fallback circle boundary for pending workspace.',
+        $this->identicalTo(['@radius' => 10.0])
       );
 
     $request = Request::create('/api/fastmap/create-workspace', 'POST', [], [], [], [], json_encode($this->validRequestData(['boundary' => NULL])));

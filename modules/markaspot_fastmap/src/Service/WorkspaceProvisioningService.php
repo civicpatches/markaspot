@@ -1363,11 +1363,8 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
 
     $resolvedBoundary = WorkspaceBoundary::resolve($boundary, $rawLat, $rawLng);
     if ($resolvedBoundary['used_fallback']) {
-      $this->logger->info('Using @radius km fallback circle boundary for workspace @slug (@lat, @lng).', [
+      $this->logger->info('Using @radius km fallback circle boundary for workspace.', [
         '@radius' => WorkspaceBoundary::FALLBACK_RADIUS_KM,
-        '@slug' => $slug,
-        '@lat' => round($lat, 4),
-        '@lng' => round($lng, 4),
       ]);
     }
     $boundaryJson = $this->buildBoundaryJson($resolvedBoundary['geometry'], $name);

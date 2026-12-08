@@ -348,11 +348,8 @@ class FastMapWorkspaceController extends ControllerBase {
     }
     $boundary = $resolvedBoundary['geometry'];
     if ($resolvedBoundary['used_fallback']) {
-      $this->fastmapLogger->info('Using @radius km fallback circle boundary for pending workspace @slug (@lat, @lng).', [
+      $this->fastmapLogger->info('Using @radius km fallback circle boundary for pending workspace.', [
         '@radius' => WorkspaceBoundary::FALLBACK_RADIUS_KM,
-        '@slug' => $slug,
-        '@lat' => round((float) $rawLat, 4),
-        '@lng' => round((float) $rawLng, 4),
       ]);
     }
 
