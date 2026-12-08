@@ -105,6 +105,32 @@ final class CorrelationJsonFormatterTest extends UnitTestCase {
   }
 
   /**
+   * A PCRE error redacts the whole message and still produces valid JSON.
+   */
+  public function testRedactionFailureFallsBackToRedacted(): void {
+    $formatter = new CorrelationJsonFormatter(new LogMessageParser());
+    $previous = ini_set('pcre.backtrack_limit', '1000');
+    try {
+      $message = "Could not load metadata from 'public://" . str_repeat('a', 20000) . " Erika Mustermann.jpg";
+      $record = new LogRecord(new \DateTimeImmutable(), 'test', Level::Error, $message);
+      $line = $formatter->format($record);
+      $this->assertSame('[redacted]', json_decode($line, TRUE, 512, JSON_THROW_ON_ERROR)['message']);
+      $this->assertStringNotContainsString('Erika', $line);
+      $this->assertStringNotContainsString('Mustermann', $line);
+    }
+    finally {
+      if ($previous !== FALSE) {
+        ini_set('pcre.backtrack_limit', $previous);
+      }
+    }
+
+    $message = "Could not load metadata from 'public://x/Erika Mustermann.jpg' because it does not exist.";
+    $record = new LogRecord(new \DateTimeImmutable(), 'test', Level::Error, $message);
+    $data = json_decode($formatter->format($record), TRUE, 512, JSON_THROW_ON_ERROR);
+    $this->assertSame("Could not load metadata from 'public://[redacted]' because it does not exist.", $data['message']);
+  }
+
+  /**
    * Each batch record remains one line, with valid JSON for malformed UTF-8.
    */
   public function testBatchAndLevels(): void {

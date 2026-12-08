@@ -93,7 +93,8 @@ final class CorrelationJsonFormatter implements FormatterInterface {
       '/\bBearer\s+\S+/i' => '[redacted]',
       '/(?<![a-z0-9])(?:cookie|authorization|user-agent|token|password|secret|api_key|apikey|x-api-key|pass)\s*[:=]\s*[^\r\n]*/i' => '[redacted]',
     ];
-    return preg_replace(array_keys($rules), array_values($rules), $message);
+    // Redact the whole message on PCRE errors to prevent leaks and exceptions.
+    return preg_replace(array_keys($rules), array_values($rules), $message) ?? '[redacted]';
   }
 
   /**
