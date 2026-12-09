@@ -846,6 +846,7 @@ final class AgentRecords {
         'value_after_name' => NULL,
       ])
       ->condition('capability', ProposalStore::DUPLICATE_CAPABILITY)
+      ->condition('kind', [EventKind::Proposed->value, EventKind::Accepted->value], 'IN')
       ->condition('category_after', $report)
       ->execute();
     foreach (['check', 'proposal', 'decision_block', 'event'] as $table) {
@@ -862,21 +863,22 @@ final class AgentRecords {
   public function orphanedReports(): array {
     $reports = [];
     $sources = [
-      ['table' => 'markaspot_agent_check', 'field' => 'nid', 'duplicate_only' => FALSE],
-      ['table' => 'markaspot_agent_proposal', 'field' => 'nid', 'duplicate_only' => FALSE],
-      ['table' => 'markaspot_agent_proposal', 'field' => 'target_nid', 'duplicate_only' => TRUE],
-      ['table' => 'markaspot_agent_decision_block', 'field' => 'nid', 'duplicate_only' => FALSE],
-      ['table' => 'markaspot_agent_event', 'field' => 'nid', 'duplicate_only' => FALSE],
-      ['table' => 'markaspot_agent_event', 'field' => 'category_after', 'duplicate_only' => TRUE],
-      ['table' => 'key_value', 'field' => 'name', 'duplicate_only' => FALSE],
+      ['markaspot_agent_check', 'nid', FALSE, FALSE],
+      ['markaspot_agent_proposal', 'nid', FALSE, FALSE],
+      ['markaspot_agent_proposal', 'target_nid', TRUE, FALSE],
+      ['markaspot_agent_decision_block', 'nid', FALSE, FALSE],
+      ['markaspot_agent_event', 'nid', FALSE, FALSE],
+      ['markaspot_agent_event', 'category_after', TRUE, TRUE],
+      ['key_value', 'name', FALSE, FALSE],
     ];
-    foreach ($sources as $source) {
-      $table = $source['table'];
-      $field = $source['field'];
+    foreach ($sources as [$table, $field, $duplicateOnly, $duplicateTargetEvents]) {
       $query = $this->database->select($table, 'r');
       $join = 'r.' . $field;
-      if ($source['duplicate_only']) {
+      if ($duplicateOnly) {
         $query->condition('r.capability', ProposalStore::DUPLICATE_CAPABILITY);
+      }
+      if ($duplicateTargetEvents) {
+        $query->condition('r.kind', [EventKind::Proposed->value, EventKind::Accepted->value], 'IN');
       }
       if ($table === 'key_value') {
         // Drupal creates this table on the first write.

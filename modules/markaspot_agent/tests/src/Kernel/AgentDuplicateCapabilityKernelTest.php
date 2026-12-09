@@ -14,6 +14,7 @@ use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
+use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
 use Drupal\markaspot_agent\ProposalStore;
@@ -364,6 +365,31 @@ final class AgentDuplicateCapabilityKernelTest extends AgentSessionTestBase {
       $this->assertNull($eventRow->category_after);
       $this->assertNull($eventRow->value_after_name);
     }
+
+    // A duplicate different_city event stores a destination group ID in
+    // category_after and must never be treated as an orphaned report ID.
+    $destGroupId = 999999;
+    $this->database->insert('markaspot_agent_event')->fields([
+      'recorded_at' => 1000,
+      'root_jurisdiction' => (int) $this->city->id(),
+      'nid' => (int) $incoming->id(),
+      'capability' => ProposalStore::DUPLICATE_CAPABILITY,
+      'kind' => EventKind::Obsolete->value,
+      'actor_kind' => ActorKind::System->value,
+      'category_after' => $destGroupId,
+      'value_after_name' => 'Other city',
+      'cause' => Cause::DifferentCity->value,
+    ])->execute();
+    $this->assertNotContains($destGroupId, $this->records->orphanedReports());
+    $this->records->deleteReport($destGroupId);
+    $retainedCity = $this->database->select('markaspot_agent_event', 'e')
+      ->fields('e', ['category_after'])
+      ->condition('nid', (int) $incoming->id())
+      ->condition('kind', EventKind::Obsolete->value)
+      ->condition('cause', Cause::DifferentCity->value)
+      ->execute()
+      ->fetchField();
+    $this->assertSame((string) $destGroupId, (string) $retainedCity);
   }
 
   /**

@@ -12,6 +12,7 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
+use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Record\DashboardActivityPayload;
 use Drupal\markaspot_nuxt\Access\VersionHistoryAccessCheck;
@@ -55,8 +56,11 @@ final class AgentActivityDetail {
         $targetIds[(int) $proposal['target_nid']] = (int) $proposal['target_nid'];
       }
     }
+    $duplicateTargetKinds = [EventKind::Proposed->value, EventKind::Accepted->value];
     foreach ($eventRows as $row) {
-      if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY && $row['category_after'] !== NULL) {
+      if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY
+        && in_array($row['kind'], $duplicateTargetKinds, TRUE)
+        && $row['category_after'] !== NULL) {
         $targetIds[(int) $row['category_after']] = (int) $row['category_after'];
       }
     }
@@ -125,8 +129,9 @@ final class AgentActivityDetail {
     $state = $latestProposal > $latestCheck
       ? $this->stateFromProposal($byCheck[$latestProposal])
       : ($detail[0]['state'] ?? NULL);
-    $events = array_map(static function (array $row) use ($report, $targetReadable): array {
+    $events = array_map(static function (array $row) use ($report, $targetReadable, $duplicateTargetKinds): array {
       $targetVisible = $row['capability'] !== ProposalStore::DUPLICATE_CAPABILITY
+        || !in_array($row['kind'], $duplicateTargetKinds, TRUE)
         || $targetReadable(isset($row['category_after']) ? (int) $row['category_after'] : NULL);
       return DashboardActivityPayload::event($row, $report, $targetVisible);
     }, $eventRows);

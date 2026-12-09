@@ -20,6 +20,7 @@ use Drupal\markaspot_agent\AgentSettings;
 use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\CityState;
+use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Exception\SettingsConflict;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\ActivityFilter;
@@ -91,8 +92,11 @@ final class AgentDashboardController implements EventSubscriberInterface {
     return UncachedReads::run(function () use ($root, $reader, $filter, $horizon, $todayStart): JsonResponse {
       $page = $this->activity->page($root, $filter);
       $ids = array_map('intval', array_filter(array_column($page['rows'], 'nid')));
+      $duplicateTargetKinds = [EventKind::Proposed->value, EventKind::Accepted->value];
       foreach ($page['rows'] as $row) {
-        if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY && $row['category_after'] !== NULL) {
+        if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY
+          && in_array($row['kind'], $duplicateTargetKinds, TRUE)
+          && $row['category_after'] !== NULL) {
           $ids[] = (int) $row['category_after'];
         }
       }
@@ -104,7 +108,8 @@ final class AgentDashboardController implements EventSubscriberInterface {
         $report = $context !== NULL && $context['city'] === $root
           && $context['report']?->access('view', $reader) ? $context['report'] : NULL;
         $targetVisible = TRUE;
-        if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY) {
+        if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY
+          && in_array($row['kind'], $duplicateTargetKinds, TRUE)) {
           $targetId = isset($row['category_after']) ? (int) $row['category_after'] : NULL;
           $targetContext = $targetId !== NULL ? ($current[$targetId] ?? NULL) : NULL;
           $targetVisible = $report !== NULL && $targetContext !== NULL && $targetContext['city'] === $root

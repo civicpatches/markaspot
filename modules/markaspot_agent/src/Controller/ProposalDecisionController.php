@@ -116,7 +116,8 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       }
       $keepNode = $keepNid === $nid ? $report : $targetNode;
       $closeNode = $keepNid === $nid ? $targetNode : $report;
-      return $this->access->canConfirmDuplicate($account, $closeNode, $keepNode, $root);
+      return $this->access->canReadDuplicateCard($account, $report, $targetNode, $root)
+        && $this->access->canConfirmDuplicate($account, $closeNode, $keepNode, $root);
     });
     if (!$authorized) {
       return new JsonResponse(['error' => 'not_found'], 404);
@@ -151,7 +152,8 @@ final class ProposalDecisionController implements EventSubscriberInterface {
           }
           $keepNode = $keepNid === $nid ? $report : $targetNode;
           $closeNode = $closeNid === $nid ? $report : $targetNode;
-          if (!$this->access->canConfirmDuplicate($account, $closeNode, $keepNode, $root)) {
+          if (!$this->access->canReadDuplicateCard($account, $report, $targetNode, $root)
+            || !$this->access->canConfirmDuplicate($account, $closeNode, $keepNode, $root)) {
             return new JsonResponse(['error' => 'not_found'], 404);
           }
           if (($requestedKeep !== NULL && $requestedKeep !== $keepNid)

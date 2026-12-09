@@ -257,7 +257,7 @@ final class AgentDuplicateCandidates {
         ->condition('s.field_status_target_id', $closedTids, 'NOT IN'));
     }
     $rows = $query->distinct()
-      ->fields('n', ['nid'])
+      ->fields('n', ['nid', 'created'])
       ->fields('g', ['field_geolocation_lat', 'field_geolocation_lng'])
       ->condition('n.type', 'service_request')
       ->condition('n.status', 1)
