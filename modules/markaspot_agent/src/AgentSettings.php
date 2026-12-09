@@ -219,8 +219,17 @@ final class AgentSettings {
         return FALSE;
       }
       $now = $this->time->getCurrentTime();
-      $this->requireDayBalance($city, $dayLimit, $now);
-      $this->database->update('markaspot_agent_city')->fields(['day_limit' => $dayLimit])
+      $balance = $this->requireDayBalance($city, $dayLimit, $now);
+      $fields = ['day_limit' => $dayLimit];
+      if ($balance + AgentBudget::REQUEST_LIMIT <= $dayLimit) {
+        $fields['limit_until'] = NULL;
+        $day = AgentBudget::localTime($this->config, $now)->format('Y-m-d');
+        $this->database->update('markaspot_agent_budget_day')
+          ->fields(['limit_reached' => 0])
+          ->condition('gid', $city)->condition('day', $day)
+          ->execute();
+      }
+      $this->database->update('markaspot_agent_city')->fields($fields)
         ->condition('gid', $city)->execute();
       $this->numericEvent(EventKind::DailyLimitChanged, $this->operator(), $city, (int) $row['day_limit'], $dayLimit, $now);
       return TRUE;
@@ -662,14 +671,15 @@ final class AgentSettings {
   /**
    * Rejects a limit below today's settled charges and outstanding reserves.
    */
-  private function requireDayBalance(int $city, int $limit, int $now): void {
+  private function requireDayBalance(int $city, int $limit, int $now): int {
     // Both limit changes and new reservations hold the city row first.
     $day = AgentBudget::localTime($this->config, $now)->format('Y-m-d');
-    $balance = $this->database->select('markaspot_agent_budget_day', 'b')->fields('b', ['tokens'])
+    $balance = (int) $this->database->select('markaspot_agent_budget_day', 'b')->fields('b', ['tokens'])
       ->condition('gid', $city)->condition('day', $day)->forUpdate()->execute()->fetchField();
-    if ((int) $balance > $limit) {
+    if ($balance > $limit) {
       throw new \DomainException('The day limit is below the current charged and reserved balance.');
     }
+    return $balance;
   }
 
   /**

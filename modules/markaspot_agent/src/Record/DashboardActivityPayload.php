@@ -44,11 +44,25 @@ final class DashboardActivityPayload {
    *   Waiting report summary.
    * @param array<int, OpenProposal> $open
    *   Freshly eligible proposals.
+   * @param array<int, list<array{id: int, name: string}>> $targetOffices
+   *   Resolved target office labels keyed by report ID.
    *
    * @return array<string, mixed>
    *   The initial activity fields.
    */
-  public static function activity(array $status, ?string $stoppedBy, array $waiting, array $open): array {
+  public static function activity(array $status, ?string $stoppedBy, array $waiting, array $open, array $targetOffices = []): array {
+    $attention = [];
+    foreach ($open as $reportId => $proposal) {
+      $attention[] = [
+        'report' => self::link($proposal['report']),
+        'sourceName' => $proposal['source_name'],
+        'targetName' => $proposal['target_name'],
+        'reason' => $proposal['reason'],
+        'offices' => self::offices($proposal['report']),
+        'targetOffices' => $targetOffices[$reportId] ?? [],
+        'proposedAt' => self::time($proposal['proposed_at']),
+      ];
+    }
     return [
       'cityState' => [
         'code' => $status['state']->value,
@@ -58,14 +72,7 @@ final class DashboardActivityPayload {
         'stoppedBy' => $stoppedBy,
       ],
       'waiting' => ['count' => $waiting['count'], 'oldestSince' => self::time($waiting['oldest'])],
-      'needsAttention' => array_values(array_map(static fn (array $proposal): array => [
-        'report' => self::link($proposal['report']),
-        'sourceName' => $proposal['source_name'],
-        'targetName' => $proposal['target_name'],
-        'reason' => $proposal['reason'],
-        'offices' => self::offices($proposal['report']),
-        'proposedAt' => self::time($proposal['proposed_at']),
-      ], $open)),
+      'needsAttention' => $attention,
     ];
   }
 

@@ -270,5 +270,6 @@ services:
       - '@entity_type.manager'
       - '@datetime.time'
       - '@config.factory'
+      - '@markaspot_group.category_routing'
     tags:
       - { name: event_subscriber }

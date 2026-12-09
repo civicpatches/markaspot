@@ -198,6 +198,27 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
   }
 
   /**
+   * Raising the day limit above balance + ceiling clears today's tripped latch.
+   */
+  public function testRaisingDayLimitClearsSameDayLatch(): void {
+    $city = (int) $this->city->id();
+    $budget = $this->container->get(AgentBudget::class);
+    $this->settings->setDayLimit($city, AgentBudget::REQUEST_LIMIT);
+
+    $first = $budget->reserve($city);
+    $budget->settle($first, 1000);
+    // Remaining budget (54,000) is below REQUEST_LIMIT (55,000), so reserve trips the latch.
+    $this->assertDailyLimit(static fn () => $budget->reserve($city), AgentBudget::localTime($this->container->get('config.factory'), $this->container->get('datetime.time')->getCurrentTime())->modify('tomorrow')->getTimestamp());
+    $this->assertSame(CityState::DailyLimit, $this->settings->cityState($city)['state']);
+
+    // Raising the limit enough to admit another reservation unlocks the city immediately.
+    $this->assertTrue($this->settings->setDayLimit($city, 1000 + AgentBudget::REQUEST_LIMIT));
+    $this->assertSame(CityState::Working, $this->settings->cityState($city)['state']);
+    $second = $budget->reserve($city);
+    $budget->release($second);
+  }
+
+  /**
    * Asserts the operator limit validation reports the balance conflict.
    */
   private function assertRejectedLimit(callable $change): void {

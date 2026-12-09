@@ -9,6 +9,7 @@ use Drupal\Component\Uuid\Uuid;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AccountInterface;
+use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_agent\AgentActivityDetail;
 use Drupal\markaspot_agent\AgentActivityQuery;
 use Drupal\markaspot_agent\AgentBudget;
@@ -26,6 +27,7 @@ use Drupal\markaspot_agent\Record\DashboardActivityPayload;
 use Drupal\markaspot_agent\Record\DashboardSettingsPayload;
 use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\markaspot_agent\SaveActor;
+use Drupal\markaspot_group\Service\CategoryRouting;
 use Drupal\user\UserInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
@@ -62,6 +64,7 @@ final class AgentDashboardController implements EventSubscriberInterface {
     private readonly EntityTypeManagerInterface $entities,
     private readonly TimeInterface $time,
     private readonly ConfigFactoryInterface $config,
+    private readonly CategoryRouting $routing,
   ) {}
 
   /**
@@ -101,11 +104,52 @@ final class AgentDashboardController implements EventSubscriberInterface {
       $stoppedBy = $status['state'] === CityState::Stopped && $status['word'] === CityState::Stopped->word()
         ? $this->stoppedBy($status['account'], $reader)
         : NULL;
+      $open = $this->eligibility->forActivity($root, ProposalStore::CATEGORY_CAPABILITY, $reader);
       return new JsonResponse(DashboardActivityPayload::activity(
         $status, $stoppedBy, $this->activity->waiting($root),
-        $this->eligibility->forActivity($root, ProposalStore::CATEGORY_CAPABILITY, $reader),
+        $open, $this->targetOffices($open),
       ) + $events);
     });
+  }
+
+  /**
+   * Resolves the target offices each open proposal would route to.
+   *
+   * @param array<int, array{report: \Drupal\node\NodeInterface, target: int}> $open
+   *   Eligible open proposals keyed by report ID.
+   *
+   * @return array<int, list<array{id: int, name: string}>>
+   *   Target office labels keyed by report ID.
+   */
+  private function targetOffices(array $open): array {
+    $idsByReport = [];
+    $allGroupIds = [];
+    foreach ($open as $reportId => $proposal) {
+      $after = $this->routing->forCategory($proposal['report'], $proposal['target'])['after'];
+      if ($after === NULL || $after === []) {
+        continue;
+      }
+      $idsByReport[$reportId] = $after;
+      foreach ($after as $groupId) {
+        $allGroupIds[$groupId] = $groupId;
+      }
+    }
+    if ($allGroupIds === []) {
+      return [];
+    }
+    $groups = $this->entities->getStorage('group')->loadMultiple($allGroupIds);
+    $resolved = [];
+    foreach ($idsByReport as $reportId => $groupIds) {
+      $offices = [];
+      foreach ($groupIds as $groupId) {
+        $group = $groups[$groupId] ?? NULL;
+        if ($group instanceof GroupInterface) {
+          $offices[] = ['id' => (int) $group->id(), 'name' => (string) $group->label()];
+        }
+      }
+      $resolved[$reportId] = $offices;
+    }
+    return $resolved;
   }
 
   /**
