@@ -19,8 +19,9 @@ use Drupal\node\NodeInterface;
 /**
  * Prepares model inputs and binds tools to a recorded attempt and check.
  *
- * @phpstan-type Check array{report: int, city: int, category: ?int, fingerprint: string, instruction: int}
+ * @phpstan-type Check array{report: int, city: int, capability: string, category: ?int, fingerprint: string, instruction: int}
  * @phpstan-import-type Entry from AgentCategoryCatalog
+ * @phpstan-import-type Candidate from AgentDuplicateCandidates
  */
 final class AgentTools {
 
@@ -28,7 +29,7 @@ final class AgentTools {
   private const RETRY_DELAY = 900;
 
   /**
-   * Constructs the category capability's tools.
+   * Constructs the capability tools.
    */
   public function __construct(
     private readonly AgentRecords $records,
@@ -37,6 +38,7 @@ final class AgentTools {
     private readonly AgentCategoryCatalog $catalog,
     private readonly AgentTextMask $mask,
     private readonly TimeInterface $time,
+    private readonly AgentDuplicateCandidates $candidates,
   ) {}
 
   /**
@@ -90,12 +92,25 @@ final class AgentTools {
       if ($text === NULL || !$this->matches($binding, $report, $text)) {
         return NULL;
       }
+      $capability = $binding['capability'];
+      if ($capability === ProposalStore::DUPLICATE_CAPABILITY) {
+        $candidates = $this->candidates->candidates($report, $binding['city']);
+        $this->checkEarlierReads($earlierReads, $report, $text, $capability, [], $candidates);
+        if ($candidates === []) {
+          if (!$probe) {
+            $this->records->recordCheckResult($check, CheckState::NotChecked, self::offices($report), Cause::NoDuplicateCandidates);
+          }
+          return NULL;
+        }
+        $instruction = $this->settings->instruction($binding['city'], $capability, $binding['instruction']);
+        return ['instruction' => $instruction === NULL ? NULL : $this->mask->outgoing($instruction)];
+      }
       $entries = $this->catalog->entries($report, $binding['city']);
-      $this->checkEarlierReads($earlierReads, $report, $text, $entries);
+      $this->checkEarlierReads($earlierReads, $report, $text, $capability, $entries, []);
       foreach ($entries as $id => $entry) {
         if ($this->catalog->isProposable($report, $id, $entry)) {
-          $text = $this->settings->instruction($binding['city'], ProposalStore::CATEGORY_CAPABILITY, $binding['instruction']);
-          return ['instruction' => $text === NULL ? NULL : $this->mask->outgoing($text)];
+          $instruction = $this->settings->instruction($binding['city'], $capability, $binding['instruction']);
+          return ['instruction' => $instruction === NULL ? NULL : $this->mask->outgoing($instruction)];
         }
       }
       if (!$probe) {
@@ -127,7 +142,14 @@ final class AgentTools {
       return AttemptError::CheckUnavailable;
     }
     if ($earlierReads !== []) {
-      $this->checkEarlierReads($earlierReads, $report, $text, $this->catalog->entries($report, $binding['city']));
+      $capability = $binding['capability'];
+      $entries = $capability === ProposalStore::CATEGORY_CAPABILITY
+        ? $this->catalog->entries($report, $binding['city'])
+        : [];
+      $candidates = $capability === ProposalStore::DUPLICATE_CAPABILITY
+        ? $this->candidates->candidates($report, $binding['city'])
+        : [];
+      $this->checkEarlierReads($earlierReads, $report, $text, $capability, $entries, $candidates);
     }
     if (!$this->visibility->allowsReportTextProcessing($report, $binding['city'])) {
       return AttemptError::CityAiOff;
@@ -141,7 +163,7 @@ final class AgentTools {
    */
   public function sessionInstruction(int $check, int $attempt): ?string {
     $binding = $this->records->pendingToolCheck($check, $attempt);
-    return $binding === NULL ? NULL : $this->settings->instruction($binding['city'], ProposalStore::CATEGORY_CAPABILITY, $binding['instruction']);
+    return $binding === NULL ? NULL : $this->settings->instruction($binding['city'], $binding['capability'], $binding['instruction']);
   }
 
   /**
@@ -244,7 +266,7 @@ final class AgentTools {
       $reason = match (TRUE) {
         $report === NULL => $this->visibility->assessProposals([$binding['report']], $binding['city'])[$binding['report']]['reason']
           ?? Cause::NoLongerVisible,
-        AgentCategoryCatalog::current($report) !== $binding['category'] => Cause::CategoryChanged,
+        $binding['capability'] === ProposalStore::CATEGORY_CAPABILITY && AgentCategoryCatalog::current($report) !== $binding['category'] => Cause::CategoryChanged,
         !$this->matches($binding, $report, $read['text']) => Cause::TextChanged,
         default => NULL,
       };
@@ -300,17 +322,24 @@ final class AgentTools {
    *   Masked tool output, or a fixed refusal code.
    */
   private function execute(int $check, int $attempt, string $name, mixed $raw, ?float $startedAt): array {
-    ['tool' => $tool, 'refusal' => $refusal, 'category' => $category, 'outcome' => $outcome, 'reason' => $reason] =
-      AgentToolContract::validate($name, $raw);
+    $binding = $this->records->pendingToolCheck($check, $attempt);
+    $capability = $binding['capability'] ?? ProposalStore::CATEGORY_CAPABILITY;
+    [
+      'tool' => $tool,
+      'refusal' => $refusal,
+      'category' => $category,
+      'candidate' => $candidate,
+      'outcome' => $outcome,
+      'reason' => $reason,
+    ] = AgentToolContract::validate($name, $raw, $capability);
     if ($refusal !== NULL) {
       return $this->refuse($attempt, $tool, $refusal);
     }
-    $binding = $this->records->pendingToolCheck($check, $attempt);
     if ($binding === NULL) {
       return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
     }
 
-    if ($tool === ToolName::ReadReport || $tool === ToolName::ReadCategories) {
+    if ($tool === ToolName::ReadReport || $tool === ToolName::ReadCategories || $tool === ToolName::ReadCandidates) {
       if (!$this->settings->mayWork($binding['city'])) {
         return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
       }
@@ -322,10 +351,13 @@ final class AgentTools {
       }
       $entries = match (TRUE) {
         $tool === ToolName::ReadCategories => $this->catalog->entries($report, $binding['city']),
-        $binding['category'] !== NULL => $this->catalog->entries($report, $binding['city'], $binding['category']),
+        $capability === ProposalStore::CATEGORY_CAPABILITY && $binding['category'] !== NULL => $this->catalog->entries($report, $binding['city'], $binding['category']),
         default => [],
       };
-      $output = $this->project($tool, $report, $text, $entries);
+      $candidates = $tool === ToolName::ReadCandidates
+        ? $this->candidates->candidates($report, $binding['city'])
+        : [];
+      $output = $this->project($tool, $report, $text, $capability, $entries, $candidates);
       $this->records->recordToolCall($attempt, $tool);
       return $output;
     }
@@ -334,7 +366,7 @@ final class AgentTools {
     if ($sentence === NULL) {
       return $this->refuse($attempt, $tool, ToolRefusal::UnexpectedInput);
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $outcome, $sentence, $startedAt): array {
+    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $candidate, $outcome, $sentence, $startedAt): array {
       $binding = $this->activeUnderCityLock($check, $attempt, FALSE);
       if ($binding === NULL) {
         return ['refusal' => ToolRefusal::CheckUnavailable->value];
@@ -347,6 +379,7 @@ final class AgentTools {
 
       $offices = self::offices($report);
       $source = $proposed = NULL;
+      $distanceMeters = NULL;
       if ($tool === ToolName::ProposeCategory && $category !== NULL) {
         $target = $this->catalog->entries($report, $binding['city'], $category)[$category] ?? NULL;
         if ($target === NULL || !$this->catalog->isProposable($report, $category, $target)) {
@@ -360,6 +393,14 @@ final class AgentTools {
           : new ValueSnapshot($binding['category'], (string) $term?->label());
         $proposed = new ValueSnapshot($category, $target['name']);
       }
+      elseif ($tool === ToolName::ProposeDuplicate && $candidate !== NULL) {
+        $chosen = $this->candidates->candidates($report, $binding['city'])[$candidate] ?? NULL;
+        if ($chosen === NULL) {
+          return $this->refuse($attempt, $tool, ToolRefusal::IneligibleCandidate);
+        }
+        $proposed = new ValueSnapshot($chosen['nid'], $chosen['number'] ?? (string) $chosen['nid']);
+        $distanceMeters = $chosen['distance_meters'];
+      }
       // City consent and the attempt deadline can change during validation.
       $mayWork = $this->settings->mayWork($binding['city'], lock: TRUE);
       if ($this->records->pendingToolCheck($check, $attempt) === NULL) {
@@ -369,7 +410,7 @@ final class AgentTools {
         return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
       }
       $recorded = $proposed !== NULL
-        ? $this->records->openProposal($check, $source, $proposed, $offices, $sentence) !== NULL
+        ? $this->records->openProposal($check, $source, $proposed, $offices, $sentence, $distanceMeters) !== NULL
         : $outcome !== NULL && $this->records->recordCheckResult($check, $outcome, $offices, sentence: $sentence);
       if (!$recorded) {
         return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
@@ -390,8 +431,11 @@ final class AgentTools {
    *   The original body read with anonymous access.
    */
   private function matches(array $binding, NodeInterface $report, ?string $text): bool {
-    return $text !== NULL && hash('sha256', $text) === $binding['fingerprint']
-      && AgentCategoryCatalog::current($report) === $binding['category'];
+    if ($text === NULL || hash('sha256', $text) !== $binding['fingerprint']) {
+      return FALSE;
+    }
+    return $binding['capability'] === ProposalStore::DUPLICATE_CAPABILITY
+      || AgentCategoryCatalog::current($report) === $binding['category'];
   }
 
   /**
@@ -403,13 +447,17 @@ final class AgentTools {
    *   The currently visible report.
    * @param string $text
    *   The original body, read with anonymous access.
+   * @param string $capability
+   *   The active check capability.
    * @param array<int, Entry> $entries
    *   The current category catalog for the report.
+   * @param array<string, Candidate> $candidates
+   *   The current authorized duplicate candidates.
    */
-  private function checkEarlierReads(array $earlierReads, NodeInterface $report, string $text, array $entries): void {
+  private function checkEarlierReads(array $earlierReads, NodeInterface $report, string $text, string $capability, array $entries, array $candidates): void {
     $projections = [];
     foreach ($earlierReads as ['tool' => $tool, 'result' => $result]) {
-      $projections[$tool->value] ??= $this->project($tool, $report, $text, $entries);
+      $projections[$tool->value] ??= $this->project($tool, $report, $text, $capability, $entries, $candidates);
       if ($projections[$tool->value] !== $result) {
         throw new \UnexpectedValueException(self::STALE_TOOL_RESULT);
       }
@@ -425,22 +473,59 @@ final class AgentTools {
    *   The report visible to an anonymous reader.
    * @param string $text
    *   The original body read with anonymous access.
+   * @param string $capability
+   *   The active check capability.
    * @param array<int, Entry> $entries
    *   The current category or the full catalog, as needed by the tool.
+   * @param array<string, Candidate> $candidates
+   *   The authorized duplicate candidates keyed by run-local handle.
    *
    * @return array<mixed>
    *   The model-facing result.
    */
-  private function project(ToolName $tool, NodeInterface $report, string $text, array $entries): array {
+  private function project(ToolName $tool, NodeInterface $report, string $text, string $capability, array $entries, array $candidates): array {
     return $this->mask->payload(match ($tool) {
-      ToolName::ReadReport => [
-        'body' => $text,
-        'created' => gmdate('c', (int) $report->getCreatedTime()),
-        'current_category' => $entries[AgentCategoryCatalog::current($report)]['name'] ?? NULL,
-      ],
+      ToolName::ReadReport => $capability === ProposalStore::DUPLICATE_CAPABILITY
+        ? [
+          'body' => $text,
+          'created' => gmdate('c', (int) $report->getCreatedTime()),
+          'current_category' => ($term = $report->hasField('field_category') ? $report->get('field_category')->entity : NULL) !== NULL
+            ? (string) $term->label() : NULL,
+          'address' => $this->visibility->publicAddress($report),
+        ]
+        : [
+          'body' => $text,
+          'created' => gmdate('c', (int) $report->getCreatedTime()),
+          'current_category' => $entries[AgentCategoryCatalog::current($report)]['name'] ?? NULL,
+        ],
       ToolName::ReadCategories => ['categories' => $this->tree($report, $entries)],
+      ToolName::ReadCandidates => ['candidates' => self::candidateList($candidates)],
       default => throw new \UnexpectedValueException(self::STALE_TOOL_RESULT),
     });
+  }
+
+  /**
+   * Projects pre-authorized neighbor candidates using run-local handles only.
+   *
+   * @param array<string, Candidate> $candidates
+   *   Authorized candidates keyed by handle.
+   *
+   * @return list<array{candidate: string, body: string, category: ?string, address: ?string, created: string, distance_meters: ?int}>
+   *   Model-facing candidate projections without internal node IDs.
+   */
+  private static function candidateList(array $candidates): array {
+    $list = [];
+    foreach ($candidates as $item) {
+      $list[] = [
+        'candidate' => $item['handle'],
+        'body' => $item['body'],
+        'category' => $item['category'],
+        'address' => $item['address'],
+        'created' => gmdate('c', $item['created']),
+        'distance_meters' => $item['distance_meters'],
+      ];
+    }
+    return $list;
   }
 
   /**

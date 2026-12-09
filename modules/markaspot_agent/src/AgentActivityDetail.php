@@ -48,11 +48,25 @@ final class AgentActivityDetail {
       ->orderBy('id', 'DESC')->execute()->fetchAll(FetchAs::Associative);
     $byCheck = [];
     $visibleProposals = [];
-    $open = $this->proposals->openInputs($city, ProposalStore::CATEGORY_CAPABILITY, [$id])[$id] ?? NULL;
+    $openById = [];
+    foreach (ProposalStore::CAPABILITIES as $capability) {
+      $candidate = $this->proposals->openInputs($city, $capability, [$id])[$id] ?? NULL;
+      if ($candidate !== NULL) {
+        $openById[$candidate['id']] = $candidate;
+      }
+    }
     foreach ($proposals as $proposal) {
-      if ($proposal['open_slot'] !== NULL && ($open === NULL || $open['id'] !== (int) $proposal['id']
-        || $this->validity->invalidCause($report, $city, $open, $visibility) !== NULL)) {
-        continue;
+      if ($proposal['open_slot'] !== NULL) {
+        $open = $openById[(int) $proposal['id']] ?? NULL;
+        if ($open === NULL || $this->validity->invalidCause($report, $city, $open, $visibility) !== NULL) {
+          continue;
+        }
+        if ($open['capability'] === ProposalStore::DUPLICATE_CAPABILITY) {
+          $target = $open['target_nid'] !== NULL ? $this->entities->getStorage('node')->load($open['target_nid']) : NULL;
+          if (!$target instanceof NodeInterface || !$target->access('view', $reader)) {
+            continue;
+          }
+        }
       }
       $byCheck[(int) $proposal['check_id']] = $proposal;
       $visibleProposals[] = DashboardActivityPayload::proposal($proposal);
@@ -129,7 +143,7 @@ final class AgentActivityDetail {
   private function checks(int $city, int $report): SelectInterface {
     return $this->database->select('markaspot_agent_check', 'c')
       ->condition('c.root_jurisdiction', $city)->condition('c.nid', $report)
-      ->condition('c.capability', ProposalStore::CATEGORY_CAPABILITY);
+      ->condition('c.capability', ProposalStore::CAPABILITIES, 'IN');
   }
 
   /**

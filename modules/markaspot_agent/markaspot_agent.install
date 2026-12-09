@@ -215,8 +215,11 @@ function markaspot_agent_schema(): array {
         'recovery_revision_deleted' => ['type' => 'int', 'size' => 'tiny', 'not null' => TRUE, 'default' => 0],
         'text_fingerprint' => $fingerprint,
         'offices' => ['type' => 'text'],
-        'proposed_category' => $id,
+        'proposed_category' => $optional_id,
         'proposed_category_name' => $label,
+        'target_nid' => $optional_id,
+        'target_report_number' => ['type' => 'varchar', 'length' => 64],
+        'distance_meters' => $optional_id,
         'reasoning' => ['type' => 'text'],
         'created_at' => $optional_id,
         // Open rows have 1 in this slot. NULL frees it for the next proposal.
@@ -245,6 +248,7 @@ function markaspot_agent_schema(): array {
         'root_open' => ['root_jurisdiction', 'open_slot'],
         'end_account' => ['end_actor_id'],
         'check' => ['check_id'],
+        'target_report' => ['target_nid'],
       ],
     ],
     'markaspot_agent_event' => [
@@ -301,4 +305,29 @@ function markaspot_agent_schema(): array {
       'indexes' => ['report_category' => ['nid', 'category_id']],
     ],
   ];
+}
+
+/**
+ * Adds duplicate target fields and nullable proposed_category to proposals.
+ */
+function markaspot_agent_update_11001(): void {
+  $schema = \Drupal::database()->schema();
+  if (!$schema->tableExists('markaspot_agent_proposal')) {
+    return;
+  }
+  $optional_id = ['type' => 'int', 'unsigned' => TRUE];
+  $schema->changeField('markaspot_agent_proposal', 'proposed_category', 'proposed_category', $optional_id);
+  if (!$schema->fieldExists('markaspot_agent_proposal', 'target_nid')) {
+    $schema->addField('markaspot_agent_proposal', 'target_nid', $optional_id);
+  }
+  if (!$schema->fieldExists('markaspot_agent_proposal', 'target_report_number')) {
+    $schema->addField('markaspot_agent_proposal', 'target_report_number', ['type' => 'varchar', 'length' => 64]);
+  }
+  if (!$schema->fieldExists('markaspot_agent_proposal', 'distance_meters')) {
+    $schema->addField('markaspot_agent_proposal', 'distance_meters', $optional_id);
+  }
+  if (!$schema->indexExists('markaspot_agent_proposal', 'target_report')) {
+    $spec = markaspot_agent_schema()['markaspot_agent_proposal'];
+    $schema->addIndex('markaspot_agent_proposal', 'target_report', ['target_nid'], $spec);
+  }
 }

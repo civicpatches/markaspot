@@ -112,10 +112,10 @@ final class AgentRecords {
   }
 
   /**
-   * Reads the pending category check and optionally verifies its live attempt.
+   * Reads the pending check and optionally verifies its live attempt.
    *
-   * @return array{report: int, city: int, category: ?int, fingerprint: string, instruction: int}|null
-   *   The exact bindings used by the category tools.
+   * @return array{report: int, city: int, capability: string, category: ?int, fingerprint: string, instruction: int}|null
+   *   The exact bindings used by the capability tools.
    */
   public function pendingToolCheck(int $check, ?int $attempt = NULL, bool $lock = FALSE): ?array {
     $query = $this->database->select('markaspot_agent_check', 'c');
@@ -127,12 +127,15 @@ final class AgentRecords {
     if ($lock) {
       $query->forUpdate();
     }
-    $row = $query->fields('c', ['nid', 'root_jurisdiction', 'seen_category', 'text_fingerprint', 'instruction_version'])
+    $row = $query->fields('c', [
+      'nid', 'root_jurisdiction', 'capability', 'seen_category', 'text_fingerprint', 'instruction_version',
+    ])
       ->condition('c.id', $check)->condition('c.pending_slot', 1)
-      ->condition('c.capability', ProposalStore::CATEGORY_CAPABILITY)->execute()->fetchAssoc();
+      ->condition('c.capability', ProposalStore::CAPABILITIES, 'IN')->execute()->fetchAssoc();
     return $row === FALSE ? NULL : [
       'report' => (int) $row['nid'],
       'city' => (int) $row['root_jurisdiction'],
+      'capability' => (string) $row['capability'],
       'category' => isset($row['seen_category']) ? (int) $row['seen_category'] : NULL,
       'fingerprint' => $row['text_fingerprint'],
       'instruction' => (int) $row['instruction_version'],
@@ -157,11 +160,21 @@ final class AgentRecords {
   /**
    * Returns due checks in ID order, skipping checks with an active owner.
    *
+   * @param int $after
+   *   Exclusive lower check ID cursor.
+   * @param int|null $city
+   *   Optional root jurisdiction filter.
+   * @param list<string>|null $capabilities
+   *   Optional capability allowlist.
+   *
    * @return array<int, int>
    *   Check IDs keyed by check ID, mapped to the city.
    */
-  public function dueChecks(int $after = 0, ?int $city = NULL): array {
-    $query = $this->dueQuery()->fields('c', ['id', 'root_jurisdiction'])
+  public function dueChecks(int $after = 0, ?int $city = NULL, ?array $capabilities = NULL): array {
+    if ($capabilities === []) {
+      return [];
+    }
+    $query = $this->dueQuery($capabilities)->fields('c', ['id', 'root_jurisdiction'])
       ->condition('c.id', $after, '>')->orderBy('c.id')->range(0, 100);
     if ($city !== NULL) {
       $query->condition('c.root_jurisdiction', $city);
@@ -174,20 +187,36 @@ final class AgentRecords {
    * Rechecks one wake-up against the work list before attempting admission.
    */
   public function dueCity(int $check): ?int {
-    $city = $this->dueQuery()->fields('c', ['root_jurisdiction'])
-      ->condition('c.id', $check)->execute()->fetchField();
-    return $city === FALSE ? NULL : (int) $city;
+    return $this->dueCheck($check)['city'] ?? NULL;
+  }
+
+  /**
+   * Rechecks one wake-up and returns its city and capability.
+   *
+   * @return array{city: int, capability: string}|null
+   *   The due check's city and capability, or NULL if not due.
+   */
+  public function dueCheck(int $check): ?array {
+    $row = $this->dueQuery()->fields('c', ['root_jurisdiction', 'capability'])
+      ->condition('c.id', $check)->execute()->fetchAssoc();
+    return $row === FALSE ? NULL : [
+      'city' => (int) $row['root_jurisdiction'],
+      'capability' => (string) $row['capability'],
+    ];
   }
 
   /**
    * Selects only unfinished work that is due and has no owner.
+   *
+   * @param list<string>|null $capabilities
+   *   Optional capability allowlist.
    */
-  private function dueQuery(): SelectInterface {
+  private function dueQuery(?array $capabilities = NULL): SelectInterface {
     $query = $this->database->select('markaspot_agent_check', 'c');
     $owner = $this->database->select('markaspot_agent_attempt', 'a');
     $owner->addExpression('1');
     $owner->where('a.check_id = c.id')->isNull('a.ended_at');
-    return $query->condition('c.capability', ProposalStore::CATEGORY_CAPABILITY)->condition('c.pending_slot', 1)
+    return $query->condition('c.capability', $capabilities ?? ProposalStore::CAPABILITIES, 'IN')->condition('c.pending_slot', 1)
       ->condition($query->orConditionGroup()->isNull('c.due_at')
         ->condition('c.due_at', $this->time->getCurrentTime(), '<='))->notExists($owner);
   }
@@ -752,6 +781,16 @@ final class AgentRecords {
         ->condition('check_id', $checks, 'IN')->orderBy('id')->forUpdate()->execute()->fetchCol();
       $this->deleteAttempts($attempts);
     }
+    $duplicateTargetProposals = $this->database->select('markaspot_agent_proposal', 'p')
+      ->fields('p', ['id'])
+      ->condition('p.capability', ProposalStore::DUPLICATE_CAPABILITY)
+      ->condition('p.target_nid', $report)
+      ->execute()->fetchCol();
+    if ($duplicateTargetProposals !== []) {
+      $this->database->delete('markaspot_agent_decision_block')
+        ->condition('proposal_id', $duplicateTargetProposals, 'IN')
+        ->execute();
+    }
     foreach (['check', 'proposal', 'decision_block', 'event'] as $table) {
       $this->database->delete('markaspot_agent_' . $table)->condition('nid', $report)->execute();
     }
@@ -1017,13 +1056,19 @@ final class AgentRecords {
    *   The report offices at result time, in field order.
    * @param string|null $reasoning
    *   The masked proposal reasoning.
+   * @param int|null $distanceMeters
+   *   Optional rounded distance in meters for duplicate proposals.
    */
-  public function openProposal(int $check, ?ValueSnapshot $source, ValueSnapshot $target, array $offices, ?string $reasoning = NULL): ?int {
-    if ($target->id <= 0 || $source?->id === $target->id || ($reasoning !== NULL && mb_strlen($reasoning) > 200)) {
+  public function openProposal(int $check, ?ValueSnapshot $source, ValueSnapshot $target, array $offices, ?string $reasoning = NULL, ?int $distanceMeters = NULL): ?int {
+    if ($target->id <= 0 || ($reasoning !== NULL && mb_strlen($reasoning) > 200)) {
       throw new \InvalidArgumentException('Invalid proposal snapshot.');
     }
-    return $this->atomic(function () use ($check, $source, $target, $offices, $reasoning): ?int {
+    return $this->atomic(function () use ($check, $source, $target, $offices, $reasoning, $distanceMeters): ?int {
       $row = $this->loadRow('markaspot_agent_check', $check);
+      $isDuplicate = $row['capability'] === ProposalStore::DUPLICATE_CAPABILITY;
+      if ((!$isDuplicate && $source?->id === $target->id) || ($isDuplicate && $target->id === (int) $row['nid'])) {
+        throw new \InvalidArgumentException('Invalid proposal snapshot.');
+      }
       $this->lockReport((int) $row['nid']);
       $row = $this->loadRow('markaspot_agent_check', $check, lock: TRUE);
       if ($this->proposals->isTargetBlocked((int) $row['nid'], $target->id, $row['capability'], lock: TRUE)) {
@@ -1033,27 +1078,33 @@ final class AgentRecords {
       if (!$this->writeResult($check, CheckState::ProposalOpen, $time)) {
         return NULL;
       }
-      if ($source?->id !== (isset($row['seen_category']) ? (int) $row['seen_category'] : NULL)) {
+      if (!$isDuplicate && $source?->id !== (isset($row['seen_category']) ? (int) $row['seen_category'] : NULL)) {
         throw new \InvalidArgumentException('The source category differs from the check input.');
       }
-      $proposal = (int) $this->database->insert('markaspot_agent_proposal')->fields([
+      $fields = [
         'nid' => $row['nid'],
         'root_jurisdiction' => $row['root_jurisdiction'],
         'capability' => $row['capability'],
         'check_id' => $check,
         'report_number' => $row['report_number'],
-        'source_category' => $source?->id,
-        'source_category_name' => $source?->name,
+        'source_category' => $isDuplicate ? (isset($row['seen_category']) ? (int) $row['seen_category'] : NULL) : $source?->id,
+        'source_category_name' => $isDuplicate ? $row['seen_category_name'] : $source?->name,
         'source_revision' => $row['seen_revision'],
         'text_fingerprint' => $row['text_fingerprint'],
         'offices' => $row['offices'],
-        'proposed_category' => $target->id,
-        'proposed_category_name' => $target->name,
+        'proposed_category' => $isDuplicate ? NULL : $target->id,
+        'proposed_category_name' => $isDuplicate ? NULL : $target->name,
+        'target_nid' => $isDuplicate ? $target->id : NULL,
+        'target_report_number' => $isDuplicate ? ltrim($target->name, '#') : NULL,
+        'distance_meters' => $isDuplicate ? $distanceMeters : NULL,
         'reasoning' => $reasoning,
         'created_at' => $time,
-      ] + $this->model($row)->fields())->execute();
+      ];
+      $proposal = (int) $this->database->insert('markaspot_agent_proposal')->fields($fields + $this->model($row)->fields())->execute();
       $this->proposals->hideFieldLines((int) $row['nid'], $row['capability']);
-      $this->writeCheckEvent($row, EventKind::Proposed, $time, proposal: $proposal, before: $source, after: $target, officesBefore: $offices);
+      $eventBefore = $isDuplicate ? NULL : $source;
+      $eventAfter = $isDuplicate ? new ValueSnapshot($target->id, '#' . ltrim($target->name, '#')) : $target;
+      $this->writeCheckEvent($row, EventKind::Proposed, $time, proposal: $proposal, before: $eventBefore, after: $eventAfter, officesBefore: $offices);
       return $proposal;
     });
   }
@@ -1110,15 +1161,25 @@ final class AgentRecords {
       if ($row['check_id'] === NULL) {
         throw new \LogicException('A check snapshot is required to decide a proposal.');
       }
-      $target = (int) $row['proposed_category'];
+      $isDuplicate = $row['capability'] === ProposalStore::DUPLICATE_CAPABILITY;
+      $target = $isDuplicate ? (int) $row['target_nid'] : (int) $row['proposed_category'];
       $source = isset($row['source_category']) ? (int) $row['source_category'] : NULL;
       $humanSave = $end === ProposalEnd::Accepted || $end === ProposalEnd::SetManually;
-      $categoryChanged = $humanSave || in_array($cause, [Cause::AutomaticCategoryChange, Cause::LateCategoryChange], TRUE);
-      if (($categoryChanged && ($before?->id !== $source || $after?->id === 0 || $source === $after?->id))
-        || ($cause === Cause::DifferentCity && $before?->id !== (int) $row['root_jurisdiction'])
-        || ($end === ProposalEnd::Accepted && $after?->id !== $target)
-        || ($end === ProposalEnd::SetManually && $after?->id === $target)) {
-        throw new \InvalidArgumentException('Invalid decided category.');
+      if ($isDuplicate) {
+        if ($end === ProposalEnd::SetManually
+          || ($cause === Cause::DifferentCity && $before?->id !== (int) $row['root_jurisdiction'])
+          || ($end === ProposalEnd::Accepted && $after?->id !== $target)) {
+          throw new \InvalidArgumentException('Invalid decided duplicate proposal.');
+        }
+      }
+      else {
+        $categoryChanged = $humanSave || in_array($cause, [Cause::AutomaticCategoryChange, Cause::LateCategoryChange], TRUE);
+        if (($categoryChanged && ($before?->id !== $source || $after?->id === 0 || $source === $after?->id))
+          || ($cause === Cause::DifferentCity && $before?->id !== (int) $row['root_jurisdiction'])
+          || ($end === ProposalEnd::Accepted && $after?->id !== $target)
+          || ($end === ProposalEnd::SetManually && $after?->id === $target)) {
+          throw new \InvalidArgumentException('Invalid decided category.');
+        }
       }
       $time = $this->time->getCurrentTime();
       $hidden = $cause === Cause::DifferentCity;
@@ -1141,8 +1202,8 @@ final class AgentRecords {
         'end_kind' => $end->value,
         'end_cause' => $cause?->value,
         'ended_at' => $time,
-        'chosen_category' => $humanSave ? $after?->id : NULL,
-        'chosen_category_name' => $humanSave ? $after?->name : NULL,
+        'chosen_category' => !$isDuplicate && $humanSave ? $after?->id : NULL,
+        'chosen_category_name' => !$isDuplicate && $humanSave ? $after?->name : NULL,
         'end_actor' => $actor->kind->value,
         'end_actor_id' => $hidden ? NULL : $actor->account,
         'end_system_path' => $actor->path?->value,
@@ -1166,8 +1227,9 @@ final class AgentRecords {
       );
 
       $blocked = match (TRUE) {
-        $humanSave, $cause === Cause::LateCategoryChange => array_unique([$target, $source]),
-        $end === ProposalEnd::Rejected => [$target],
+        $isDuplicate && ($end === ProposalEnd::Rejected || $end === ProposalEnd::Accepted) => [$target],
+        !$isDuplicate && ($humanSave || $cause === Cause::LateCategoryChange) => array_unique([$target, $source]),
+        !$isDuplicate && $end === ProposalEnd::Rejected => [$target],
         default => [],
       };
       foreach ($blocked as $category) {
@@ -1191,7 +1253,7 @@ final class AgentRecords {
     // older read snapshot before it could acquire the report lock.
     $this->atomic(function () use ($report): void {
       $this->database->update('markaspot_agent_proposal')->fields(['rejection_changed' => 1])
-        ->condition('nid', $report)->condition('capability', ProposalStore::CATEGORY_CAPABILITY)
+        ->condition('nid', $report)->condition('capability', ProposalStore::CAPABILITIES, 'IN')
         ->condition('end_kind', ProposalEnd::Rejected->value)->condition('rejection_changed', 0)
         ->execute();
     });

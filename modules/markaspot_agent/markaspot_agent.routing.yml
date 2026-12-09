@@ -54,6 +54,21 @@ markaspot_agent.proposal_undo:
     _auth: ['cookie']
     no_cache: TRUE
 
+markaspot_agent.proposal_confirm:
+  path: '/api/markaspot-agent/{city}/proposals/{proposal}/confirm'
+  defaults:
+    _controller: 'Drupal\markaspot_agent\Controller\ProposalDecisionController:confirm'
+    _format: 'json'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _csrf_request_header_token: 'TRUE'
+    city: '[1-9][0-9]*'
+    proposal: '[1-9][0-9]*'
+  options:
+    _auth: ['cookie']
+    no_cache: TRUE
+
 markaspot_agent.activity:
   path: '/api/markaspot-agent/{city}/activity'
   defaults:

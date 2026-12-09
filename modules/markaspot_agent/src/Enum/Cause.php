@@ -20,6 +20,7 @@ enum Cause: string {
   case NotPublic = 'not_public';
   case ReportTooLong = 'report_too_long';
   case NoEligibleCategory = 'no_eligible_category';
+  case NoDuplicateCandidates = 'no_duplicate_candidates';
   case CategoryChanged = 'category_changed';
   case OperatorDisabled = 'operator_disabled';
   case TextChanged = 'text_changed';
@@ -49,6 +50,7 @@ enum Cause: string {
       self::NotPublic => 'nicht öffentlich sichtbar',
       self::ReportTooLong => 'Meldung zu lang',
       self::NoEligibleCategory => 'keine vorschlagbare Kategorie',
+      self::NoDuplicateCandidates => 'keine Nachbar-Meldungen',
       self::CategoryChanged => 'Kategorie geändert',
       self::OperatorDisabled => 'vom Betreiber abgeschaltet',
       self::TextChanged => 'Text geändert',

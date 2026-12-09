@@ -172,6 +172,32 @@ final class AgentReportVisibility {
   }
 
   /**
+   * Reads the formatted public address when anonymous field access permits it.
+   */
+  public function publicAddress(NodeInterface $node): ?string {
+    $node = $node->getUntranslated();
+    return $this->asAnonymous(static function (AnonymousUserSession $anonymous) use ($node): ?string {
+      if (!$node->hasField('field_address') || $node->get('field_address')->isEmpty()) {
+        return NULL;
+      }
+      $field = $node->get('field_address');
+      if (!$field->access('view', $anonymous)) {
+        return NULL;
+      }
+      $item = $field->first();
+      if ($item === NULL) {
+        return NULL;
+      }
+      $line1 = trim((string) ($item->get('address_line1')->getValue() ?? ''));
+      $postal = trim((string) ($item->get('postal_code')->getValue() ?? ''));
+      $locality = trim((string) ($item->get('locality')->getValue() ?? ''));
+      $cityPart = trim($postal . ' ' . $locality);
+      $parts = array_values(array_filter([$line1, $cityPart], static fn (string $part): bool => $part !== ''));
+      return $parts === [] ? NULL : implode(', ', $parts);
+    });
+  }
+
+  /**
    * Checks the city's current product setting before text can be sent.
    */
   public function allowsTextProcessing(int $city): bool {

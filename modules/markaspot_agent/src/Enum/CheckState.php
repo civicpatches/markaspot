@@ -46,7 +46,7 @@ enum CheckState: string {
         Cause::ProviderUnavailable, Cause::Aborted, Cause::NoResult, Cause::UnexpectedError,
       ], TRUE),
       self::NotChecked => in_array($reason, [
-        Cause::AmbiguousArea, Cause::RestrictedArea, Cause::NotPublic, Cause::ReportTooLong, Cause::NoEligibleCategory,
+        Cause::AmbiguousArea, Cause::RestrictedArea, Cause::NotPublic, Cause::ReportTooLong, Cause::NoEligibleCategory, Cause::NoDuplicateCandidates,
       ], TRUE),
       default => FALSE,
     };

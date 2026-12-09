@@ -21,18 +21,29 @@ use Drupal\markaspot_agent\Enum\ProposalEnd;
  * @phpstan-type Consequence array{offices: list<Label>, stays: bool}
  * @phpstan-type Card array{proposalId: int, source: ?Label, target: Label, reason: ?string, consequence: Consequence}
  * @phpstan-type Line array{source: ?Label, target: Label, end: string, endedAt: string, who: string, reason?: ?string}
+ * @phpstan-type DuplicateCard array{proposalId: int, target: array{nid: int, uuid: string, number: ?string}, distanceMeters: ?int, reason: ?string, canConfirm: bool}
+ * @phpstan-type DuplicateLine array{target: array{nid: int, number: ?string}, end: string, endedAt: string, who: string, reason?: ?string}
  */
-final readonly class DashboardProposalPayload {
+final readonly class DashboardProposalPayload implements \JsonSerializable {
 
   /**
    * Constructs the dashboard document.
    *
    * @param Card|null $card
-   *   The open proposal or NULL.
+   *   The open category proposal or NULL.
    * @param Line|null $line
-   *   The ended proposal or NULL.
+   *   The ended category proposal or NULL.
+   * @param DuplicateCard|null $duplicateCard
+   *   The open duplicate proposal or NULL.
+   * @param DuplicateLine|null $duplicateLine
+   *   The ended duplicate proposal or NULL.
    */
-  private function __construct(public ?array $card = NULL, public ?array $line = NULL) {}
+  private function __construct(
+    public ?array $card = NULL,
+    public ?array $line = NULL,
+    public ?array $duplicateCard = NULL,
+    public ?array $duplicateLine = NULL,
+  ) {}
 
   /**
    * Returns the same empty document for all undisclosed proposal states.
@@ -42,7 +53,7 @@ final readonly class DashboardProposalPayload {
   }
 
   /**
-   * Builds a card from an authorized and freshly checked proposal.
+   * Builds a card from an authorized and freshly checked category proposal.
    *
    * @param DashboardProposal $proposal
    *   The stored proposal.
@@ -89,6 +100,46 @@ final readonly class DashboardProposalPayload {
   }
 
   /**
+   * Attaches an open duplicate card to this document.
+   *
+   * @param DuplicateCard $duplicateCard
+   *   The authorized open duplicate card.
+   */
+  public function withDuplicateCard(array $duplicateCard): self {
+    return new self($this->card, $this->line, $duplicateCard, NULL);
+  }
+
+  /**
+   * Attaches an ended duplicate audit line to this document.
+   *
+   * @param DuplicateLine $duplicateLine
+   *   The authorized ended duplicate line.
+   */
+  public function withDuplicateLine(array $duplicateLine): self {
+    return new self($this->card, $this->line, NULL, $duplicateLine);
+  }
+
+  /**
+   * {@inheritdoc}
+   *
+   * @return array<string, mixed>
+   *   JSON payload keeping {card, line} exact when no duplicate data exists.
+   */
+  public function jsonSerialize(): array {
+    $data = [
+      'card' => $this->card,
+      'line' => $this->line,
+    ];
+    if ($this->duplicateCard !== NULL) {
+      $data['duplicateCard'] = $this->duplicateCard;
+    }
+    if ($this->duplicateLine !== NULL) {
+      $data['duplicateLine'] = $this->duplicateLine;
+    }
+    return $data;
+  }
+
+  /**
    * Reads complete category snapshots without consulting today's terms.
    *
    * @param DashboardProposal $proposal
@@ -98,7 +149,8 @@ final readonly class DashboardProposalPayload {
    *   The category labels, or NULL if a required snapshot is missing.
    */
   private static function categories(array $proposal): ?array {
-    if ($proposal['target_name'] === NULL || ($proposal['source_category'] !== NULL && $proposal['source_name'] === NULL)) {
+    if ($proposal['proposed_category'] === NULL || $proposal['target_name'] === NULL
+      || ($proposal['source_category'] !== NULL && $proposal['source_name'] === NULL)) {
       return NULL;
     }
     return [

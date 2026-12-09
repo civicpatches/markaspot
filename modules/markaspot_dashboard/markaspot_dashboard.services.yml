@@ -76,3 +76,14 @@ services:
       - '@markaspot_dashboard.staff_intake_store'
       - '@markaspot_dashboard.staff_intake_context'
       - '@logger.channel.markaspot_dashboard'
+
+  markaspot_dashboard.duplicate_closer:
+    class: Drupal\markaspot_dashboard\Service\DuplicateCloser
+    arguments:
+      - '@database'
+      - '@entity_type.manager'
+      - '@datetime.time'
+      - '@config.factory'
+      - '@markaspot_group.status_term_scope'
+      - '@markaspot_mail.text_resolver'
+      - '@markaspot_nuxt.citizen_wording_resolver'

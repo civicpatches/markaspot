@@ -118,11 +118,14 @@ final class EventStore {
       || (($end !== NULL || $kind === EventKind::Proposed || $kind === EventKind::RejectionUndone) !== ($proposal !== NULL))) {
       throw new \InvalidArgumentException('Missing or unexpected report event facts.');
     }
+    $isDuplicate = $capability === ProposalStore::DUPLICATE_CAPABILITY;
     if ($state !== NULL) {
       $validCause = $state === CheckState::Superseded ? $cause?->supersedesCheck() : $state->allowsReason($cause);
+      $invalidProposed = $kind === EventKind::Proposed
+        && ($after === NULL || $after->id <= 0 || ($isDuplicate ? $before !== NULL : $before?->id !== $seenCategory));
       if ($trigger === NULL || $seenRevision === NULL || !$validCause
         || ($state === CheckState::Superseded && (($actor->kind === ActorKind::Operator) !== ($cause === Cause::OperatorDisabled)))
-        || ($kind === EventKind::Proposed && ($after === NULL || $after->id <= 0 || $before?->id !== $seenCategory))) {
+        || $invalidProposed) {
         throw new \InvalidArgumentException('Invalid check event facts.');
       }
     }
@@ -133,16 +136,18 @@ final class EventStore {
       || ($actor->kind === ActorKind::Operator && $cause !== Cause::OperatorDisabled))) {
       throw new \InvalidArgumentException('Invalid proposal end cause.');
     }
-    $categorySave = $end === ProposalEnd::Accepted || $end === ProposalEnd::SetManually
-      || $cause === Cause::AutomaticCategoryChange || $cause === Cause::LateCategoryChange;
+    $categorySave = !$isDuplicate && ($end === ProposalEnd::Accepted || $end === ProposalEnd::SetManually
+      || $cause === Cause::AutomaticCategoryChange || $cause === Cause::LateCategoryChange);
+    $duplicateAccepted = $isDuplicate && $end === ProposalEnd::Accepted;
     $cityMove = $end === ProposalEnd::Obsolete && $cause === Cause::DifferentCity;
-    if (!$kind->isCityEvent() && $kind !== EventKind::Proposed && !$categorySave && !$cityMove
+    if (!$kind->isCityEvent() && $kind !== EventKind::Proposed && !$categorySave && !$duplicateAccepted && !$cityMove
       && ($before !== NULL || $after !== NULL)) {
       throw new \InvalidArgumentException('This event has no value transition.');
     }
     if (($categorySave && ($before?->id === $after?->id || $before?->id === 0 || $after?->id === 0
       || $officesAfter === NULL || ($savingRevision === NULL && $cause !== Cause::LateCategoryChange)
       || ($savingRevision !== NULL && $officesBefore === NULL)))
+      || ($duplicateAccepted && ($before !== NULL || $after === NULL || $after->id <= 0))
       || ($cityMove && ($before?->id !== $city || $after === NULL || $after->id === 0 || $after->id === $city))
       || ($end === ProposalEnd::Accepted && ($after === NULL || $after->id <= 0))
       || ($savingRevision !== NULL && $officesAfter === NULL)

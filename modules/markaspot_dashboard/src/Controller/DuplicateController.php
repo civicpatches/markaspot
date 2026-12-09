@@ -8,7 +8,6 @@ use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Controller\ControllerBase;
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Component\Utility\Html;
-use Drupal\markaspot_mail\Service\DuplicateNotification;
 use Drupal\markaspot_mail\Service\MailTextResolver;
 use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Database\Connection;
@@ -16,6 +15,7 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Extension\ModuleHandlerInterface;
 use Drupal\Core\Session\AccountProxyInterface;
 use Drupal\markaspot_ai\Access\DuplicateMatchAccessPolicy;
+use Drupal\markaspot_dashboard\Service\DuplicateCloser;
 use Drupal\markaspot_group\Service\StatusTermScope;
 use Drupal\node\NodeInterface;
 use Drupal\markaspot_nuxt\Service\CitizenWordingResolver;
@@ -290,33 +290,22 @@ class DuplicateController extends ControllerBase {
     NodeInterface $source_node,
     int $closed_tid,
   ): void {
-    // Get the language of the duplicate request.
-    $langcode = $duplicate_node->language()->getId();
+    $this->closer()->confirmDuplicate($duplicate_node, $source_node, $closed_tid);
+  }
 
-    /** @var \Drupal\markaspot_mail\Service\MailTextResolver $resolver */
-    $resolver = $this->mailTextResolver ?? throw new \LogicException('Duplicate review requires the mail text resolver.');
-    $note_field = $source_node->isPublished() ? 'status_note' : 'private_status_note';
-    $note_text = $resolver->resolveField(
-      'markaspot_mail.texts',
-      'status_duplicate',
-      $note_field,
-      $langcode,
+  /**
+   * Builds the shared duplicate closer from this controller's dependencies.
+   */
+  private function closer(): DuplicateCloser {
+    return new DuplicateCloser(
+      $this->database,
+      $this->entityTypeManager,
+      $this->time,
+      $this->configFactory,
+      $this->statusTermScope,
+      $this->mailTextResolver,
+      $this->wordingResolver,
     );
-    if (trim($note_text) === '') {
-      $note_text = $resolver->resolveShippedDuplicateText($note_field, $langcode);
-    }
-    $wording = $this->wordingResolver ?? new CitizenWordingResolver();
-    $group_type = $this->configFactory->get('markaspot_open311.settings')->get('jurisdiction_group_type') ?: 'jur';
-    $jurisdiction = $wording->resolveJurisdictionFromNode($duplicate_node, $group_type);
-    $note_text = $wording->replaceMailPlaceholders($note_text, $jurisdiction, $langcode);
-    if ($source_node->isPublished()) {
-      $note_text = str_replace('@request_id', $this->getServiceRequestId($source_node), $note_text);
-    }
-
-    // Associate the paragraph with the new status, in the report's language.
-    $duplicate_node->set('field_status', ['target_id' => $closed_tid]);
-    $this->addStatusNote($duplicate_node, $note_text);
-    DuplicateNotification::save($duplicate_node, $source_node);
   }
 
   /**
@@ -372,23 +361,7 @@ class DuplicateController extends ControllerBase {
    *   The closed status term ID, or NULL if not found.
    */
   protected function resolveClosedStatusTid(NodeInterface $node): ?int {
-    $jurisdictionId = $this->getJurisdictionIdForNode($node);
-
-    // Build query for "closed" status terms in this jurisdiction.
-    $properties = [
-      'vid' => 'service_status',
-      'status' => 1,
-      'field_open311_mapping' => 'closed',
-    ];
-    $terms = $this->statusTermScope
-      ->loadByProperties($properties, $jurisdictionId);
-
-    if (!empty($terms)) {
-      $term = reset($terms);
-      return (int) $term->id();
-    }
-
-    return NULL;
+    return $this->closer()->resolveClosedStatusTid($node, $this->getJurisdictionIdForNode($node));
   }
 
   /**
@@ -403,14 +376,7 @@ class DuplicateController extends ControllerBase {
    *   The service request ID (e.g., "123-2026") or the nid as fallback.
    */
   protected function getServiceRequestId(NodeInterface $node): string {
-    if ($node->hasField('request_id') && !$node->get('request_id')->isEmpty()) {
-      return (string) $node->get('request_id')->value;
-    }
-    $title = $node->getTitle();
-    if (preg_match('/#(\S+)/', $title, $matches)) {
-      return $matches[1];
-    }
-    return (string) $node->id();
+    return $this->closer()->serviceRequestId($node);
   }
 
 }

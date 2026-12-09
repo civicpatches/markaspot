@@ -55,14 +55,14 @@ final class AgentSessionRunner {
     if ($attempt === NULL) {
       return NULL;
     }
-    return $this->records->withBoundedLockWait(function () use ($check, $attempt, $loop, $probe): AgentSessionOutcome {
+    return $this->records->withBoundedLockWait(function () use ($check, $attempt, $loop, $capability, $probe): AgentSessionOutcome {
       $start = $this->time->getCurrentMicroTime();
-      $outcome = $this->lock->during($attempt, function () use ($check, $attempt, $loop, $probe, $start): AgentSessionOutcome {
+      $outcome = $this->lock->during($attempt, function () use ($check, $attempt, $loop, $capability, $probe, $start): AgentSessionOutcome {
         $execute = $this->tools->tryBind($check, $attempt, $start);
         if ($execute === NULL) {
           return new AgentSessionOutcome(0, 0, 0, AttemptError::CheckUnavailable, NULL);
         }
-        $session = new AgentSession($check, $attempt, $this->lock, $this->destination, $this->tools, $this->records, $this->mask, $probe, $execute, $start);
+        $session = new AgentSession($check, $attempt, $this->lock, $this->destination, $this->tools, $this->records, $this->mask, $probe, $execute, $start, $capability);
         $error = NULL;
         try {
           $loop->run($session);

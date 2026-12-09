@@ -108,10 +108,12 @@ final class AgentDashboardController implements EventSubscriberInterface {
         ? $this->stoppedBy($status['account'], $reader)
         : NULL;
       $open = $this->eligibility->forActivity($root, ProposalStore::CATEGORY_CAPABILITY, $reader);
+      $openDuplicates = $this->eligibility->forActivity($root, ProposalStore::DUPLICATE_CAPABILITY, $reader);
       return new JsonResponse(DashboardActivityPayload::activity(
         $status, $stoppedBy, $this->activity->waiting($root),
         $open, $this->targetOffices($open, $reader),
         $this->activity->progress($root, $todayStart->getTimestamp()),
+        $openDuplicates,
       ) + $events);
     });
   }
@@ -133,6 +135,9 @@ final class AgentDashboardController implements EventSubscriberInterface {
     foreach ($open as $reportId => $proposal) {
       $report = $proposal['report'];
       if (!$report->hasField('field_organisation') || !$report->get('field_organisation')->access('view', $reader)) {
+        continue;
+      }
+      if ($proposal['target'] === NULL) {
         continue;
       }
       $after = $this->routing->forCategory($report, $proposal['target'])['after'];

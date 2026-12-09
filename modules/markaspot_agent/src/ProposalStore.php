@@ -9,13 +9,15 @@ use Drupal\Core\Database\Connection;
 /**
  * Reads proposals and retained decision blocks.
  *
- * @phpstan-type Basis array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string}
+ * @phpstan-type Basis array{id: int, capability: string, proposed_category: ?int, target_nid: ?int, target_report_number: ?string, distance_meters: ?int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string}
  * @phpstan-type RejectionBasis array{revision: int, latest_revision: int, changed: int}
- * @phpstan-type DashboardProposal array{id: int, proposed_category: int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string, open: bool, source_name: ?string, target_name: ?string, reason: ?string, end: ?string, ended_at: ?int, actor_kind: ?string, actor_id: ?int, affiliation: ?string, office_name: ?string, line_revision: ?int}
+ * @phpstan-type DashboardProposal array{id: int, capability: string, proposed_category: ?int, target_nid: ?int, target_report_number: ?string, distance_meters: ?int, source_category: ?int, source_revision: ?int, text_fingerprint: ?string, open: bool, source_name: ?string, target_name: ?string, reason: ?string, end: ?string, ended_at: ?int, actor_kind: ?string, actor_id: ?int, affiliation: ?string, office_name: ?string, line_revision: ?int}
  */
 final class ProposalStore {
 
   public const CATEGORY_CAPABILITY = 'category';
+  public const DUPLICATE_CAPABILITY = 'duplicate';
+  public const CAPABILITIES = [self::CATEGORY_CAPABILITY, self::DUPLICATE_CAPABILITY];
 
   /**
    * Constructs the proposal store.
@@ -31,7 +33,8 @@ final class ProposalStore {
   public function findOpen(int $nid, string $capability, bool $lock = FALSE): ?array {
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', [
-        'id', 'root_jurisdiction', 'proposed_category', 'source_category', 'source_category_name', 'source_revision', 'text_fingerprint', 'offices',
+        'id', 'capability', 'root_jurisdiction', 'proposed_category', 'target_nid', 'target_report_number', 'distance_meters',
+        'source_category', 'source_category_name', 'source_revision', 'text_fingerprint', 'offices',
       ])
       ->condition('nid', $nid)
       ->condition('capability', $capability)
@@ -53,18 +56,19 @@ final class ProposalStore {
    * @return DashboardProposal|null
    *   The proposal bound to the report and city.
    */
-  public function dashboardProposal(int $report, int $city): ?array {
+  public function dashboardProposal(int $report, int $city, string $capability = self::CATEGORY_CAPABILITY): ?array {
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', [
-        'id', 'source_category', 'source_category_name',
+        'id', 'capability', 'source_category', 'source_category_name',
         'source_revision', 'text_fingerprint', 'proposed_category',
-        'proposed_category_name', 'reasoning', 'open_slot', 'end_kind',
+        'proposed_category_name', 'target_nid', 'target_report_number',
+        'distance_meters', 'reasoning', 'open_slot', 'end_kind',
         'ended_at', 'end_actor', 'end_actor_id', 'affiliation',
         'affiliation_office_name', 'field_line_hidden', 'field_line_revision',
       ])
       ->condition('nid', $report)
       ->condition('root_jurisdiction', $city)
-      ->condition('capability', self::CATEGORY_CAPABILITY);
+      ->condition('capability', $capability);
     $open = $query->addExpression('COALESCE(open_slot, 0)', 'is_open');
     $row = $query->orderBy($open, 'DESC')->orderBy('id', 'DESC')->range(0, 1)->execute()->fetchAssoc();
     return $row === FALSE ? NULL : [
@@ -226,9 +230,10 @@ final class ProposalStore {
     }
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', [
-        'nid', 'id', 'proposed_category', 'source_category', 'source_revision',
-        'text_fingerprint', 'source_category_name', 'proposed_category_name',
-        'reasoning', 'created_at',
+        'nid', 'id', 'capability', 'proposed_category', 'target_nid',
+        'target_report_number', 'distance_meters', 'source_category',
+        'source_revision', 'text_fingerprint', 'source_category_name',
+        'proposed_category_name', 'reasoning', 'created_at',
       ])
       ->condition('root_jurisdiction', $root)
       ->condition('capability', $capability)
@@ -257,12 +262,13 @@ final class ProposalStore {
   public function decisionInput(int $id, bool $lock = FALSE): ?array {
     $query = $this->database->select('markaspot_agent_proposal', 'proposal')
       ->fields('proposal', [
-        'nid', 'root_jurisdiction', 'id', 'proposed_category', 'source_category',
-        'source_revision', 'text_fingerprint', 'open_slot', 'end_kind',
-        'end_actor_id', 'rejection_changed', 'rejection_revision',
+        'nid', 'root_jurisdiction', 'id', 'capability', 'proposed_category',
+        'target_nid', 'target_report_number', 'distance_meters',
+        'source_category', 'source_revision', 'text_fingerprint', 'open_slot',
+        'end_kind', 'end_actor_id', 'rejection_changed', 'rejection_revision',
         'rejection_latest_revision', 'rejection_report_changed',
       ])
-      ->condition('id', $id)->condition('capability', self::CATEGORY_CAPABILITY);
+      ->condition('id', $id)->condition('capability', self::CAPABILITIES, 'IN');
     if ($lock) {
       $query->forUpdate();
     }
@@ -330,7 +336,11 @@ final class ProposalStore {
   private static function basis(array $row): array {
     return [
       'id' => (int) $row['id'],
-      'proposed_category' => (int) $row['proposed_category'],
+      'capability' => (string) ($row['capability'] ?? self::CATEGORY_CAPABILITY),
+      'proposed_category' => isset($row['proposed_category']) ? (int) $row['proposed_category'] : NULL,
+      'target_nid' => isset($row['target_nid']) ? (int) $row['target_nid'] : NULL,
+      'target_report_number' => $row['target_report_number'] ?? NULL,
+      'distance_meters' => isset($row['distance_meters']) ? (int) $row['distance_meters'] : NULL,
       'source_category' => isset($row['source_category']) ? (int) $row['source_category'] : NULL,
       'source_revision' => isset($row['source_revision']) ? (int) $row['source_revision'] : NULL,
       'text_fingerprint' => $row['text_fingerprint'],

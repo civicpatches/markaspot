@@ -80,17 +80,21 @@ final class AgentCheckSave {
    *   The report's offices after this save.
    * @param string|null $text
    *   The access-checked body, or NULL if reading was denied.
+   * @param string $capability
+   *   The capability code for this check.
    */
-  public function input(NodeInterface $report, int $city, CheckTrigger $trigger, ModelIdentity $model, ?int $category, int $status, array $offices, ?string $text): CheckInput {
-    $capability = ProposalStore::CATEGORY_CAPABILITY;
+  public function input(NodeInterface $report, int $city, CheckTrigger $trigger, ModelIdentity $model, ?int $category, int $status, array $offices, ?string $text, string $capability = ProposalStore::CATEGORY_CAPABILITY): CheckInput {
     $loop = $this->loops->find($capability);
     $term = $report->hasField('field_category') ? $report->get('field_category')->entity : NULL;
+    $catalogVersion = $capability === ProposalStore::CATEGORY_CAPABILITY
+      ? hash('sha256', json_encode($this->catalog->entries($report, $city), JSON_THROW_ON_ERROR))
+      : hash('sha256', $capability . ':1');
     return new CheckInput(
       (int) $report->id(), $city, $capability, $trigger, $category, $status ?: NULL,
       (int) $report->getRevisionId(), $text === NULL ? self::UNREAD_TEXT : hash('sha256', $text),
       $loop === NULL ? AgentLoopRegistry::UNBOUND_PROMPT : AgentLoopRegistry::version($loop),
       $this->records->latestInstructionVersion($city, $capability, lock: TRUE),
-      hash('sha256', json_encode($this->catalog->entries($report, $city), JSON_THROW_ON_ERROR)), $model, $offices, instructionBound: TRUE,
+      $catalogVersion, $model, $offices, instructionBound: TRUE,
       categoryName: $category !== NULL ? $term?->label() : NULL,
       reportNumber: $report->hasField('request_id') ? $report->get('request_id')->value : NULL,
     );

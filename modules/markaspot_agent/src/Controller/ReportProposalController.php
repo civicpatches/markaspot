@@ -13,6 +13,8 @@ use Drupal\markaspot_agent\AgentReportVisibility;
 use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
+use Drupal\markaspot_agent\Enum\Cause;
+use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
@@ -91,22 +93,91 @@ final class ReportProposalController implements EventSubscriberInterface {
       return NULL;
     }
     $empty = $canReadLine ? DashboardProposalPayload::empty() : NULL;
+    $document = $this->projectCategory($report, $nid, $root, $account, $current['reason'], $canEdit, $canReadLine) ?? $empty;
+    $duplicate = $this->proposals->dashboardProposal($nid, $root, ProposalStore::DUPLICATE_CAPABILITY);
+    if ($duplicate === NULL) {
+      return $document;
+    }
+    if ($duplicate['open']) {
+      if ($duplicate['target_nid'] !== NULL
+        && $this->validity->invalidCause($report, $root, $duplicate, $current['reason']) === NULL) {
+        $targetNode = $this->entities->getStorage('node')->load($duplicate['target_nid']);
+        if ($targetNode instanceof NodeInterface && $this->access->canReadDuplicateCard($account, $report, $targetNode, $root)) {
+          $keepNode = (int) $report->id() < (int) $targetNode->id() ? $report : $targetNode;
+          $closeNode = (int) $report->id() < (int) $targetNode->id() ? $targetNode : $report;
+          $targetNumber = $targetNode->hasField('request_id') && !$targetNode->get('request_id')->isEmpty()
+            ? (string) $targetNode->get('request_id')->value
+            : $duplicate['target_report_number'];
+          $base = $document ?? DashboardProposalPayload::empty();
+          return $base->withDuplicateCard([
+            'proposalId' => $duplicate['id'],
+            'target' => [
+              'nid' => (int) $targetNode->id(),
+              'uuid' => $targetNode->uuid(),
+              'number' => $targetNumber,
+            ],
+            'distanceMeters' => $duplicate['distance_meters'],
+            'reason' => $duplicate['reason'],
+            'canConfirm' => $this->access->canConfirmDuplicate($account, $closeNode, $keepNode, $root),
+          ]);
+        }
+      }
+      return $document;
+    }
+    if ($canReadLine && $duplicate['line_revision'] !== NULL
+      && $duplicate['line_revision'] === (int) $report->getRevisionId()
+      && $duplicate['actor_kind'] !== NULL
+      && $duplicate['target_nid'] !== NULL
+      && $duplicate['ended_at'] !== NULL) {
+      $end = ProposalEnd::tryFrom($duplicate['end'] ?? '');
+      if ($end !== NULL) {
+        $line = [
+          'target' => [
+            'nid' => $duplicate['target_nid'],
+            'number' => $duplicate['target_report_number'],
+          ],
+          'end' => $end->label(),
+          'endedAt' => gmdate('Y-m-d\TH:i:s\Z', $duplicate['ended_at']),
+          'who' => $this->who($duplicate, $report, $account),
+        ];
+        if ($canEdit || $report->access('update', $account)) {
+          $line['reason'] = $duplicate['reason'];
+        }
+        return ($document ?? DashboardProposalPayload::empty())->withDuplicateLine($line);
+      }
+    }
+    return $document;
+  }
+
+  /**
+   * Projects the category capability's card or field line.
+   */
+  private function projectCategory(
+    NodeInterface $report,
+    int $nid,
+    int $root,
+    AccountInterface $account,
+    ?Cause $visibilityReason,
+    bool $canEdit,
+    bool $canReadLine,
+  ): ?DashboardProposalPayload {
     $proposal = $this->proposals->dashboardProposal($nid, $root);
     if ($proposal === NULL) {
-      return $empty;
+      return NULL;
     }
     if ($proposal['open']) {
-      if (!$canEdit || $this->validity->invalidCause($report, $root, $proposal, $current['reason']) !== NULL) {
-        return $empty;
+      if (!$canEdit || $proposal['proposed_category'] === NULL
+        || $this->validity->invalidCause($report, $root, $proposal, $visibilityReason) !== NULL) {
+        return NULL;
       }
       $consequence = $this->consequence($report, $proposal['proposed_category']);
-      return $consequence === NULL ? $empty : DashboardProposalPayload::forCard($proposal, $consequence);
+      return $consequence === NULL ? NULL : DashboardProposalPayload::forCard($proposal, $consequence);
     }
     // Product saves create new revisions. An in-place override can bypass
     // this check if the save also fails to record that the line expired.
     if (!$canReadLine || $proposal['line_revision'] === NULL
       || $proposal['line_revision'] !== (int) $report->getRevisionId() || $proposal['actor_kind'] === NULL) {
-      return $empty;
+      return NULL;
     }
     return DashboardProposalPayload::forLine($proposal, $this->who($proposal, $report, $account), $canEdit);
   }

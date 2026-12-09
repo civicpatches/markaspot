@@ -58,14 +58,15 @@ final class AgentAttemptRunner {
       $after = array_key_last($expired);
     }
 
-    if ($this->loops->find(ProposalStore::CATEGORY_CAPABILITY) === NULL || $this->settings->requestInstallation()['paused']) {
+    $capabilities = array_values(array_intersect(ProposalStore::CAPABILITIES, $this->loops->capabilities()));
+    if ($capabilities === [] || $this->settings->requestInstallation()['paused']) {
       return 0;
     }
     $queue ??= $this->queues->get(self::QUEUE);
     $enabled = [];
     $after = 0;
     $considered = 0;
-    while ($due = $this->records->dueChecks($after, $cityScope)) {
+    while ($due = $this->records->dueChecks($after, $cityScope, $capabilities)) {
       $considered += count($due);
       foreach ($due as $check => $city) {
         $enabled[$city] ??= $this->settings->localRequestError($city) === NULL;
@@ -85,11 +86,12 @@ final class AgentAttemptRunner {
    *   Whether the worker handled a due check.
    */
   public function wake(int $check): bool {
-    $capability = ProposalStore::CATEGORY_CAPABILITY;
-    $city = $this->records->dueCity($check);
-    if ($city === NULL || $this->loops->find($capability) === NULL) {
+    $due = $this->records->dueCheck($check);
+    if ($due === NULL || $this->loops->find($due['capability']) === NULL) {
       return FALSE;
     }
+    $city = $due['city'];
+    $capability = $due['capability'];
     $installation = $this->settings->requestInstallation();
     $probe = $installation['disruption'] !== NULL;
     try {

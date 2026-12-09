@@ -13,6 +13,7 @@ use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
+use Drupal\markaspot_agent\ProposalStore;
 use Drupal\node\NodeInterface;
 
 /**
@@ -28,13 +29,15 @@ final class DashboardActivityPayload {
    * Builds the fields added to the event page for the first load.
    *
    * Shape: cityState {code, word, changedAt, affiliation, stoppedBy},
-   * waiting {count, oldestSince}, needsAttention [{report, sourceName,
-   * targetName, reason, offices, targetOffices, proposedAt}]. stoppedBy is
-   * the permitted display name, recorded affiliation or former account label
-   * for a stop, and null otherwise. reason is the retained reason or null,
-   * offices are the report's current [{id, name}], targetOffices are the
-   * proposed category's routed [{id, name}], and proposedAt is the UTC ISO
-   * 8601 time the proposal opened.
+   * waiting {count, oldestSince}, progress {checkedToday, proposedToday,
+   * matchedToday, lastCheckedAt}, needsAttention [{capability, report,
+   * sourceName, targetName, targetReport, distanceMeters, reason, offices,
+   * targetOffices, proposedAt}]. stoppedBy is the permitted display name,
+   * recorded affiliation or former account label for a stop, and null
+   * otherwise. reason is the retained reason or null, offices are the
+   * report's current [{id, name}], targetOffices are the proposed category's
+   * routed [{id, name}], and proposedAt is the UTC ISO 8601 time the proposal
+   * opened.
    * Use eventsOnly=1 for live search and cursor pages to omit these fields.
    *
    * @param CityStatus $status
@@ -44,25 +47,45 @@ final class DashboardActivityPayload {
    * @param array{count: int, oldest: ?int} $waiting
    *   Waiting report summary.
    * @param array<int, OpenProposal> $open
-   *   Freshly eligible proposals.
+   *   Freshly eligible open category proposals.
    * @param array<int, list<array{id: int, name: string}>> $targetOffices
    *   Resolved target office labels keyed by report ID.
    * @param array{checked: int, proposed: int, matched: int, last_checked: ?int}|null $progress
    *   Today's check counts and latest completion timestamp.
+   * @param array<int, OpenProposal> $openDuplicates
+   *   Freshly eligible open duplicate proposals.
    *
    * @return array<string, mixed>
    *   The initial activity fields.
    */
-  public static function activity(array $status, ?string $stoppedBy, array $waiting, array $open, array $targetOffices = [], ?array $progress = NULL): array {
+  public static function activity(array $status, ?string $stoppedBy, array $waiting, array $open, array $targetOffices = [], ?array $progress = NULL, array $openDuplicates = []): array {
     $attention = [];
     foreach ($open as $reportId => $proposal) {
       $attention[] = [
+        'capability' => ProposalStore::CATEGORY_CAPABILITY,
         'report' => self::link($proposal['report']),
         'sourceName' => $proposal['source_name'],
         'targetName' => $proposal['target_name'],
         'reason' => $proposal['reason'],
         'offices' => self::offices($proposal['report']),
         'targetOffices' => $targetOffices[$reportId] ?? [],
+        'proposedAt' => self::time($proposal['proposed_at']),
+      ];
+    }
+    foreach ($openDuplicates as $proposal) {
+      if ($proposal['target_report'] === NULL) {
+        continue;
+      }
+      $attention[] = [
+        'capability' => ProposalStore::DUPLICATE_CAPABILITY,
+        'report' => self::link($proposal['report']),
+        'sourceName' => NULL,
+        'targetName' => NULL,
+        'targetReport' => self::link($proposal['target_report']),
+        'distanceMeters' => $proposal['distance_meters'],
+        'reason' => $proposal['reason'],
+        'offices' => self::offices($proposal['report']),
+        'targetOffices' => [],
         'proposedAt' => self::time($proposal['proposed_at']),
       ];
     }
@@ -257,11 +280,15 @@ final class DashboardActivityPayload {
    */
   public static function proposal(array $row): array {
     $end = ProposalEnd::tryFrom($row['end_kind'] ?? '');
+    $isDuplicate = $row['capability'] === ProposalStore::DUPLICATE_CAPABILITY;
+    $target = $isDuplicate
+      ? self::value($row['target_nid'] ?? NULL, isset($row['target_report_number']) ? '#' . ltrim((string) $row['target_report_number'], '#') : NULL)
+      : self::value($row['proposed_category'], $row['proposed_category_name']);
     return [
       'id' => (int) $row['id'],
       'capability' => $row['capability'],
-      'source' => self::value($row['source_category'], $row['source_category_name']),
-      'target' => self::value($row['proposed_category'], $row['proposed_category_name']),
+      'source' => $isDuplicate ? NULL : self::value($row['source_category'], $row['source_category_name']),
+      'target' => $target,
       'chosen' => self::value($row['chosen_category'], $row['chosen_category_name']),
       'reason' => $row['reasoning'],
       'createdAt' => self::time($row['created_at']),

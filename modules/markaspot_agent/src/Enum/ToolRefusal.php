@@ -12,6 +12,7 @@ enum ToolRefusal: string {
   case UnknownTool = 'unknown_tool';
   case UnexpectedInput = 'unexpected_input';
   case IneligibleCategory = 'ineligible_category';
+  case IneligibleCandidate = 'ineligible_candidate';
   case ReasoningTooLong = 'reasoning_too_long';
   case InvalidResult = 'invalid_result';
   case CheckUnavailable = 'check_unavailable';

@@ -15,6 +15,7 @@ use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
 use Drupal\markaspot_agent\Exception\AgentRequestException;
+use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\RunLock;
 
 /**
@@ -89,6 +90,7 @@ final class AgentSession implements AgentSessionInterface {
     private readonly bool $probe,
     private readonly \Closure $execute,
     private readonly float $startedAt,
+    private readonly string $capability = ProposalStore::CATEGORY_CAPABILITY,
   ) {
     $this->requireOwner();
     $this->issuer = new \stdClass();
@@ -129,7 +131,7 @@ final class AgentSession implements AgentSessionInterface {
         throw new AgentRequestException(AttemptError::CheckUnavailable);
       }
       $answer = $this->destination->send(
-        $this->check, $this->outgoingMessages(), AgentToolContract::definitions($this->mask), $this->earlierReads,
+        $this->check, $this->outgoingMessages(), AgentToolContract::definitions($this->mask, $this->capability), $this->earlierReads,
         probe: $this->probe && $this->requests === 0, attempt: $this->attempt, startedAt: $this->startedAt,
       );
     }

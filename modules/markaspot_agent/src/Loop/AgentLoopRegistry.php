@@ -42,6 +42,16 @@ final class AgentLoopRegistry {
   }
 
   /**
+   * Returns the registered capability codes.
+   *
+   * @return list<string>
+   *   Registered capabilities in registration order.
+   */
+  public function capabilities(): array {
+    return array_keys($this->loops);
+  }
+
+  /**
    * Validates a loop's prompt version for the persisted check snapshot.
    */
   public static function version(AgentLoopInterface $loop): string {

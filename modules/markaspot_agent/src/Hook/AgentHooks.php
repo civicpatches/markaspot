@@ -13,6 +13,7 @@ use Drupal\Core\Hook\Order\Order;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_agent\AgentAffiliation;
 use Drupal\markaspot_agent\AgentCheckSave;
+use Drupal\markaspot_agent\AgentDuplicateCandidates;
 use Drupal\markaspot_agent\AgentOperatorSignals;
 use Drupal\markaspot_agent\AgentRecords;
 use Drupal\markaspot_agent\AgentReportVisibility;
@@ -24,12 +25,14 @@ use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
 use Drupal\markaspot_agent\Enum\SystemPath;
+use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
 use Drupal\markaspot_agent\ProposalCategoryRecovery;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
 use Drupal\markaspot_agent\SaveActor;
+use Drupal\markaspot_mail\Service\DuplicateNotification;
 use Drupal\node\NodeInterface;
 use Drupal\node\NodeStorageInterface;
 use Drupal\taxonomy\TermInterface;
@@ -66,6 +69,8 @@ final class AgentHooks {
     private readonly AgentSettings $settings,
     private readonly ProposalValidityInterface $validity,
     private readonly ProposalCategoryRecovery $recovery,
+    private readonly AgentLoopRegistry $loops,
+    private readonly AgentDuplicateCandidates $candidates,
   ) {
     $this->updates = new \WeakMap();
   }
@@ -103,17 +108,25 @@ final class AgentHooks {
         $enabledCity = $syncing ? NULL : $this->settings->enabledWorkCity();
         $workCities = [$enabledCity];
         $check = NULL;
+        $duplicateProposal = NULL;
+        $duplicateCheck = NULL;
         $nid = (int) $node->id();
         if (!$node->isNew()) {
           // Acquire the node row before sampling the state used for decisions.
           $this->records->lockReport($nid);
           $proposal = $this->proposals->findOpen($nid, ProposalStore::CATEGORY_CAPABILITY);
+          $duplicateProposal = $this->proposals->findOpen($nid, ProposalStore::DUPLICATE_CAPABILITY);
           $workCities[] = $proposal['city'] ?? NULL;
+          $workCities[] = $duplicateProposal['city'] ?? NULL;
           if (!$syncing) {
             $check = $this->records->latestCheckForSave($nid, ProposalStore::CATEGORY_CAPABILITY);
+            $duplicateCheck = $this->records->latestCheckForSave($nid, ProposalStore::DUPLICATE_CAPABILITY);
             $workCities[] = $check['city'] ?? NULL;
+            $workCities[] = $duplicateCheck['city'] ?? NULL;
           }
-          elseif ($proposal === NULL && !$this->proposals->hasFieldLine($nid, ProposalStore::CATEGORY_CAPABILITY)) {
+          elseif ($proposal === NULL && $duplicateProposal === NULL
+            && !$this->proposals->hasFieldLine($nid, ProposalStore::CATEGORY_CAPABILITY)
+            && !$this->proposals->hasFieldLine($nid, ProposalStore::DUPLICATE_CAPABILITY)) {
             return;
           }
         }
@@ -150,7 +163,8 @@ final class AgentHooks {
         if ($original !== NULL && !$syncing) {
           $originalBody = AgentReportVisibility::bodyText($original);
           $submitted = $node->getUntranslated();
-          $hasPrior = $proposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason((int) $node->id());
+          $hasPrior = $proposal !== NULL || $check !== NULL || $duplicateProposal !== NULL || $duplicateCheck !== NULL
+            || $this->proposals->hasStoredReason((int) $node->id());
           $category = $this->category($original);
           $categoryChanged = $category !== $this->category($submitted);
           if ($proposal !== NULL && $categoryChanged && $category === $proposal['source_category']) {
@@ -162,7 +176,8 @@ final class AgentHooks {
             $unpublication = $marked && !$submitted->isPublished();
             $mayTrigger = $submitted->isPublished() && ($marked || !$original->isPublished());
             if (!$unpublication && (!$mayTrigger || $enabledCity === NULL)
-              && !$this->proposals->hasFieldLine($nid, ProposalStore::CATEGORY_CAPABILITY)) {
+              && !$this->proposals->hasFieldLine($nid, ProposalStore::CATEGORY_CAPABILITY)
+              && !$this->proposals->hasFieldLine($nid, ProposalStore::DUPLICATE_CAPABILITY)) {
               return;
             }
           }
@@ -355,6 +370,14 @@ final class AgentHooks {
         $this->proposals->verifyFieldLines($nid, $capability, (int) $original->getRevisionId(), $lineRevision);
       }
     }
+    if ($original !== NULL && ($update['relationship'] || $this->proposals->hasFieldLine($nid, ProposalStore::DUPLICATE_CAPABILITY))) {
+      if ($savedTextChanged) {
+        $this->proposals->hideFieldLines($nid, ProposalStore::DUPLICATE_CAPABILITY);
+      }
+      else {
+        $this->proposals->verifyFieldLines($nid, ProposalStore::DUPLICATE_CAPABILITY, (int) $original->getRevisionId(), $lineRevision);
+      }
+    }
     if ($update['relationship']) {
       if ($savedTextChanged) {
         $this->records->clearResultText($nid);
@@ -370,8 +393,10 @@ final class AgentHooks {
     }
     $check = $original === NULL ? NULL : $this->records->latestCheckForSave($nid, $capability);
     $priorProposal = $original === NULL ? NULL : $this->proposals->findOpen($nid, $capability);
+    $dupCheck = $original === NULL ? NULL : $this->records->latestCheckForSave($nid, ProposalStore::DUPLICATE_CAPABILITY);
+    $priorDupProposal = $original === NULL ? NULL : $this->proposals->findOpen($nid, ProposalStore::DUPLICATE_CAPABILITY);
     $hasPrior = $original !== NULL
-      && ($priorProposal !== NULL || $check !== NULL || $this->proposals->hasStoredReason($nid));
+      && ($priorProposal !== NULL || $check !== NULL || $priorDupProposal !== NULL || $dupCheck !== NULL || $this->proposals->hasStoredReason($nid));
     if (($original === NULL && !$published) || (!$hasPrior && $update['enabled_city'] === NULL)) {
       return;
     }
@@ -441,11 +466,34 @@ final class AgentHooks {
       }
     }
 
+    // Schedule or supersede duplicate checks alongside category checks.
+    $dupInput = $model !== NULL && $city !== NULL && $trigger !== NULL && !$closed && $text !== NULL && !$notPublic
+      && $this->loops->find(ProposalStore::DUPLICATE_CAPABILITY) !== NULL
+      && $this->candidates->hasCandidates($report, $city)
+      ? $this->checkSave->input($report, $city, $trigger, $model, $category, $status, $officesAfter, $text, ProposalStore::DUPLICATE_CAPABILITY)
+      : NULL;
+    if ($dupCheck !== NULL && !$dupCheck['superseded']
+      && !($dupInput !== NULL && $dupCheck['pending'] && $dupCheck['city'] === $city)) {
+      $dupCause = $this->staleCause($dupCheck['city'], $city, $published, $lostVisibility, $closed, $textChanged);
+      if ($dupCause !== NULL) {
+        $this->records->supersedeCheck($dupCheck['id'], $dupCause, $path, $officesBefore, $revision, $officesAfter);
+      }
+    }
+    if ($dupInput !== NULL) {
+      $this->records->createOrReplaceCheck($dupInput, $path, $officesBefore);
+    }
+
     // Inaccessible text cannot establish that an earlier sentence is current.
     if ($hasPrior && ($savedTextChanged || $textChanged || $text === NULL || !$update['visible'])) {
       $verified = !$savedTextChanged && !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
       $this->records->clearResultText($nid, $verified);
     }
+
+    // Resolve any open duplicate proposal on save (closure or stale basis).
+    $this->resolveDuplicateProposalOnSave(
+      $report, $original, $city, $published, $lostVisibility, $closed, $textChanged,
+      $path, $officesBefore, $officesAfter, $revision, $lineRevision,
+    );
 
     // Take the proposal row after any check locks. Read it again in case a
     // hook in this save wrote a proposal on the same connection.
@@ -471,6 +519,79 @@ final class AgentHooks {
         officesAfter: $officesAfter, before: $before, lineRevision: $lineRevision,
       );
       return;
+    }
+    $cause = $this->staleCause($proposal['city'], $city, $published, $lostVisibility, $closed, $textChanged);
+    if ($cause !== NULL) {
+      $cityMove = $cause === Cause::DifferentCity && $city !== NULL;
+      $this->records->decideProposal(
+        $proposal['id'], ProposalEnd::Obsolete, new EventActor(ActorKind::System, path: $path), $officesBefore,
+        cause: $cause, after: $cityMove ? $this->citySnapshot($city) : NULL, revision: $revision,
+        officesAfter: $officesAfter, before: $cityMove ? $this->citySnapshot($proposal['city']) : NULL,
+        lineRevision: $lineRevision,
+      );
+    }
+  }
+
+  /**
+   * Resolves an open duplicate proposal when the report is closed or changed.
+   *
+   * @param \Drupal\node\NodeInterface $report
+   *   The saved report.
+   * @param \Drupal\node\NodeInterface|null $original
+   *   The report before the save.
+   * @param int|null $city
+   *   The current root city.
+   * @param bool $published
+   *   Whether the saved report is published.
+   * @param bool $lostVisibility
+   *   Whether anonymous visibility was lost.
+   * @param bool $closed
+   *   Whether the saved report has a closed status.
+   * @param bool $textChanged
+   *   Whether the body changed.
+   * @param \Drupal\markaspot_agent\Enum\SystemPath $path
+   *   The system path performing the save.
+   * @param list<int> $officesBefore
+   *   Offices before the save.
+   * @param list<int> $officesAfter
+   *   Offices after the save.
+   * @param int $revision
+   *   The saving revision ID.
+   * @param int $lineRevision
+   *   The default revision ID for field lines.
+   */
+  private function resolveDuplicateProposalOnSave(
+    NodeInterface $report,
+    ?NodeInterface $original,
+    ?int $city,
+    bool $published,
+    bool $lostVisibility,
+    bool $closed,
+    bool $textChanged,
+    SystemPath $path,
+    array $officesBefore,
+    array $officesAfter,
+    int $revision,
+    int $lineRevision,
+  ): void {
+    $proposal = $this->proposals->findOpen((int) $report->id(), ProposalStore::DUPLICATE_CAPABILITY, lock: TRUE);
+    if ($proposal === NULL || $original === NULL) {
+      return;
+    }
+    if ($closed) {
+      $kept = class_exists(DuplicateNotification::class) ? DuplicateNotification::keptReport($report) : NULL;
+      if ($kept instanceof NodeInterface && (int) $kept->id() === $proposal['target_nid']) {
+        $actor = $this->categoryActor($original, $proposal['city'], $officesBefore);
+        if ($actor->kind === ActorKind::Person) {
+          $targetNumber = $proposal['target_report_number'] ?? (string) $kept->id();
+          $this->records->decideProposal(
+            $proposal['id'], ProposalEnd::Accepted, $actor, $officesBefore,
+            after: new ValueSnapshot((int) $kept->id(), '#' . ltrim($targetNumber, '#')),
+            revision: $revision, officesAfter: $officesAfter, lineRevision: $lineRevision,
+          );
+          return;
+        }
+      }
     }
     $cause = $this->staleCause($proposal['city'], $city, $published, $lostVisibility, $closed, $textChanged);
     if ($cause !== NULL) {
@@ -592,7 +713,9 @@ final class AgentHooks {
       }
     }
     try {
-      $this->proposals->hideFieldLines($nid, ProposalStore::CATEGORY_CAPABILITY);
+      foreach (ProposalStore::CAPABILITIES as $capability) {
+        $this->proposals->hideFieldLines($nid, $capability);
+      }
     }
     catch (\Throwable) {
       // Product saves must succeed independently of the agent's writes.
@@ -607,18 +730,25 @@ final class AgentHooks {
     try {
       /** @var \Drupal\node\NodeStorageInterface $storage */
       $storage = $this->entityTypeManager->getStorage('node');
-      foreach ($this->proposals->recoveryCandidates(ProposalStore::CATEGORY_CAPABILITY) as $nid) {
-        $transaction = NULL;
-        try {
-          $transaction = $this->database->startTransaction();
-          UncachedReads::run(fn () => $this->recoverReport($nid, $storage));
-          $transaction->commitOrRelease();
+      $seen = [];
+      foreach (ProposalStore::CAPABILITIES as $capability) {
+        foreach ($this->proposals->recoveryCandidates($capability) as $nid) {
+          if (isset($seen[$nid])) {
+            continue;
+          }
+          $seen[$nid] = TRUE;
           $transaction = NULL;
-        }
-        catch (\Throwable) {
-          if (!$this->rollBackSavepoint($transaction)) {
-            // A failed rollback leaves the connection's state uncertain.
-            return;
+          try {
+            $transaction = $this->database->startTransaction();
+            UncachedReads::run(fn () => $this->recoverReport($nid, $storage));
+            $transaction->commitOrRelease();
+            $transaction = NULL;
+          }
+          catch (\Throwable) {
+            if (!$this->rollBackSavepoint($transaction)) {
+              // A failed rollback leaves the connection's state uncertain.
+              return;
+            }
           }
         }
       }
@@ -635,28 +765,42 @@ final class AgentHooks {
     if (!$this->records->lockReport($nid)) {
       return;
     }
-    $capability = ProposalStore::CATEGORY_CAPABILITY;
-    $proposal = $this->proposals->findOpen($nid, $capability);
+    $open = [];
+    $cities = [];
+    foreach (ProposalStore::CAPABILITIES as $capability) {
+      $proposal = $this->proposals->findOpen($nid, $capability);
+      if ($proposal !== NULL) {
+        $open[$capability] = $proposal;
+        $cities[] = $proposal['city'];
+      }
+    }
     // For ended-only reports there is no city work to lock. Otherwise keep
     // the same report, city, proposal lock order as a normal save.
-    if ($proposal !== NULL) {
-      $this->settings->lockWorkCities($proposal['city']);
+    if ($cities !== []) {
+      $this->settings->lockWorkCities(...array_values(array_unique($cities)));
     }
     $revision = $this->proposals->defaultRevision($nid);
-    if ($this->proposals->hasFieldLine($nid, $capability, $revision)) {
-      $basis = $this->proposals->defaultLineBasis($nid);
-      $this->records->clearResultText($nid, $basis['fingerprint'] ?? NULL);
-      $this->proposals->hideFieldLines($nid, $capability, $revision);
+    foreach (ProposalStore::CAPABILITIES as $capability) {
+      if ($this->proposals->hasFieldLine($nid, $capability, $revision)) {
+        $basis = $this->proposals->defaultLineBasis($nid);
+        $this->records->clearResultText($nid, $basis['fingerprint'] ?? NULL);
+        $this->proposals->hideFieldLines($nid, $capability, $revision);
+      }
     }
-    if ($proposal === NULL) {
-      return;
+    foreach (array_keys($open) as $capability) {
+      $this->recoverOpenProposal($nid, $capability, $storage);
     }
-    $city = $proposal['city'];
+  }
+
+  /**
+   * Revalidates a single capability's open proposal under existing locks.
+   */
+  private function recoverOpenProposal(int $nid, string $capability, NodeStorageInterface $storage): void {
     $proposal = $this->proposals->findOpen($nid, $capability, lock: TRUE);
     if ($proposal === NULL) {
       return;
     }
-
+    $city = $proposal['city'];
     $current = $this->visibility->assessProposalContext([$nid], $city)[$nid];
     $stored = $current['report'];
     // Report deletion removes the proposal with the report.

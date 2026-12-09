@@ -162,10 +162,13 @@ services:
   Drupal\markaspot_agent\AgentCategoryCatalog:
     arguments: ['@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@markaspot_group.category_routing', '@Drupal\markaspot_agent\ProposalStore']
 
+  Drupal\markaspot_agent\AgentDuplicateCandidates:
+    arguments: ['@database', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\ProposalStore', '@?markaspot_ai.duplicate_detection']
+
   Drupal\markaspot_agent\AgentTextMask: {}
 
   Drupal\markaspot_agent\AgentTools:
-    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentTextMask', '@datetime.time']
+    arguments: ['@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentTextMask', '@datetime.time', '@Drupal\markaspot_agent\AgentDuplicateCandidates']
 
   Drupal\markaspot_agent\AgentSettings:
     arguments:
@@ -198,16 +201,18 @@ services:
       - '@Drupal\markaspot_agent\AgentSettings'
       - '@Drupal\markaspot_agent\ProposalValidityInterface'
       - '@Drupal\markaspot_agent\ProposalCategoryRecovery'
+      - '@Drupal\markaspot_agent\Loop\AgentLoopRegistry'
+      - '@Drupal\markaspot_agent\AgentDuplicateCandidates'
 
   Drupal\markaspot_agent\ProposalCategoryRecovery:
     arguments: ['@database']
 
   Drupal\markaspot_agent\ProposalValidityInterface:
     class: Drupal\markaspot_agent\ProposalValidity
-    arguments: ['@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentReportVisibility', '@entity_type.manager', '@Drupal\markaspot_agent\ProposalCategoryRecovery']
+    arguments: ['@Drupal\markaspot_agent\AgentCategoryCatalog', '@Drupal\markaspot_agent\AgentReportVisibility', '@entity_type.manager', '@Drupal\markaspot_agent\ProposalCategoryRecovery', '@Drupal\markaspot_agent\AgentDuplicateCandidates']
 
   Drupal\markaspot_agent\Controller\ProposalDecisionController:
-    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation', '@Drupal\markaspot_agent\AgentDashboardAccess']
+    arguments: ['@Drupal\markaspot_agent\SaveActor', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\AgentRecords', '@Drupal\markaspot_agent\AgentReportVisibility', '@Drupal\markaspot_agent\AgentSettings', '@Drupal\markaspot_agent\ProposalValidityInterface', '@Drupal\markaspot_agent\AgentAffiliation', '@Drupal\markaspot_agent\AgentDashboardAccess', '@entity_type.manager', '@database', '@lock', '@?markaspot_dashboard.duplicate_closer']
     tags:
       - { name: event_subscriber }
 

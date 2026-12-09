@@ -24,12 +24,33 @@ final class ProposalValidity implements ProposalValidityInterface {
     private readonly AgentReportVisibility $visibility,
     private readonly EntityTypeManagerInterface $entities,
     private readonly ProposalCategoryRecovery $recovery,
+    private readonly AgentDuplicateCandidates $candidates,
   ) {}
 
   /**
    * {@inheritdoc}
    */
   public function invalidCause(NodeInterface $report, int $city, array $proposal, ?Cause $visibility, bool $undo = FALSE): ?Cause {
+    if ($proposal['capability'] === ProposalStore::DUPLICATE_CAPABILITY) {
+      if ($visibility !== NULL && $visibility !== Cause::ReportClosed) {
+        return $visibility;
+      }
+      if (!$this->visibility->canViewBody($report)) {
+        return Cause::NoLongerVisible;
+      }
+      if ($visibility === Cause::ReportClosed) {
+        return $visibility;
+      }
+      if ($proposal['text_fingerprint'] !== hash('sha256', AgentReportVisibility::bodyText($report))) {
+        return Cause::TextChanged;
+      }
+      $targetNid = $proposal['target_nid'];
+      if ($targetNid === NULL || $this->candidates->eligibleTarget($report, $city, $targetNid, $undo ? $proposal['id'] : NULL) === NULL) {
+        return Cause::TargetUnavailable;
+      }
+      return NULL;
+    }
+
     /** @var \Drupal\node\NodeStorageInterface $storage */
     $storage = $this->entities->getStorage('node');
     // Rejection has already validated the open proposal's history. Undo
@@ -52,6 +73,9 @@ final class ProposalValidity implements ProposalValidityInterface {
     }
 
     $target = $proposal['proposed_category'];
+    if ($target === NULL) {
+      return Cause::TargetUnavailable;
+    }
     $entry = $this->catalog->entries($report, $city, $target)[$target] ?? NULL;
     if ($entry === NULL || !$this->catalog->isSelectable($report, $target, $entry, $undo ? $proposal['id'] : NULL)) {
       return Cause::TargetUnavailable;

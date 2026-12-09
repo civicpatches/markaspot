@@ -51,6 +51,27 @@ final class AgentDashboardAccess {
   }
 
   /**
+   * Checks access to view and decide an open duplicate proposal card.
+   */
+  public function canReadDuplicateCard(AccountInterface $account, NodeInterface $report, NodeInterface $target, int $city): bool {
+    return $report->access('update', $account)
+      && $target->access('view', $account)
+      && $this->hasAddressScope($city, $account);
+  }
+
+  /**
+   * Checks whether the account may confirm a duplicate and close the newer one.
+   */
+  public function canConfirmDuplicate(AccountInterface $account, NodeInterface $closeNode, NodeInterface $keepNode, int $city): bool {
+    return $this->hasAddressScope($city, $account)
+      && $closeNode->access('view', $account)
+      && $closeNode->access('update', $account)
+      && $closeNode->hasField('field_status')
+      && $closeNode->get('field_status')->access('edit', $account)
+      && $keepNode->access('view', $account);
+  }
+
+  /**
    * Applies the product's report and category field update access.
    */
   public static function canEditCategory(NodeInterface $report, AccountInterface $account): bool {
