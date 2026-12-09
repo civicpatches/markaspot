@@ -146,6 +146,11 @@ final class AgentPhotoContextKernelTest extends AgentSessionTestBase {
     $flaggedField = $this->photoMedia(TRUE, json_encode(['description_de' => 'Mit Datenschutz-Flag'], JSON_THROW_ON_ERROR), 'Flagged alt', TRUE);
     $issuesField = $this->photoMedia(TRUE, json_encode(['description_de' => 'Mit Datenschutz-Hinweis'], JSON_THROW_ON_ERROR), 'Issues alt', FALSE, 'license_plate');
     $rawFlag = $this->photoMedia(TRUE, json_encode(['description_de' => 'Raw privacy flag', 'privacy_flag' => TRUE], JSON_THROW_ON_ERROR), 'Raw alt');
+    $batchFlag = $this->photoMedia(TRUE, json_encode([
+      'description_de' => 'Batch image privacy flag',
+      'privacy_image_flags' => [FALSE, TRUE],
+    ], JSON_THROW_ON_ERROR), 'Batch alt');
+    $malformedMeta = $this->photoMedia(TRUE, '{not-valid-json', 'Malformed alt');
     $intakeFlag = $this->photoMedia(TRUE, json_encode([
       'intake_suggestions' => ['description' => 'Intake flagged', 'privacy_flag' => TRUE],
     ], JSON_THROW_ON_ERROR), 'Intake alt');
@@ -154,7 +159,7 @@ final class AgentPhotoContextKernelTest extends AgentSessionTestBase {
       'changed' => 1000,
       'body' => ['value' => 'Siehe Fotos.', 'format' => 'plain_text'],
       'field_request_media' => array_map(static fn (MediaInterface $m): array => ['target_id' => $m->id()], [
-        $unpublished, $flaggedField, $issuesField, $rawFlag, $intakeFlag,
+        $unpublished, $flaggedField, $issuesField, $rawFlag, $batchFlag, $malformedMeta, $intakeFlag,
       ]),
     ]);
     $report->save();
@@ -203,6 +208,14 @@ final class AgentPhotoContextKernelTest extends AgentSessionTestBase {
       $stale = $exception->getMessage() === AgentTools::STALE_TOOL_RESULT;
     }
     $this->assertTrue($stale, 'Unpublishing a photo mid-attempt must invalidate read_report.');
+
+    // In-flight revocation before terminal write must be refused under lock.
+    $revokedWrite = $run('propose_category', json_encode([
+      'category_id' => (int) $this->target->id(),
+      'reason' => 'Begründung aus inzwischen unveröffentlichtem Foto.',
+    ], JSON_THROW_ON_ERROR));
+    $this->assertSame(['refusal' => 'check_unavailable'], $revokedWrite);
+    $this->assertNull($this->container->get(ProposalStore::class)->findOpen((int) $report->id(), ProposalStore::CATEGORY_CAPABILITY));
 
     // Re-publish and run a full scripted category check end-to-end.
     $photo->setPublished()->save();

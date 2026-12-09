@@ -673,12 +673,16 @@ final class AgentHooks {
    */
   #[Hook('media_update')]
   public function updateMedia(EntityInterface $media): void {
-    if (!$media instanceof MediaInterface) {
+    if (!$media instanceof MediaInterface || !$media->isDefaultRevision()) {
       return;
     }
     $original = $media->getOriginal();
-    $wasPublished = $original instanceof MediaInterface && $original->isPublished();
-    if (!$wasPublished) {
+    if (!$original instanceof MediaInterface) {
+      return;
+    }
+    $media = $media->getUntranslated();
+    $original = $original->getUntranslated();
+    if (!$original->isPublished()) {
       return;
     }
     $metadataChanged = $media->hasField('field_ai_metadata')

@@ -261,9 +261,13 @@ final class AgentReportVisibility {
       return TRUE;
     }
     if ($media->hasField('field_ai_metadata') && !$media->get('field_ai_metadata')->isEmpty()) {
-      $meta = json_decode((string) $media->get('field_ai_metadata')->value, TRUE);
-      if (is_array($meta) && self::metadataHasPrivacyFlag($meta)) {
-        return TRUE;
+      $raw = trim((string) $media->get('field_ai_metadata')->value);
+      if ($raw !== '') {
+        $meta = json_decode($raw, TRUE);
+        // Fail closed when persisted AI metadata cannot be decoded as JSON.
+        if (!is_array($meta) || self::metadataHasPrivacyFlag($meta)) {
+          return TRUE;
+        }
       }
     }
     return FALSE;
@@ -279,8 +283,19 @@ final class AgentReportVisibility {
     if (!empty($meta['privacy_flag']) || !empty($meta['privacy_issues'])) {
       return TRUE;
     }
+    if (isset($meta['privacy_image_flags']) && is_array($meta['privacy_image_flags'])
+      && array_filter($meta['privacy_image_flags']) !== []) {
+      return TRUE;
+    }
     $intake = $meta['intake_suggestions'] ?? NULL;
-    return is_array($intake) && (!empty($intake['privacy_flag']) || !empty($intake['privacy_issues']));
+    if (!is_array($intake)) {
+      return FALSE;
+    }
+    if (!empty($intake['privacy_flag']) || !empty($intake['privacy_issues'])) {
+      return TRUE;
+    }
+    return isset($intake['privacy_image_flags']) && is_array($intake['privacy_image_flags'])
+      && array_filter($intake['privacy_image_flags']) !== [];
   }
 
   /**

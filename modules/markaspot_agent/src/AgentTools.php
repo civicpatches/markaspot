@@ -315,8 +315,10 @@ final class AgentTools {
     }
     /** @var array<string, int>|null $issuedCandidates */
     $issuedCandidates = NULL;
-    return function (string $name, mixed $raw) use ($check, $attempt, $startedAt, &$issuedCandidates): array {
-      return $this->execute($check, $attempt, $name, $raw, $startedAt, $issuedCandidates);
+    /** @var list<string>|null $issuedPhotos */
+    $issuedPhotos = NULL;
+    return function (string $name, mixed $raw) use ($check, $attempt, $startedAt, &$issuedCandidates, &$issuedPhotos): array {
+      return $this->execute($check, $attempt, $name, $raw, $startedAt, $issuedCandidates, $issuedPhotos);
     };
   }
 
@@ -335,11 +337,21 @@ final class AgentTools {
    *   Attempt monotonic start time.
    * @param array<string, int>|null $issuedCandidates
    *   Run-local candidate handle to report node ID bindings issued in this run.
+   * @param list<string>|null $issuedPhotos
+   *   Public photo descriptions issued to the model by read_report in this run.
    *
    * @return array<mixed>
    *   Masked tool output, or a fixed refusal code.
    */
-  private function execute(int $check, int $attempt, string $name, mixed $raw, ?float $startedAt, ?array &$issuedCandidates = NULL): array {
+  private function execute(
+    int $check,
+    int $attempt,
+    string $name,
+    mixed $raw,
+    ?float $startedAt,
+    ?array &$issuedCandidates = NULL,
+    ?array &$issuedPhotos = NULL,
+  ): array {
     $binding = $this->records->pendingToolCheck($check, $attempt);
     $capability = $binding['capability'] ?? ProposalStore::CATEGORY_CAPABILITY;
     [
@@ -378,7 +390,13 @@ final class AgentTools {
       if ($tool === ToolName::ReadCandidates) {
         $issuedCandidates = array_map(static fn (array $item): int => $item['nid'], $candidates);
       }
-      $output = $this->project($tool, $report, $text, $capability, $entries, $candidates);
+      $photos = $tool === ToolName::ReadReport
+        ? $this->visibility->publicPhotoDescriptions($report)
+        : NULL;
+      if ($tool === ToolName::ReadReport) {
+        $issuedPhotos = $photos;
+      }
+      $output = $this->project($tool, $report, $text, $capability, $entries, $candidates, $photos);
       $this->records->recordToolCall($attempt, $tool);
       return $output;
     }
@@ -387,7 +405,7 @@ final class AgentTools {
     if ($sentence === NULL) {
       return $this->refuse($attempt, $tool, ToolRefusal::UnexpectedInput);
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $candidate, $outcome, $sentence, $startedAt, $issuedCandidates): array {
+    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $candidate, $outcome, $sentence, $startedAt, $issuedCandidates, $issuedPhotos): array {
       $binding = $this->activeUnderCityLock($check, $attempt, FALSE);
       if ($binding === NULL) {
         return ['refusal' => ToolRefusal::CheckUnavailable->value];
@@ -395,6 +413,9 @@ final class AgentTools {
       $read = $this->visibility->readReport($binding['report'], $binding['city']);
       $report = $read['report'];
       if ($report === NULL || !$this->matches($binding, $report, $read['text'])) {
+        return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
+      }
+      if ($issuedPhotos !== NULL && $this->visibility->publicPhotoDescriptions($report) !== $issuedPhotos) {
         return $this->refuse($attempt, $tool, ToolRefusal::CheckUnavailable);
       }
 
@@ -508,13 +529,15 @@ final class AgentTools {
    *   The current category or the full catalog, as needed by the tool.
    * @param array<string, Candidate> $candidates
    *   The authorized duplicate candidates keyed by run-local handle.
+   * @param list<string>|null $photos
+   *   Pre-read public photo descriptions, or NULL to read freshly.
    *
    * @return array<mixed>
    *   The model-facing result.
    */
-  private function project(ToolName $tool, NodeInterface $report, string $text, string $capability, array $entries, array $candidates): array {
+  private function project(ToolName $tool, NodeInterface $report, string $text, string $capability, array $entries, array $candidates, ?array $photos = NULL): array {
     return $this->mask->payload(match ($tool) {
-      ToolName::ReadReport => $this->readReportPayload($report, $text, $capability, $entries),
+      ToolName::ReadReport => $this->readReportPayload($report, $text, $capability, $entries, $photos),
       ToolName::ReadCategories => ['categories' => $this->tree($report, $entries)],
       ToolName::ReadCandidates => ['candidates' => self::candidateList($candidates)],
       default => throw new \UnexpectedValueException(self::STALE_TOOL_RESULT),
@@ -532,11 +555,13 @@ final class AgentTools {
    *   The active check capability.
    * @param array<int, Entry> $entries
    *   The current category entry, when checking categories.
+   * @param list<string>|null $photos
+   *   Pre-read public photo descriptions, or NULL to read freshly.
    *
    * @return array<string, mixed>
    *   The read_report fields before text masking.
    */
-  private function readReportPayload(NodeInterface $report, string $text, string $capability, array $entries): array {
+  private function readReportPayload(NodeInterface $report, string $text, string $capability, array $entries, ?array $photos = NULL): array {
     $payload = $capability === ProposalStore::DUPLICATE_CAPABILITY
       ? [
         'body' => $text,
@@ -550,7 +575,7 @@ final class AgentTools {
         'created' => gmdate('c', (int) $report->getCreatedTime()),
         'current_category' => $entries[AgentCategoryCatalog::current($report)]['name'] ?? NULL,
       ];
-    $photos = $this->visibility->publicPhotoDescriptions($report);
+    $photos ??= $this->visibility->publicPhotoDescriptions($report);
     if ($photos !== []) {
       $payload['photo_descriptions'] = $photos;
     }
