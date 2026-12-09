@@ -120,7 +120,8 @@ final class AgentDashboardController implements EventSubscriberInterface {
         $events[] = DashboardActivityPayload::event($row, $report, $targetVisible);
       }
       $events = DashboardActivityPayload::events($events, $page['counts'], $page['cursor'], $horizon->format('Y-m-d'));
-      $handlesDuplicates = $this->loops?->find(ProposalStore::DUPLICATE_CAPABILITY) !== NULL;
+      $handlesDuplicates = $this->loops?->find(ProposalStore::DUPLICATE_CAPABILITY) !== NULL
+        && $this->settings->isEnabledRoot($root);
       if ($handlesDuplicates) {
         $events['handlesDuplicates'] = TRUE;
       }

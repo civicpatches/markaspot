@@ -207,6 +207,8 @@ final class FeatureGateTest extends UnitTestCase {
     });
 
     // Agent enabled + duplicate loop registered -> legacy gate yields.
+    $this->assertFalse(_markaspot_ai_agent_handles_duplicates_for_jurisdiction(0));
+    $this->assertTrue(_markaspot_ai_agent_handles_duplicates_for_jurisdiction(42));
     $this->assertFalse(_markaspot_ai_is_duplicate_detection_enabled_for_node($node));
 
     // Category-only agent (no duplicate loop) -> legacy duplicate stays active.

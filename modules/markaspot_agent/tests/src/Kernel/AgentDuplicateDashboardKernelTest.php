@@ -212,6 +212,14 @@ final class AgentDuplicateDashboardKernelTest extends AgentDashboardTestBase {
     $this->assertTrue($eventsOnly['handlesDuplicates'] ?? FALSE);
     $full = $this->dashboardRead('activity', $admin);
     $this->assertTrue($full['handlesDuplicates'] ?? FALSE);
+
+    // After disabling the city, retained activity remains readable but must no
+    // longer signal handlesDuplicates so legacy duplicate UI resumes.
+    $this->assertTrue($this->container->get(AgentSettings::class)->disable((int) $this->city->id()));
+    $afterDisableEvents = $this->dashboardRead('activity', $admin, ['limit' => '1', 'eventsOnly' => '1']);
+    $this->assertArrayNotHasKey('handlesDuplicates', $afterDisableEvents);
+    $afterDisableFull = $this->dashboardRead('activity', $admin);
+    $this->assertArrayNotHasKey('handlesDuplicates', $afterDisableFull);
   }
 
   /**

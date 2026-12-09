@@ -967,27 +967,47 @@ function _markaspot_ai_is_duplicate_detection_enabled_for_node(NodeInterface $no
     return FALSE;
   }
 
-  // Either/or with KI-Agent: when markaspot_agent handles duplicates for this
-  // city's root jurisdiction, suppress legacy raw-vector duplicate scanning and
-  // review so both workflows never compete (embeddings still run under
-  // aiProcessing as stage 1 input for AgentDuplicateCandidates).
-  if (\Drupal::hasService('Drupal\markaspot_agent\AgentSettings')
-    && \Drupal::hasService('Drupal\markaspot_agent\Loop\AgentLoopRegistry')) {
-    $root_id = (int) $group->id();
-    if (\Drupal::hasService('markaspot_group.hierarchy_resolver')) {
-      $root_id = (int) \Drupal::service('markaspot_group.hierarchy_resolver')
-        ->getRootJurisdictionId($root_id);
-    }
-    if (\Drupal::service('Drupal\markaspot_agent\Loop\AgentLoopRegistry')->find('duplicate') !== NULL
-      && \Drupal::service('Drupal\markaspot_agent\AgentSettings')->isEnabledRoot($root_id)) {
-      return FALSE;
-    }
+  if (_markaspot_ai_agent_handles_duplicates_for_jurisdiction((int) $group->id())) {
+    return FALSE;
   }
 
   $config = _markaspot_ai_read_jurisdiction_nuxt_config($group);
+
   $duplicate_flag = $config['features']['aiDuplicates'] ?? TRUE;
 
   return _markaspot_ai_read_boolean_feature($duplicate_flag);
+}
+
+/**
+ * Checks whether markaspot_agent handles duplicates for a jurisdiction's root.
+ *
+ * Either/or with legacy markaspot_ai duplicate scanning and review: when the
+ * agent is enabled for the root jurisdiction and its duplicate loop is
+ * registered, legacy duplicate workflows yield while embeddings stay active
+ * under aiProcessing as stage 1 input for AgentDuplicateCandidates.
+ *
+ * @param int $jurisdiction_id
+ *   The jurisdiction group ID (root or child).
+ *
+ * @return bool
+ *   TRUE when markaspot_agent owns duplicate handling for the jurisdiction.
+ */
+function _markaspot_ai_agent_handles_duplicates_for_jurisdiction(int $jurisdiction_id): bool {
+  if ($jurisdiction_id <= 0
+    || !\Drupal::hasService('Drupal\markaspot_agent\AgentSettings')
+    || !\Drupal::hasService('Drupal\markaspot_agent\Loop\AgentLoopRegistry')) {
+    return FALSE;
+  }
+  $root_id = $jurisdiction_id;
+  if (\Drupal::hasService('markaspot_group.hierarchy_resolver')) {
+    $resolved = \Drupal::service('markaspot_group.hierarchy_resolver')
+      ->getRootJurisdictionId($jurisdiction_id);
+    if ($resolved !== NULL) {
+      $root_id = (int) $resolved;
+    }
+  }
+  return \Drupal::service('Drupal\markaspot_agent\Loop\AgentLoopRegistry')->find('duplicate') !== NULL
+    && \Drupal::service('Drupal\markaspot_agent\AgentSettings')->isEnabledRoot($root_id);
 }
 
 /**

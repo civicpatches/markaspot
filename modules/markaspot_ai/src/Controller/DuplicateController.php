@@ -465,6 +465,11 @@ class DuplicateController extends ControllerBase {
     if ($jurisdiction_id !== NULL && !$this->currentUserCanAccessJurisdiction($jurisdiction_id)) {
       return [];
     }
+    if ($jurisdiction_id !== NULL
+      && function_exists('_markaspot_ai_agent_handles_duplicates_for_jurisdiction')
+      && _markaspot_ai_agent_handles_duplicates_for_jurisdiction($jurisdiction_id)) {
+      return [];
+    }
 
     if ($jurisdiction_id !== NULL && $this->hierarchyResolver) {
       $node_ids = $this->hierarchyResolver->getNodeIdsInJurisdiction($jurisdiction_id);
