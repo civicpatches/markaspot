@@ -261,7 +261,7 @@ services:
     arguments: ['@database']
 
   Drupal\markaspot_agent\AgentActivityDetail:
-    arguments: ['@database', '@datetime.time', '@entity_type.manager', '@Drupal\markaspot_agent\AgentActivityQuery', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_nuxt.version_history_access_check']
+    arguments: ['@database', '@datetime.time', '@entity_type.manager', '@Drupal\markaspot_agent\AgentActivityQuery', '@Drupal\markaspot_agent\ProposalStore', '@Drupal\markaspot_agent\ProposalValidityInterface', '@markaspot_nuxt.version_history_access_check', '@Drupal\markaspot_agent\AgentReportVisibility']
 
   Drupal\markaspot_agent\Controller\AgentDashboardController:
     arguments:

@@ -9,6 +9,7 @@ use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
+use Drupal\markaspot_agent\ReportProposalEligibility;
 use Drupal\node\NodeInterface;
 use Drupal\user\Entity\Role;
 use PHPUnit\Framework\Attributes\Group;
@@ -20,6 +21,14 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 #[Group('markaspot_agent')]
 #[RunTestsInSeparateProcesses]
 final class AgentDuplicateDashboardKernelTest extends AgentDashboardTestBase {
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function setUp(): void {
+    parent::setUp();
+    $this->field('node', 'service_request', 'field_status_notes', 'string_long');
+  }
 
   /**
    * Projects duplicate proposals in activity and report endpoints.
@@ -61,9 +70,38 @@ final class AgentDuplicateDashboardKernelTest extends AgentDashboardTestBase {
     $this->assertSame('400-2026', $doc['duplicateCard']['target']['number']);
     $this->assertSame(12, $doc['duplicateCard']['distanceMeters']);
 
-    // Unauthorized moderator in office B cannot reject or undo.
+    // Unauthorized moderator in office B cannot reject, undo or probe confirm.
     [$deniedResponse] = $this->postDecision('reject', $this->moderatorB);
     $this->assertSame(404, $deniedResponse->getStatusCode());
+    // Invalid JSON fails uniformly with 400 before proposal lookup.
+    [$badJsonResponse] = $this->postDecision('confirm', $this->moderatorB, content: '{');
+    $this->assertSame(400, $badJsonResponse->getStatusCode());
+    // Wrong keep_nid/close_nid must return uniform 404, never a 409 oracle.
+    [$oracleResponse, $oracleJson] = $this->postDecision('confirm', $this->moderatorB, content: '{"keep_nid":0,"close_nid":0}');
+    $this->assertSame(404, $oracleResponse->getStatusCode());
+    $this->assertSame(['error' => 'not_found'], $oracleJson);
+    // Even with the node review lock held, unauthorized callers get 404.
+    $lock = $this->container->get('lock');
+    $closeNid = max((int) $this->report->id(), (int) $original->id());
+    $lockName = 'markaspot_duplicate_review_node:' . $closeNid;
+    $this->assertTrue($lock->acquire($lockName, 300.0));
+    try {
+      [$lockedUnauthorized] = $this->postDecision('confirm', $this->moderatorB);
+      $this->assertSame(404, $lockedUnauthorized->getStatusCode());
+    }
+    finally {
+      $lock->release($lockName);
+    }
+
+    // Restricted contractors (org-contractor) cannot access duplicate cards,
+    // eligibility lists, reject/undo, or confirm.
+    $this->assertSame(['error' => 'not_found'], $this->dashboard($this->report, $this->contractor, 404));
+    $this->assertSame([], $this->container->get(ReportProposalEligibility::class)
+      ->eligibleProposals((int) $this->city->id(), ProposalStore::DUPLICATE_CAPABILITY, $this->contractor));
+    [$contractorReject] = $this->postDecision('reject', $this->contractor);
+    $this->assertSame(404, $contractorReject->getStatusCode());
+    [$contractorConfirm] = $this->postDecision('confirm', $this->contractor);
+    $this->assertSame(404, $contractorConfirm->getStatusCode());
 
     // Authorized moderator in office A can reject and undo over HTTP.
     [$rejectResponse, $rejectJson] = $this->postDecision('reject', $this->moderatorA);
@@ -86,6 +124,44 @@ final class AgentDuplicateDashboardKernelTest extends AgentDashboardTestBase {
     [$confirmResponse, $confirmJson] = $this->postDecision('confirm', $this->moderatorA);
     $this->assertSame(409, $confirmResponse->getStatusCode());
     $this->assertSame(['reason' => 'unavailable'], $confirmJson);
+
+    // When a target report becomes inaccessible (unpublished and reassigned to
+    // another office), ended duplicate lines, detail proposals, and activity
+    // events redact target identity and target-derived reasoning.
+    [$rejectAgain] = $this->postDecision('reject', $this->moderatorA);
+    $this->assertSame(200, $rejectAgain->getStatusCode());
+    $original->set('field_organisation', $this->officeB->id())->setUnpublished()->save();
+    $reloadedOriginal = $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($original->id());
+    $this->assertFalse($reloadedOriginal->access('view', $this->moderatorA));
+
+    $redactedLine = $this->dashboard($this->report, $this->moderatorA);
+    $this->assertSame(['nid' => NULL, 'number' => NULL], $redactedLine['duplicateLine']['target']);
+    $this->assertArrayNotHasKey('reason', $redactedLine['duplicateLine']);
+
+    // Moving the target report out of this city redacts duplicate target
+    // identity and target-derived reasoning in city activity and report detail.
+    $otherCity = $this->dashboardArea('Other city');
+    $reloadedOriginal->set('field_jurisdiction', $otherCity->id())->save();
+
+    $activityAfterMove = $this->dashboardRead('activity', $admin);
+    $duplicateEvents = array_values(array_filter(
+      $activityAfterMove['events'],
+      static fn (array $event): bool => $event['capability'] === ProposalStore::DUPLICATE_CAPABILITY,
+    ));
+    $this->assertNotEmpty($duplicateEvents);
+    foreach ($duplicateEvents as $event) {
+      $this->assertNull($event['after']);
+    }
+
+    $detail = $this->dashboardRead('reports/' . $this->report->uuid() . '/activity', $admin);
+    $this->assertCount(1, $detail['proposals']);
+    $this->assertNull($detail['proposals'][0]['target']);
+    $this->assertNull($detail['proposals'][0]['reason']);
+    foreach ($detail['events'] as $event) {
+      if ($event['capability'] === ProposalStore::DUPLICATE_CAPABILITY) {
+        $this->assertNull($event['after']);
+      }
+    }
   }
 
   /**

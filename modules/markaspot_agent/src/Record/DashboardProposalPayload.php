@@ -22,7 +22,7 @@ use Drupal\markaspot_agent\Enum\ProposalEnd;
  * @phpstan-type Card array{proposalId: int, source: ?Label, target: Label, reason: ?string, consequence: Consequence}
  * @phpstan-type Line array{source: ?Label, target: Label, end: string, endedAt: string, who: string, reason?: ?string}
  * @phpstan-type DuplicateCard array{proposalId: int, target: array{nid: int, uuid: string, number: ?string}, distanceMeters: ?int, reason: ?string, canConfirm: bool}
- * @phpstan-type DuplicateLine array{target: array{nid: int, number: ?string}, end: string, endedAt: string, who: string, reason?: ?string}
+ * @phpstan-type DuplicateLine array{target: array{nid: ?int, number: ?string}, end: string, endedAt: string, who: string, reason?: ?string}
  */
 final readonly class DashboardProposalPayload implements \JsonSerializable {
 

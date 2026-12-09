@@ -327,7 +327,14 @@ function markaspot_agent_update_11001(): void {
     $schema->addField('markaspot_agent_proposal', 'distance_meters', $optional_id);
   }
   if (!$schema->indexExists('markaspot_agent_proposal', 'target_report')) {
-    $spec = markaspot_agent_schema()['markaspot_agent_proposal'];
+    $spec = [
+      'fields' => [
+        'target_nid' => $optional_id,
+      ],
+      'indexes' => [
+        'target_report' => ['target_nid'],
+      ],
+    ];
     $schema->addIndex('markaspot_agent_proposal', 'target_report', ['target_nid'], $spec);
   }
 }

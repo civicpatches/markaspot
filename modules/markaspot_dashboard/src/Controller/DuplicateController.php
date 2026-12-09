@@ -7,7 +7,6 @@ namespace Drupal\markaspot_dashboard\Controller;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Controller\ControllerBase;
 use Drupal\Component\Datetime\TimeInterface;
-use Drupal\Component\Utility\Html;
 use Drupal\markaspot_mail\Service\MailTextResolver;
 use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Database\Connection;
@@ -67,6 +66,7 @@ class DuplicateController extends ControllerBase {
     protected ?MailTextResolver $mailTextResolver = NULL,
     protected ?LockBackendInterface $lock = NULL,
     protected ?CitizenWordingResolver $wordingResolver = NULL,
+    protected ?DuplicateCloser $duplicateCloser = NULL,
   ) {
     $this->database = $database;
     $this->entityTypeManager = $entity_type_manager;
@@ -96,6 +96,9 @@ class DuplicateController extends ControllerBase {
       $container->get('markaspot_mail.text_resolver'),
       $container->get('lock'),
       $container->get('markaspot_nuxt.citizen_wording_resolver'),
+      $container->has('markaspot_dashboard.duplicate_closer')
+        ? $container->get('markaspot_dashboard.duplicate_closer')
+        : NULL,
     );
   }
 
@@ -201,23 +204,8 @@ class DuplicateController extends ControllerBase {
             'message' => 'No selectable closed status is configured for this jurisdiction.',
           ], 409);
         }
-        if ((int) $duplicate_node->get('field_status')->target_id === $closed_tid) {
-          $closed_nid = (int) $duplicate_node->id();
-          $query = $this->database->select('markaspot_ai_duplicate_matches', 'm');
-          $closed_matches = $query->orConditionGroup()
-            ->condition($query->andConditionGroup()
-              ->condition('source_nid', $closed_nid)
-              ->condition('match_nid', $closed_nid, '<'))
-            ->condition($query->andConditionGroup()
-              ->condition('match_nid', $closed_nid)
-              ->condition('source_nid', $closed_nid, '<'));
-          $already_closed = $query->fields('m', ['id'])
-            ->condition('status', 'confirmed')
-            ->condition($closed_matches)
-            ->range(0, 1)->execute()->fetchField();
-          if ($already_closed !== FALSE) {
-            return new JsonResponse(['success' => FALSE, 'message' => 'This report was already closed as a duplicate.'], 409);
-          }
+        if ($this->closer()->isAlreadyClosedAsDuplicate($duplicate_node, $closed_tid)) {
+          return new JsonResponse(['success' => FALSE, 'message' => 'This report was already closed as a duplicate.'], 409);
         }
       }
       // Record the decision before the report save can dispatch a mail.
@@ -294,10 +282,10 @@ class DuplicateController extends ControllerBase {
   }
 
   /**
-   * Builds the shared duplicate closer from this controller's dependencies.
+   * Returns the injected duplicate closer or builds a fallback instance.
    */
   private function closer(): DuplicateCloser {
-    return new DuplicateCloser(
+    return $this->duplicateCloser ??= new DuplicateCloser(
       $this->database,
       $this->entityTypeManager,
       $this->time,
@@ -306,44 +294,6 @@ class DuplicateController extends ControllerBase {
       $this->mailTextResolver,
       $this->wordingResolver,
     );
-  }
-
-  /**
-   * Add a status note paragraph to a service request node.
-   *
-   * @param \Drupal\node\NodeInterface $node
-   *   The service request node.
-   * @param string $note_text
-   *   The status note text to add.
-   */
-  protected function addStatusNote(NodeInterface $node, string $note_text): void {
-    // Get the current status to associate with this note.
-    $current_status = $node->hasField('field_status') ? $node->get('field_status')->target_id : NULL;
-
-    // Convert line breaks to <br> tags for proper display.
-    $note_text_html = nl2br(Html::escape($note_text), FALSE);
-
-    $paragraph_storage = $this->entityTypeManager->getStorage('paragraph');
-    $status_note_paragraph = $paragraph_storage->create([
-      'type' => 'status',
-      'langcode' => $node->language()->getId(),
-      'field_status_note' => [
-        'value' => $note_text_html,
-        'format' => 'basic_html',
-      ],
-      'field_status_term' => [
-        'target_id' => $current_status,
-      ],
-    ]);
-    $status_note_paragraph->save();
-
-    // Add to field_status_notes.
-    $notes = $node->get('field_status_notes')->getValue();
-    $notes[] = [
-      'target_id' => $status_note_paragraph->id(),
-      'target_revision_id' => $status_note_paragraph->getRevisionId(),
-    ];
-    $node->set('field_status_notes', $notes);
   }
 
   /**

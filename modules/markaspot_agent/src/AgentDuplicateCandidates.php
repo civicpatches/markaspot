@@ -37,7 +37,7 @@ final class AgentDuplicateCandidates {
    * Checks whether at least one authorized duplicate candidate exists.
    */
   public function hasCandidates(NodeInterface $report, int $city): bool {
-    return $this->candidates($report, $city) !== [];
+    return UncachedReads::run(fn (): array => $this->readCandidates($report, $city, 1)) !== [];
   }
 
   /**
@@ -61,6 +61,9 @@ final class AgentDuplicateCandidates {
     if ($targetNid <= 0 || $targetNid === $reportId) {
       return NULL;
     }
+    if ($this->reviewedMatchTargets($reportId, [$targetNid]) !== []) {
+      return NULL;
+    }
     if ($this->proposals->isTargetBlocked($reportId, $targetNid, ProposalStore::DUPLICATE_CAPABILITY, ignoreRejection: $ignoreRejection)) {
       return NULL;
     }
@@ -78,17 +81,24 @@ final class AgentDuplicateCandidates {
   /**
    * Builds the deterministic candidate list under fresh uncached reads.
    *
+   * @param \Drupal\node\NodeInterface $report
+   *   The source report.
+   * @param int $city
+   *   The root jurisdiction ID.
+   * @param int $limit
+   *   Maximum authorized candidates to return.
+   *
    * @return array<string, Candidate>
-   *   Authorized candidates keyed by candidate_1..candidate_5.
+   *   Authorized candidates keyed by candidate_1..candidate_N.
    */
-  private function readCandidates(NodeInterface $report, int $city): array {
+  private function readCandidates(NodeInterface $report, int $city, int $limit = self::MAX_CANDIDATES): array {
     $reportId = (int) $report->id();
-    if ($reportId <= 0) {
+    if ($reportId <= 0 || $limit <= 0) {
       return [];
     }
 
     $raw = [];
-    if ($this->duplicateDetection !== NULL) {
+    if ($this->duplicateDetection !== NULL && $this->hasContentEmbedding($reportId)) {
       foreach ($this->duplicateDetection->findDuplicates($report, [
         'jurisdiction_id' => $city,
         'limit' => 10,
@@ -104,7 +114,7 @@ final class AgentDuplicateCandidates {
       }
     }
 
-    foreach ($this->geoFallback($report) as $nid => $distance) {
+    foreach ($this->geoFallback($report, $city) as $nid => $distance) {
       if (!isset($raw[$nid])) {
         $raw[$nid] = [
           'distance' => $distance,
@@ -147,6 +157,22 @@ final class AgentDuplicateCandidates {
       if (trim($body) === '') {
         continue;
       }
+      if ($limit === 1) {
+        return [
+          'candidate_1' => [
+            'handle' => 'candidate_1',
+            'nid' => $nid,
+            'uuid' => $node->uuid(),
+            'number' => NULL,
+            'body' => $body,
+            'category' => NULL,
+            'address' => NULL,
+            'created' => (int) $node->getCreatedTime(),
+            'distance_meters' => $raw[$nid]['distance'] ?? self::distanceBetween($report, $node),
+            'similarity' => $raw[$nid]['similarity'],
+          ],
+        ];
+      }
       $term = $node->hasField('field_category') ? $node->get('field_category')->entity : NULL;
       $eligible[] = [
         'nid' => $nid,
@@ -176,7 +202,7 @@ final class AgentDuplicateCandidates {
     });
 
     $handles = [];
-    foreach (array_slice($eligible, 0, self::MAX_CANDIDATES) as $index => $item) {
+    foreach (array_slice($eligible, 0, $limit) as $index => $item) {
       $handle = 'candidate_' . ($index + 1);
       $handles[$handle] = ['handle' => $handle] + $item;
     }
@@ -184,12 +210,29 @@ final class AgentDuplicateCandidates {
   }
 
   /**
-   * Finds nearby recent published service requests by tight geo/time bounds.
+   * Checks whether a content embedding exists to avoid warning log noise.
+   */
+  private function hasContentEmbedding(int $reportId): bool {
+    if (!$this->database->schema()->tableExists('markaspot_ai_embeddings')) {
+      return FALSE;
+    }
+    return $this->database->select('markaspot_ai_embeddings', 'e')
+      ->fields('e', ['entity_id'])
+      ->condition('e.entity_type', 'node')
+      ->condition('e.entity_id', $reportId)
+      ->condition('e.embedding_type', 'content')
+      ->range(0, 1)
+      ->execute()
+      ->fetchField() !== FALSE;
+  }
+
+  /**
+   * Finds nearby recent published open service requests in the same city.
    *
    * @return array<int, int>
    *   Rounded distance in meters keyed by candidate node ID.
    */
-  private function geoFallback(NodeInterface $report): array {
+  private function geoFallback(NodeInterface $report, int $city): array {
     $coords = self::coordinates($report);
     if ($coords === NULL || !$this->database->schema()->tableExists('node__field_geolocation')) {
       return [];
@@ -201,7 +244,20 @@ final class AgentDuplicateCandidates {
 
     $query = $this->database->select('node_field_data', 'n');
     $query->innerJoin('node__field_geolocation', 'g', 'g.entity_id = n.nid AND g.deleted = 0 AND g.delta = 0');
-    $rows = $query->fields('n', ['nid'])
+    $areas = $this->visibility->cityAreaIds($city);
+    if ($areas !== [] && $this->database->schema()->tableExists('node__field_jurisdiction')) {
+      $query->innerJoin('node__field_jurisdiction', 'j', 'j.entity_id = n.nid AND j.deleted = 0');
+      $query->condition('j.field_jurisdiction_target_id', $areas, 'IN');
+    }
+    $closedTids = $this->visibility->closedStatusIds();
+    if ($closedTids !== [] && $this->database->schema()->tableExists('node__field_status')) {
+      $query->leftJoin('node__field_status', 's', 's.entity_id = n.nid AND s.deleted = 0 AND s.delta = 0');
+      $query->condition($query->orConditionGroup()
+        ->isNull('s.field_status_target_id')
+        ->condition('s.field_status_target_id', $closedTids, 'NOT IN'));
+    }
+    $rows = $query->distinct()
+      ->fields('n', ['nid'])
       ->fields('g', ['field_geolocation_lat', 'field_geolocation_lng'])
       ->condition('n.type', 'service_request')
       ->condition('n.status', 1)

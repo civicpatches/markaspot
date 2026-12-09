@@ -101,7 +101,8 @@ final class ReportProposalController implements EventSubscriberInterface {
     if ($duplicate['open']) {
       if ($duplicate['target_nid'] !== NULL
         && $this->validity->invalidCause($report, $root, $duplicate, $current['reason']) === NULL) {
-        $targetNode = $this->entities->getStorage('node')->load($duplicate['target_nid']);
+        $targetContext = $this->visibility->assessProposalContext([$duplicate['target_nid']], $root)[$duplicate['target_nid']];
+        $targetNode = $targetContext['city'] === $root ? $targetContext['report'] : NULL;
         if ($targetNode instanceof NodeInterface && $this->access->canReadDuplicateCard($account, $report, $targetNode, $root)) {
           $keepNode = (int) $report->id() < (int) $targetNode->id() ? $report : $targetNode;
           $closeNode = (int) $report->id() < (int) $targetNode->id() ? $targetNode : $report;
@@ -127,20 +128,25 @@ final class ReportProposalController implements EventSubscriberInterface {
     if ($canReadLine && $duplicate['line_revision'] !== NULL
       && $duplicate['line_revision'] === (int) $report->getRevisionId()
       && $duplicate['actor_kind'] !== NULL
-      && $duplicate['target_nid'] !== NULL
       && $duplicate['ended_at'] !== NULL) {
       $end = ProposalEnd::tryFrom($duplicate['end'] ?? '');
       if ($end !== NULL) {
+        $targetContext = $duplicate['target_nid'] !== NULL
+          ? $this->visibility->assessProposalContext([$duplicate['target_nid']], $root)[$duplicate['target_nid']]
+          : NULL;
+        $targetVisible = $targetContext !== NULL
+          && $targetContext['report'] !== NULL
+          && $targetContext['city'] === $root
+          && $targetContext['report']->access('view', $account);
         $line = [
-          'target' => [
-            'nid' => $duplicate['target_nid'],
-            'number' => $duplicate['target_report_number'],
-          ],
+          'target' => $targetVisible
+            ? ['nid' => $duplicate['target_nid'], 'number' => $duplicate['target_report_number']]
+            : ['nid' => NULL, 'number' => NULL],
           'end' => $end->label(),
           'endedAt' => gmdate('Y-m-d\TH:i:s\Z', $duplicate['ended_at']),
           'who' => $this->who($duplicate, $report, $account),
         ];
-        if ($canEdit || $report->access('update', $account)) {
+        if ($targetVisible && $canEdit) {
           $line['reason'] = $duplicate['reason'];
         }
         return ($document ?? DashboardProposalPayload::empty())->withDuplicateLine($line);

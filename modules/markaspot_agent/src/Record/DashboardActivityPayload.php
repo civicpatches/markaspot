@@ -173,17 +173,20 @@ final class DashboardActivityPayload {
    *   The stored event and its erasure markers.
    * @param \Drupal\node\NodeInterface|null $report
    *   The readable current report in the addressed city, if any.
+   * @param bool $targetVisible
+   *   Whether the duplicate target report is readable in the addressed city.
    *
    * @return array<string, mixed>
    *   The event document.
    */
-  public static function event(array $row, ?NodeInterface $report): array {
+  public static function event(array $row, ?NodeInterface $report, bool $targetVisible = TRUE): array {
     $kind = EventKind::from($row['kind']);
     $person = $row['actor_kind'] === ActorKind::Person->value;
     $cityMove = $row['cause'] === Cause::DifferentCity->value;
     if ($cityMove) {
       $report = NULL;
     }
+    $hideAfter = $cityMove || ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY && (!$targetVisible || $report === NULL));
     return [
       'sequence' => (string) $row['id'],
       'at' => self::time($row['recorded_at']),
@@ -196,7 +199,7 @@ final class DashboardActivityPayload {
       'report' => $report === NULL ? NULL : self::link($report),
       'reportNumber' => $report === NULL ? NULL : $row['report_number'],
       'before' => self::value($row['category_before'], $row['value_before_name']),
-      'after' => $cityMove ? NULL : self::value($row['category_after'], $row['value_after_name']),
+      'after' => $hideAfter ? NULL : self::value($row['category_after'], $row['value_after_name']),
       'result' => $row['result'],
       'cause' => self::cause($row['cause']),
       'checkId' => isset($row['check_id']) ? (int) $row['check_id'] : NULL,

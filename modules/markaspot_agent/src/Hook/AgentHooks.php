@@ -181,7 +181,7 @@ final class AgentHooks {
               return;
             }
           }
-          if (($hasPrior || $marked) && !$categoryChanged && $original->isPublished()) {
+          if (($hasPrior || $marked) && (!$categoryChanged || $duplicateProposal !== NULL || $duplicateCheck !== NULL) && $original->isPublished()) {
             try {
               // Check the original while its stored relationships and grants
               // still apply. The post-save anonymous query sees the new report.
@@ -402,8 +402,10 @@ final class AgentHooks {
     }
     $publication = $published && !$wasPublished;
     $mayTrigger = $published && ($publication || $publicationCity !== NULL);
-    // Category changes outrank visibility and cannot trigger an initial check.
-    $scope = $categoryChanged && !$mayTrigger
+    // Category changes outrank visibility for category-only work, but duplicate
+    // checks/proposals still need fresh visibility and body verification.
+    $hasDuplicateWork = $priorDupProposal !== NULL || $dupCheck !== NULL;
+    $scope = $categoryChanged && !$mayTrigger && !$hasDuplicateWork
       ? ['city' => NULL, 'reason' => NULL, 'body_denied' => FALSE]
       : $this->visibility->assessSavedReport($report);
     $city = $scope['city'];
@@ -430,8 +432,14 @@ final class AgentHooks {
         if ($update['visible']) {
           $textChanged = AgentReportVisibility::bodyText($original) !== $text;
         }
-        elseif ($check !== NULL && !$check['superseded'] && $check['fingerprint'] !== AgentCheckSave::UNREAD_TEXT) {
-          $textChanged = !hash_equals($check['fingerprint'], hash('sha256', $text));
+        else {
+          $bodyHash = hash('sha256', $text);
+          if ($check !== NULL && !$check['superseded'] && $check['fingerprint'] !== AgentCheckSave::UNREAD_TEXT) {
+            $textChanged = !hash_equals($check['fingerprint'], $bodyHash);
+          }
+          if (!$textChanged && $dupCheck !== NULL && !$dupCheck['superseded'] && $dupCheck['fingerprint'] !== AgentCheckSave::UNREAD_TEXT) {
+            $textChanged = !hash_equals($dupCheck['fingerprint'], $bodyHash);
+          }
         }
       }
       elseif ($publication && $model !== NULL) {

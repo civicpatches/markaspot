@@ -33,6 +33,7 @@ final class AgentActivityDetail {
     private readonly ProposalStore $proposals,
     private readonly ProposalValidityInterface $validity,
     private readonly VersionHistoryAccessCheck $history,
+    private readonly AgentReportVisibility $visibility,
   ) {}
 
   /**
@@ -46,6 +47,29 @@ final class AgentActivityDetail {
     $proposals = $this->database->select('markaspot_agent_proposal', 'p')->fields('p')
       ->condition('root_jurisdiction', $city)->condition('nid', $id)
       ->orderBy('id', 'DESC')->execute()->fetchAll(FetchAs::Associative);
+    $cutoff = $horizon->getTimestamp();
+    $eventRows = $this->activity->reportEvents($city, $id, $cutoff);
+    $targetIds = [];
+    foreach ($proposals as $proposal) {
+      if ($proposal['capability'] === ProposalStore::DUPLICATE_CAPABILITY && $proposal['target_nid'] !== NULL) {
+        $targetIds[(int) $proposal['target_nid']] = (int) $proposal['target_nid'];
+      }
+    }
+    foreach ($eventRows as $row) {
+      if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY && $row['category_after'] !== NULL) {
+        $targetIds[(int) $row['category_after']] = (int) $row['category_after'];
+      }
+    }
+    $targetContexts = $targetIds === [] ? [] : $this->visibility->assessProposalContext(array_values($targetIds), $city);
+    $targetReadable = static function (?int $targetId) use ($targetContexts, $city, $reader): bool {
+      if ($targetId === NULL) {
+        return FALSE;
+      }
+      $context = $targetContexts[$targetId] ?? NULL;
+      return $context !== NULL && $context['report'] !== NULL && $context['city'] === $city
+        && $context['report']->access('view', $reader);
+    };
+
     $byCheck = [];
     $visibleProposals = [];
     $openById = [];
@@ -56,23 +80,26 @@ final class AgentActivityDetail {
       }
     }
     foreach ($proposals as $proposal) {
+      $isDuplicate = $proposal['capability'] === ProposalStore::DUPLICATE_CAPABILITY;
+      $targetId = isset($proposal['target_nid']) ? (int) $proposal['target_nid'] : NULL;
       if ($proposal['open_slot'] !== NULL) {
         $open = $openById[(int) $proposal['id']] ?? NULL;
         if ($open === NULL || $this->validity->invalidCause($report, $city, $open, $visibility) !== NULL) {
           continue;
         }
-        if ($open['capability'] === ProposalStore::DUPLICATE_CAPABILITY) {
-          $target = $open['target_nid'] !== NULL ? $this->entities->getStorage('node')->load($open['target_nid']) : NULL;
-          if (!$target instanceof NodeInterface || !$target->access('view', $reader)) {
-            continue;
-          }
+        if ($isDuplicate && !$targetReadable($targetId)) {
+          continue;
         }
+      }
+      elseif ($isDuplicate && !$targetReadable($targetId)) {
+        $proposal['target_nid'] = NULL;
+        $proposal['target_report_number'] = NULL;
+        $proposal['reasoning'] = NULL;
       }
       $byCheck[(int) $proposal['check_id']] = $proposal;
       $visibleProposals[] = DashboardActivityPayload::proposal($proposal);
     }
 
-    $cutoff = $horizon->getTimestamp();
     $checks = $this->checks($city, $id);
     $retainedAttempt = $this->retainedAttempts($cutoff)->fields('a', ['id'])
       ->where('a.check_id = c.id');
@@ -98,8 +125,11 @@ final class AgentActivityDetail {
     $state = $latestProposal > $latestCheck
       ? $this->stateFromProposal($byCheck[$latestProposal])
       : ($detail[0]['state'] ?? NULL);
-    $events = array_map(static fn (array $row): array => DashboardActivityPayload::event($row, $report),
-      $this->activity->reportEvents($city, $id, $cutoff));
+    $events = array_map(static function (array $row) use ($report, $targetReadable): array {
+      $targetVisible = $row['capability'] !== ProposalStore::DUPLICATE_CAPABILITY
+        || $targetReadable(isset($row['category_after']) ? (int) $row['category_after'] : NULL);
+      return DashboardActivityPayload::event($row, $report, $targetVisible);
+    }, $eventRows);
     return DashboardActivityPayload::detail($report, $state, $visibleProposals, $events, $detail, $horizon->format('Y-m-d'));
   }
 

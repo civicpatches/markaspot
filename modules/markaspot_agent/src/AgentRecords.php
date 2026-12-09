@@ -329,6 +329,14 @@ final class AgentRecords {
       }
       $query->execute();
     }
+    if ($verifiedFingerprint === NULL) {
+      $this->database->update('markaspot_agent_proposal')
+        ->fields(['reasoning' => NULL])
+        ->condition('capability', ProposalStore::DUPLICATE_CAPABILITY)
+        ->condition('target_nid', $report)
+        ->isNotNull('reasoning')
+        ->execute();
+    }
   }
 
   /**
@@ -361,6 +369,12 @@ final class AgentRecords {
       }
       $sources[] = $records->condition($hasData);
     }
+    $targetProposals = $this->database->select('markaspot_agent_proposal', 'record')
+      ->condition('record.capability', ProposalStore::DUPLICATE_CAPABILITY)
+      ->condition('record.target_nid', $after, '>')
+      ->isNotNull('record.reasoning');
+    $targetProposals->addField('record', 'target_nid', 'nid');
+    $sources[] = $targetProposals;
     $pending = array_shift($sources);
     foreach ($sources as $source) {
       $pending->union($source);
@@ -782,15 +796,58 @@ final class AgentRecords {
       $this->deleteAttempts($attempts);
     }
     $duplicateTargetProposals = $this->database->select('markaspot_agent_proposal', 'p')
-      ->fields('p', ['id'])
+      ->fields('p', ['id', 'open_slot'])
       ->condition('p.capability', ProposalStore::DUPLICATE_CAPABILITY)
       ->condition('p.target_nid', $report)
-      ->execute()->fetchCol();
+      ->orderBy('p.id')
+      ->forUpdate()
+      ->execute()
+      ->fetchAll(FetchAs::Associative);
     if ($duplicateTargetProposals !== []) {
+      $proposalIds = array_map(static fn (array $row): int => (int) $row['id'], $duplicateTargetProposals);
+      $openIds = array_values(array_map(
+        static fn (array $row): int => (int) $row['id'],
+        array_filter($duplicateTargetProposals, static fn (array $row): bool => $row['open_slot'] !== NULL),
+      ));
       $this->database->delete('markaspot_agent_decision_block')
-        ->condition('proposal_id', $duplicateTargetProposals, 'IN')
+        ->condition('proposal_id', $proposalIds, 'IN')
         ->execute();
+      if ($openIds !== []) {
+        $this->database->update('markaspot_agent_proposal')
+          ->fields([
+            'open_slot' => NULL,
+            'ended_at' => $this->time->getCurrentTime(),
+            'end_kind' => ProposalEnd::Withdrawn->value,
+            'end_cause' => Cause::TargetUnavailable->value,
+            'end_actor' => ActorKind::System->value,
+            'field_line_revision' => NULL,
+            'reasoning' => NULL,
+            'target_nid' => NULL,
+            'target_report_number' => NULL,
+          ])
+          ->condition('id', $openIds, 'IN')
+          ->execute();
+      }
+      $endedIds = array_values(array_diff($proposalIds, $openIds));
+      if ($endedIds !== []) {
+        $this->database->update('markaspot_agent_proposal')
+          ->fields([
+            'reasoning' => NULL,
+            'target_nid' => NULL,
+            'target_report_number' => NULL,
+          ])
+          ->condition('id', $endedIds, 'IN')
+          ->execute();
+      }
     }
+    $this->database->update('markaspot_agent_event')
+      ->fields([
+        'category_after' => NULL,
+        'value_after_name' => NULL,
+      ])
+      ->condition('capability', ProposalStore::DUPLICATE_CAPABILITY)
+      ->condition('category_after', $report)
+      ->execute();
     foreach (['check', 'proposal', 'decision_block', 'event'] as $table) {
       $this->database->delete('markaspot_agent_' . $table)->condition('nid', $report)->execute();
     }
@@ -804,23 +861,28 @@ final class AgentRecords {
    */
   public function orphanedReports(): array {
     $reports = [];
-    $tables = [
-      'markaspot_agent_check',
-      'markaspot_agent_proposal',
-      'markaspot_agent_decision_block',
-      'markaspot_agent_event',
-      'key_value',
+    $sources = [
+      ['table' => 'markaspot_agent_check', 'field' => 'nid', 'duplicate_only' => FALSE],
+      ['table' => 'markaspot_agent_proposal', 'field' => 'nid', 'duplicate_only' => FALSE],
+      ['table' => 'markaspot_agent_proposal', 'field' => 'target_nid', 'duplicate_only' => TRUE],
+      ['table' => 'markaspot_agent_decision_block', 'field' => 'nid', 'duplicate_only' => FALSE],
+      ['table' => 'markaspot_agent_event', 'field' => 'nid', 'duplicate_only' => FALSE],
+      ['table' => 'markaspot_agent_event', 'field' => 'category_after', 'duplicate_only' => TRUE],
+      ['table' => 'key_value', 'field' => 'name', 'duplicate_only' => FALSE],
     ];
-    foreach ($tables as $table) {
+    foreach ($sources as $source) {
+      $table = $source['table'];
+      $field = $source['field'];
       $query = $this->database->select($table, 'r');
-      $field = 'nid';
-      $join = 'r.nid';
+      $join = 'r.' . $field;
+      if ($source['duplicate_only']) {
+        $query->condition('r.capability', ProposalStore::DUPLICATE_CAPABILITY);
+      }
       if ($table === 'key_value') {
         // Drupal creates this table on the first write.
         if (!$this->database->schema()->tableExists($table)) {
           break;
         }
-        $field = 'name';
         $join = 'CAST(r.name AS DECIMAL(20, 0))';
         $query->condition('r.collection', AgentCheckSave::PUBLICATION_COLLECTION);
       }

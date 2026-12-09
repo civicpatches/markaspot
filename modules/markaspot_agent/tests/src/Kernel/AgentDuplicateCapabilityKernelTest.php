@@ -8,13 +8,16 @@ use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\group\Entity\Group;
 use Drupal\markaspot_agent\AgentAttemptRunner;
 use Drupal\markaspot_agent\AgentDuplicateCandidates;
+use Drupal\markaspot_agent\AgentTools;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\Cause;
 use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
 use Drupal\markaspot_agent\Enum\ProposalEnd;
+use Drupal\markaspot_agent\Enum\ToolRefusal;
 use Drupal\markaspot_agent\ProposalStore;
+use Drupal\markaspot_agent\ProposalValidityInterface;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\node\NodeInterface;
@@ -218,6 +221,149 @@ final class AgentDuplicateCapabilityKernelTest extends AgentSessionTestBase {
     $this->assertSame(CheckState::Matches->value, $row['state']);
     $this->assertSame('Die Meldungen betreffen unterschiedliche Hausnummern.', $row['result_sentence']);
     $this->assertNull($this->container->get(ProposalStore::class)->findOpen((int) $other->id(), ProposalStore::DUPLICATE_CAPABILITY));
+  }
+
+  /**
+   * Prevents blind propose_duplicate and handle-shift TOCTOU mis-binding.
+   */
+  public function testProposeDuplicateBindsToReadCandidatesHandleNotFreshOrder(): void {
+    $openStatus = $this->statusTerm('Open', 'open');
+    $closedStatus = $this->statusTerm('Closed', 'closed');
+    $first = $this->geoReport('501-2026', 'Schlagloch direkt vor Haus 1.', 50.73740, 7.09820, $this->city, $openStatus);
+    $second = $this->geoReport('502-2026', 'Kaputte Bank vor Haus 9.', 50.73760, 7.09840, $this->city, $openStatus);
+    $incoming = $this->geoReport('503-2026', 'Schlagloch vor Haus 1 erneut.', 50.73741, 7.09821, $this->city, $openStatus);
+
+    $checkId = (int) $this->database->select('markaspot_agent_check', 'c')
+      ->fields('c', ['id'])
+      ->condition('nid', (int) $incoming->id())
+      ->condition('capability', ProposalStore::DUPLICATE_CAPABILITY)
+      ->execute()
+      ->fetchField();
+    $this->assertGreaterThan(0, $checkId);
+
+    $attempt = $this->records->beginAttempt($checkId);
+    $this->assertNotNull($attempt);
+    $executor = $this->container->get(AgentTools::class)->tryBind($checkId, $attempt);
+    $this->assertNotNull($executor);
+
+    // Calling propose_duplicate before read_candidates must be refused.
+    $blind = $executor('propose_duplicate', json_encode([
+      'candidate' => 'candidate_1',
+      'reason' => 'Blind guess without reading candidates.',
+    ], JSON_THROW_ON_ERROR));
+    $this->assertSame(['refusal' => ToolRefusal::IneligibleCandidate->value], $blind);
+
+    // Read candidates: candidate_1 is $first (closer), candidate_2 is $second.
+    $read = $executor('read_candidates', '{}');
+    $this->assertCount(2, $read['candidates']);
+    $this->assertSame('candidate_1', $read['candidates'][0]['candidate']);
+    $this->assertSame('candidate_2', $read['candidates'][1]['candidate']);
+    $this->assertNotSame((int) $first->id(), (int) $second->id());
+
+    // Close $first before the model submits propose_duplicate("candidate_1").
+    // Fresh order shifts $second into candidate_1; executor must still refuse.
+    $first->set('field_status', $closedStatus->id())->save();
+    $shifted = $executor('propose_duplicate', json_encode([
+      'candidate' => 'candidate_1',
+      'reason' => 'Gleiches Schlagloch vor Haus 1.',
+    ], JSON_THROW_ON_ERROR));
+    $this->assertSame(['refusal' => ToolRefusal::IneligibleCandidate->value], $shifted);
+    $this->assertNull($this->container->get(ProposalStore::class)->findOpen((int) $incoming->id(), ProposalStore::DUPLICATE_CAPABILITY));
+  }
+
+  /**
+   * Verifies target erasure, deletion, reviewed matches, and category saves.
+   */
+  public function testTargetErasureDeletionReviewedMatchesAndCategorySave(): void {
+    $openStatus = $this->statusTerm('Open', 'open');
+    $target = $this->geoReport('601-2026', 'Defekte Ampel am Bahnhof.', 50.73740, 7.09820, $this->city, $openStatus);
+    $incoming = $this->geoReport('602-2026', 'Ampel am Bahnhof ausgefallen.', 50.73742, 7.09822, $this->city, $openStatus);
+
+    $checkId = (int) $this->database->select('markaspot_agent_check', 'c')
+      ->fields('c', ['id'])
+      ->condition('nid', (int) $incoming->id())
+      ->condition('capability', ProposalStore::DUPLICATE_CAPABILITY)
+      ->execute()
+      ->fetchField();
+    $this->script(
+      Transport::choice(Transport::call('read_report'), Transport::call('read_candidates')),
+      Transport::choice(Transport::call('propose_duplicate', json_encode([
+        'candidate' => 'candidate_1',
+        'reason' => 'Beide Meldungen beschreiben die defekte Ampel am Bahnhof.',
+      ], JSON_THROW_ON_ERROR))),
+    );
+    $this->assertTrue($this->container->get(AgentAttemptRunner::class)->wake($checkId));
+
+    $store = $this->container->get(ProposalStore::class);
+    $open = $store->findOpen((int) $incoming->id(), ProposalStore::DUPLICATE_CAPABILITY);
+    $this->assertNotNull($open);
+
+    // Category-only save on $incoming keeps duplicate proposal reasoning.
+    $reloadedIncoming = $this->container->get('entity_type.manager')->getStorage('node')->loadUnchanged($incoming->id());
+    $reloadedIncoming->set('field_category', $this->target->id())->save();
+    $afterCategoryChange = $this->database->select('markaspot_agent_proposal', 'p')
+      ->fields('p', ['open_slot', 'reasoning'])
+      ->condition('id', $open['id'])
+      ->execute()
+      ->fetchAssoc();
+    $this->assertSame('1', (string) $afterCategoryChange['open_slot']);
+    $this->assertSame('Beide Meldungen beschreiben die defekte Ampel am Bahnhof.', $afterCategoryChange['reasoning']);
+
+    // Already-reviewed markaspot_ai_duplicate_matches pair invalidates target.
+    $this->database->insert('markaspot_ai_duplicate_matches')->fields([
+      'source_nid' => min((int) $target->id(), (int) $incoming->id()),
+      'match_nid' => max((int) $target->id(), (int) $incoming->id()),
+      'similarity_score' => 0.92,
+      'status' => 'rejected',
+      'created' => 1000,
+    ])->execute();
+    $this->assertNull($this->container->get(AgentDuplicateCandidates::class)
+      ->eligibleTarget($reloadedIncoming, (int) $this->city->id(), (int) $target->id()));
+    $decisionInput = $store->decisionInput($open['id']);
+    $this->assertNotNull($decisionInput);
+    $this->assertSame(
+      Cause::TargetUnavailable,
+      $this->container->get(ProposalValidityInterface::class)->invalidCause($reloadedIncoming, (int) $this->city->id(), $decisionInput, NULL),
+    );
+
+    // Pending report erasure includes target report referenced by reasoning,
+    // and anonymizeReport($target) clears the referencing proposal's reasoning.
+    $archivedQuery = $this->database->select('node', 'n')->fields('n', ['nid'])->condition('n.nid', (int) $target->id());
+    $this->assertSame([(int) $target->id()], $this->records->pendingReportErasure($archivedQuery, 0, 10));
+    $this->records->anonymizeReport((int) $target->id());
+    $afterAnon = $this->database->select('markaspot_agent_proposal', 'p')
+      ->fields('p', ['reasoning'])
+      ->condition('id', $open['id'])
+      ->execute()
+      ->fetchField();
+    $this->assertNull($afterAnon);
+
+    // Deleting target report closes the referencing open duplicate proposal and
+    // scrubs target_nid, target_report_number, and duplicate event after data.
+    $target->delete();
+    $afterDelete = $this->database->select('markaspot_agent_proposal', 'p')
+      ->fields('p', ['open_slot', 'end_kind', 'end_cause', 'target_nid', 'target_report_number', 'reasoning'])
+      ->condition('id', $open['id'])
+      ->execute()
+      ->fetchAssoc();
+    $this->assertNull($afterDelete['open_slot']);
+    $this->assertSame(ProposalEnd::Withdrawn->value, $afterDelete['end_kind']);
+    $this->assertSame(Cause::TargetUnavailable->value, $afterDelete['end_cause']);
+    $this->assertNull($afterDelete['target_nid']);
+    $this->assertNull($afterDelete['target_report_number']);
+    $this->assertNull($afterDelete['reasoning']);
+
+    $eventAfter = $this->database->select('markaspot_agent_event', 'e')
+      ->fields('e', ['category_after', 'value_after_name'])
+      ->condition('proposal_id', $open['id'])
+      ->condition('capability', ProposalStore::DUPLICATE_CAPABILITY)
+      ->execute()
+      ->fetchAll();
+    $this->assertNotEmpty($eventAfter);
+    foreach ($eventAfter as $eventRow) {
+      $this->assertNull($eventRow->category_after);
+      $this->assertNull($eventRow->value_after_name);
+    }
   }
 
   /**

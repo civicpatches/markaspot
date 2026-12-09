@@ -310,18 +310,36 @@ final class AgentTools {
    * @phpstan-return (\Closure(string, mixed): array<mixed>)|null
    */
   public function tryBind(int $check, int $attempt, ?float $startedAt = NULL): ?\Closure {
-    return $this->records->pendingToolCheck($check, $attempt) === NULL
-      ? NULL
-      : fn (string $name, mixed $raw): array => $this->execute($check, $attempt, $name, $raw, $startedAt);
+    if ($this->records->pendingToolCheck($check, $attempt) === NULL) {
+      return NULL;
+    }
+    /** @var array<string, int>|null $issuedCandidates */
+    $issuedCandidates = NULL;
+    return function (string $name, mixed $raw) use ($check, $attempt, $startedAt, &$issuedCandidates): array {
+      return $this->execute($check, $attempt, $name, $raw, $startedAt, $issuedCandidates);
+    };
   }
 
   /**
    * Dispatches one call and masks every text value returned to the model.
    *
+   * @param int $check
+   *   The check ID.
+   * @param int $attempt
+   *   The active attempt ID.
+   * @param string $name
+   *   The tool name.
+   * @param mixed $raw
+   *   Raw JSON arguments from the model.
+   * @param float|null $startedAt
+   *   Attempt monotonic start time.
+   * @param array<string, int>|null $issuedCandidates
+   *   Run-local candidate handle to report node ID bindings issued in this run.
+   *
    * @return array<mixed>
    *   Masked tool output, or a fixed refusal code.
    */
-  private function execute(int $check, int $attempt, string $name, mixed $raw, ?float $startedAt): array {
+  private function execute(int $check, int $attempt, string $name, mixed $raw, ?float $startedAt, ?array &$issuedCandidates = NULL): array {
     $binding = $this->records->pendingToolCheck($check, $attempt);
     $capability = $binding['capability'] ?? ProposalStore::CATEGORY_CAPABILITY;
     [
@@ -357,6 +375,9 @@ final class AgentTools {
       $candidates = $tool === ToolName::ReadCandidates
         ? $this->candidates->candidates($report, $binding['city'])
         : [];
+      if ($tool === ToolName::ReadCandidates) {
+        $issuedCandidates = array_map(static fn (array $item): int => $item['nid'], $candidates);
+      }
       $output = $this->project($tool, $report, $text, $capability, $entries, $candidates);
       $this->records->recordToolCall($attempt, $tool);
       return $output;
@@ -366,7 +387,7 @@ final class AgentTools {
     if ($sentence === NULL) {
       return $this->refuse($attempt, $tool, ToolRefusal::UnexpectedInput);
     }
-    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $candidate, $outcome, $sentence, $startedAt): array {
+    return $this->records->withReportLock($binding['report'], function () use ($check, $attempt, $tool, $category, $candidate, $outcome, $sentence, $startedAt, $issuedCandidates): array {
       $binding = $this->activeUnderCityLock($check, $attempt, FALSE);
       if ($binding === NULL) {
         return ['refusal' => ToolRefusal::CheckUnavailable->value];
@@ -394,12 +415,20 @@ final class AgentTools {
         $proposed = new ValueSnapshot($category, $target['name']);
       }
       elseif ($tool === ToolName::ProposeDuplicate && $candidate !== NULL) {
-        $chosen = $this->candidates->candidates($report, $binding['city'])[$candidate] ?? NULL;
-        if ($chosen === NULL) {
+        $boundNid = $issuedCandidates[$candidate] ?? NULL;
+        if ($boundNid === NULL) {
           return $this->refuse($attempt, $tool, ToolRefusal::IneligibleCandidate);
         }
-        $proposed = new ValueSnapshot($chosen['nid'], $chosen['number'] ?? (string) $chosen['nid']);
-        $distanceMeters = $chosen['distance_meters'];
+        $eligible = $this->candidates->eligibleTarget($report, $binding['city'], $boundNid);
+        if ($eligible === NULL) {
+          return $this->refuse($attempt, $tool, ToolRefusal::IneligibleCandidate);
+        }
+        $targetReport = $eligible['report'];
+        $targetNumber = $targetReport->hasField('request_id') && !$targetReport->get('request_id')->isEmpty()
+          ? (string) $targetReport->get('request_id')->value
+          : (string) $targetReport->id();
+        $proposed = new ValueSnapshot((int) $targetReport->id(), $targetNumber);
+        $distanceMeters = $eligible['distance_meters'];
       }
       // City consent and the attempt deadline can change during validation.
       $mayWork = $this->settings->mayWork($binding['city'], lock: TRUE);

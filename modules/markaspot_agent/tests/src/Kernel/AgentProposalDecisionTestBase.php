@@ -31,12 +31,12 @@ abstract class AgentProposalDecisionTestBase extends AgentReportListTestBase {
    * @return array{\Symfony\Component\HttpFoundation\Response, array}
    *   The response and its JSON.
    */
-  protected function postDecision(string $decision, ?User $actor, string $csrf = 'valid', ?Group $root = NULL, ?int $proposal = NULL, string $prefix = ''): array {
+  protected function postDecision(string $decision, ?User $actor, string $csrf = 'valid', ?Group $root = NULL, ?int $proposal = NULL, string $prefix = '', string $content = ''): array {
     $city = ($root ?? $this->city)->id();
     $proposal ??= $this->proposal;
     $request = Request::create("$prefix/api/markaspot-agent/$city/proposals/$proposal/$decision", 'POST', server: [
       'HTTP_ACCEPT' => 'application/json',
-    ]);
+    ], content: $content);
     if ($actor !== NULL) {
       $this->attachCookie($request, $actor);
       if ($csrf === 'valid') {

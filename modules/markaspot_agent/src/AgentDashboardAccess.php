@@ -54,21 +54,31 @@ final class AgentDashboardAccess {
    * Checks access to view and decide an open duplicate proposal card.
    */
   public function canReadDuplicateCard(AccountInterface $account, NodeInterface $report, NodeInterface $target, int $city): bool {
-    return $report->access('update', $account)
-      && $target->access('view', $account)
-      && $this->hasAddressScope($city, $account);
+    return !$this->isRestrictedContractor($account)
+      && $this->canReadCard($account, $report, $city)
+      && $target->access('view', $account);
   }
 
   /**
    * Checks whether the account may confirm a duplicate and close the newer one.
    */
   public function canConfirmDuplicate(AccountInterface $account, NodeInterface $closeNode, NodeInterface $keepNode, int $city): bool {
-    return $this->hasAddressScope($city, $account)
+    return !$this->isRestrictedContractor($account)
+      && $this->canReadCard($account, $closeNode, $city)
       && $closeNode->access('view', $account)
-      && $closeNode->access('update', $account)
       && $closeNode->hasField('field_status')
       && $closeNode->get('field_status')->access('edit', $account)
+      && $closeNode->hasField('field_status_notes')
+      && $closeNode->get('field_status_notes')->access('edit', $account)
       && $keepNode->access('view', $account);
+  }
+
+  /**
+   * Checks whether the account is limited to contractor status/media edits.
+   */
+  public function isRestrictedContractor(AccountInterface $account): bool {
+    return function_exists('_markaspot_group_account_has_restricted_contractor_access')
+      && _markaspot_group_account_has_restricted_contractor_access($account);
   }
 
   /**

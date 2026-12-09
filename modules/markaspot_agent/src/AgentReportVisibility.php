@@ -592,6 +592,29 @@ final class AgentReportVisibility {
   }
 
   /**
+   * Returns all jurisdiction IDs belonging to a root city subtree.
+   *
+   * @return list<int>
+   *   The root city ID and its descendant jurisdiction IDs.
+   */
+  public function cityAreaIds(int $city): array {
+    return UncachedReads::run(function () use ($city): array {
+      $this->hierarchy->resetCache();
+      return array_values(array_map('intval', $this->hierarchy->getDescendantIds($city)));
+    });
+  }
+
+  /**
+   * Returns all currently configured closed service status term IDs.
+   *
+   * @return list<int>
+   *   Sorted unique closed status term IDs.
+   */
+  public function closedStatusIds(): array {
+    return UncachedReads::run(fn (): array => array_values(array_map('intval', $this->statuses->closedTids())));
+  }
+
+  /**
    * Runs a query or field access check with Drupal's anonymous account.
    *
    * @param callable(\Drupal\Core\Session\AnonymousUserSession): T $callback

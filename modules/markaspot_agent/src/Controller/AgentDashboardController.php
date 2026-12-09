@@ -90,14 +90,27 @@ final class AgentDashboardController implements EventSubscriberInterface {
 
     return UncachedReads::run(function () use ($root, $reader, $filter, $horizon, $todayStart): JsonResponse {
       $page = $this->activity->page($root, $filter);
-      $ids = array_values(array_unique(array_map('intval', array_filter(array_column($page['rows'], 'nid')))));
+      $ids = array_map('intval', array_filter(array_column($page['rows'], 'nid')));
+      foreach ($page['rows'] as $row) {
+        if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY && $row['category_after'] !== NULL) {
+          $ids[] = (int) $row['category_after'];
+        }
+      }
+      $ids = array_values(array_unique($ids));
       $current = $this->visibility->assessProposalContext($ids, $root);
       $events = [];
       foreach ($page['rows'] as $row) {
         $context = $current[(int) $row['nid']] ?? NULL;
         $report = $context !== NULL && $context['city'] === $root
           && $context['report']?->access('view', $reader) ? $context['report'] : NULL;
-        $events[] = DashboardActivityPayload::event($row, $report);
+        $targetVisible = TRUE;
+        if ($row['capability'] === ProposalStore::DUPLICATE_CAPABILITY) {
+          $targetId = isset($row['category_after']) ? (int) $row['category_after'] : NULL;
+          $targetContext = $targetId !== NULL ? ($current[$targetId] ?? NULL) : NULL;
+          $targetVisible = $report !== NULL && $targetContext !== NULL && $targetContext['city'] === $root
+            && (bool) $targetContext['report']?->access('view', $reader);
+        }
+        $events[] = DashboardActivityPayload::event($row, $report, $targetVisible);
       }
       $events = DashboardActivityPayload::events($events, $page['counts'], $page['cursor'], $horizon->format('Y-m-d'));
       if ($filter->eventsOnly) {

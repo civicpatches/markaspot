@@ -76,6 +76,20 @@ final class ProposalDecisionController implements EventSubscriberInterface {
     if ($account instanceof SystemPath) {
       return new JsonResponse(['error' => 'forbidden'], 403);
     }
+
+    // Validate request JSON shape before any proposal lookup so malformed
+    // bodies cannot probe proposal existence across cities or capabilities.
+    $rawContent = trim($request->getContent());
+    $body = $rawContent === '' ? [] : json_decode($rawContent, TRUE);
+    if (!is_array($body)) {
+      return new JsonResponse(['error' => 'invalid_request'], 400);
+    }
+    $requestedKeep = array_key_exists('keep_nid', $body) ? filter_var($body['keep_nid'], FILTER_VALIDATE_INT) : NULL;
+    $requestedClose = array_key_exists('close_nid', $body) ? filter_var($body['close_nid'], FILTER_VALIDATE_INT) : NULL;
+    if ($requestedKeep === FALSE || $requestedClose === FALSE) {
+      return new JsonResponse(['error' => 'invalid_request'], 400);
+    }
+
     $root = filter_var($city, FILTER_VALIDATE_INT);
     $id = filter_var($proposal, FILTER_VALIDATE_INT);
     $binding = $id === FALSE ? NULL : $this->proposals->decisionInput($id);
@@ -84,22 +98,31 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       || $binding['target_nid'] === NULL) {
       return new JsonResponse(['error' => 'not_found'], 404);
     }
-    if ($this->duplicateCloser === NULL) {
-      return new JsonResponse(['reason' => 'unavailable'], 409);
-    }
-
-    $body = trim($request->getContent()) === '' ? [] : json_decode($request->getContent(), TRUE);
-    if (!is_array($body)) {
-      return new JsonResponse(['error' => 'invalid_request'], 400);
-    }
 
     $nid = $binding['report'];
     $targetNid = $binding['target_nid'];
     $keepNid = min($nid, $targetNid);
     $closeNid = max($nid, $targetNid);
-    if ((isset($body['keep_nid']) && (int) $body['keep_nid'] !== $keepNid)
-      || (isset($body['close_nid']) && (int) $body['close_nid'] !== $closeNid)) {
-      return $this->conflict(DecisionRefusal::ReportChanged);
+
+    // Authorize before checking service availability, comparing node IDs, or
+    // taking the shared duplicate review lock.
+    $authorized = UncachedReads::run(function () use ($nid, $targetNid, $keepNid, $root, $account): bool {
+      $assessed = $this->visibility->assessProposalContext([$nid, $targetNid], $root);
+      $report = $assessed[$nid]['report'] ?? NULL;
+      $targetNode = $assessed[$targetNid]['report'] ?? NULL;
+      if ($report === NULL || $targetNode === NULL
+        || $assessed[$nid]['city'] !== $root || $assessed[$targetNid]['city'] !== $root) {
+        return FALSE;
+      }
+      $keepNode = $keepNid === $nid ? $report : $targetNode;
+      $closeNode = $keepNid === $nid ? $targetNode : $report;
+      return $this->access->canConfirmDuplicate($account, $closeNode, $keepNode, $root);
+    });
+    if (!$authorized) {
+      return new JsonResponse(['error' => 'not_found'], 404);
+    }
+    if ($this->duplicateCloser === NULL) {
+      return new JsonResponse(['reason' => 'unavailable'], 409);
     }
 
     $lockName = 'markaspot_duplicate_review_node:' . $closeNid;
@@ -107,7 +130,7 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       return new JsonResponse(['reason' => 'in_progress'], 409);
     }
     try {
-      return UncachedReads::run(function () use ($root, $id, $nid, $targetNid, $keepNid, $closeNid, $account): JsonResponse {
+      return UncachedReads::run(function () use ($root, $id, $nid, $targetNid, $keepNid, $closeNid, $requestedKeep, $requestedClose, $account): JsonResponse {
         $transaction = $this->database->startTransaction();
         try {
           // Always lock node rows in ascending ID order to avoid deadlocks.
@@ -116,7 +139,7 @@ final class ProposalDecisionController implements EventSubscriberInterface {
           }
           $this->settings->lockWorkCities($root);
           $input = $this->proposals->decisionInput($id, lock: TRUE);
-          if ($input === NULL || $input['capability'] !== ProposalStore::DUPLICATE_CAPABILITY || $input['target_nid'] !== $targetNid) {
+          if ($input === NULL || $input['city'] !== $root || $input['capability'] !== ProposalStore::DUPLICATE_CAPABILITY || $input['target_nid'] !== $targetNid) {
             return new JsonResponse(['error' => 'not_found'], 404);
           }
           $assessed = $this->visibility->assessProposalContext([$nid, $targetNid], $root);
@@ -130,6 +153,10 @@ final class ProposalDecisionController implements EventSubscriberInterface {
           $closeNode = $closeNid === $nid ? $report : $targetNode;
           if (!$this->access->canConfirmDuplicate($account, $closeNode, $keepNode, $root)) {
             return new JsonResponse(['error' => 'not_found'], 404);
+          }
+          if (($requestedKeep !== NULL && $requestedKeep !== $keepNid)
+            || ($requestedClose !== NULL && $requestedClose !== $closeNid)) {
+            return $this->conflict(DecisionRefusal::ReportChanged);
           }
           $refusal = match (TRUE) {
             !$input['open'] => DecisionRefusal::NotOpen,
@@ -218,8 +245,9 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       }
       if ($input['capability'] === ProposalStore::DUPLICATE_CAPABILITY) {
         $targetNode = $input['target_nid'] !== NULL ? $this->entities->getStorage('node')->load($input['target_nid']) : NULL;
-        $canAccess = $report->access('update', $account) && $this->access->hasAddressScope($root, $account)
-          && (!$targetNode instanceof NodeInterface || $targetNode->access('view', $account));
+        $canAccess = $targetNode instanceof NodeInterface
+          ? $this->access->canReadDuplicateCard($account, $report, $targetNode, $root)
+          : (!$this->access->isRestrictedContractor($account) && $this->access->canReadCard($account, $report, $root));
         if (!$canAccess) {
           return new JsonResponse(['error' => 'not_found'], 404);
         }

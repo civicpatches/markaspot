@@ -207,8 +207,15 @@ final class ProposalStore {
    * Checks for a reason that can outlive its originating check.
    */
   public function hasStoredReason(int $report): bool {
-    return $this->database->select('markaspot_agent_proposal', 'proposal')->fields('proposal', ['id'])
-      ->condition('nid', $report)->isNotNull('reasoning')->range(0, 1)->execute()->fetchField() !== FALSE;
+    $query = $this->database->select('markaspot_agent_proposal', 'proposal')->fields('proposal', ['id'])
+      ->isNotNull('reasoning')
+      ->range(0, 1);
+    $query->condition($query->orConditionGroup()
+      ->condition('nid', $report)
+      ->condition($query->andConditionGroup()
+        ->condition('capability', self::DUPLICATE_CAPABILITY)
+        ->condition('target_nid', $report)));
+    return $query->execute()->fetchField() !== FALSE;
   }
 
   /**
