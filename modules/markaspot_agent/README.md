@@ -24,6 +24,7 @@ Supervised AI intake assistant for Mark-a-Spot service requests. The agent revie
 - At most 5 pre-authorized candidates are exposed to the model using run-local handles (`candidate_1`..`candidate_5`); the model cannot search reports or pass raw node IDs.
 - Model tools: `read_report`, `read_candidates`, `propose_duplicate(candidate, reason)`, `record_result(outcome: 'kein Duplikat', reason)`.
 - Confirmation (`POST /proposals/{proposal}/confirm`) uses the shared `markaspot_dashboard.duplicate_closer` (`DuplicateCloser`) service: keeps the older node (`min(nid, target_nid)`), closes the newer node (`max(nid, target_nid)`), appends the localized duplicate status note paragraph, records the confirmed match in `markaspot_ai_duplicate_matches`, and fires the standard duplicate status notification path.
+- **Either/or with legacy `markaspot_ai` duplicates:** When `markaspot_agent` is enabled for a city and `DuplicateCheckLoop` is registered, `_markaspot_ai_is_duplicate_detection_enabled_for_node()` yields (`FALSE`) and the dashboard hides `/dashboard/duplicates` and `SimilarRequestsCard` via `handlesDuplicates: true` on authenticated `activity` reads. Embeddings (`aiProcessing`) stay active as Stage 1 input; running `mas:agent:disable <city>` restores the legacy workflow automatically.
 
 ### 3. Photo text context (`read_report.photo_descriptions`)
 

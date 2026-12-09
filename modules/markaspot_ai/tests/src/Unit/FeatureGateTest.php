@@ -167,6 +167,59 @@ final class FeatureGateTest extends UnitTestCase {
   }
 
   /**
+   * Legacy duplicate detection yields when markaspot_agent handles duplicates.
+   */
+  public function testDuplicateDetectionYieldsWhenAgentHandlesDuplicates(): void {
+    $node = $this->buildNode(42);
+    $this->setGroupStorage(
+      $this->buildGroup(json_encode(['features' => ['aiProcessing' => TRUE]])),
+      duplicateDetectionEnabled: TRUE,
+    );
+    $container = \Drupal::getContainer();
+    $hierarchy = $this->createMock(JurisdictionHierarchyResolverInterface::class);
+    $hierarchy->method('getRootJurisdictionId')->with(42)->willReturn(42);
+    $container->set('markaspot_group.hierarchy_resolver', $hierarchy);
+
+    $agentState = (object) ['enabled' => TRUE, 'hasDuplicateLoop' => TRUE];
+    $container->set('Drupal\markaspot_agent\AgentSettings', new class($agentState) {
+
+      public function __construct(private readonly object $state) {}
+
+      /**
+       * Returns whether the root jurisdiction is enabled.
+       */
+      public function isEnabledRoot(int $city): bool {
+        return $city === 42 && $this->state->enabled;
+      }
+
+    });
+    $container->set('Drupal\markaspot_agent\Loop\AgentLoopRegistry', new class($agentState) {
+
+      public function __construct(private readonly object $state) {}
+
+      /**
+       * Finds a loop stub by capability.
+       */
+      public function find(string $capability): ?object {
+        return $capability === 'duplicate' && $this->state->hasDuplicateLoop ? new \stdClass() : NULL;
+      }
+
+    });
+
+    // Agent enabled + duplicate loop registered -> legacy gate yields.
+    $this->assertFalse(_markaspot_ai_is_duplicate_detection_enabled_for_node($node));
+
+    // Category-only agent (no duplicate loop) -> legacy duplicate stays active.
+    $agentState->hasDuplicateLoop = FALSE;
+    $this->assertTrue(_markaspot_ai_is_duplicate_detection_enabled_for_node($node));
+
+    // Agent disabled -> legacy duplicate stays active even with loop present.
+    $agentState->hasDuplicateLoop = TRUE;
+    $agentState->enabled = FALSE;
+    $this->assertTrue(_markaspot_ai_is_duplicate_detection_enabled_for_node($node));
+  }
+
+  /**
    * Cron does not auto-backfill when ai_processing.auto_backfill is absent/off.
    */
   public function testCronDoesNotBackfillWithoutExplicitConfig(): void {

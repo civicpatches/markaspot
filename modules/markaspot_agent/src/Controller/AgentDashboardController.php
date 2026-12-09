@@ -22,6 +22,7 @@ use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Exception\SettingsConflict;
+use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\ActivityFilter;
 use Drupal\markaspot_agent\Record\DashboardActivityPayload;
@@ -68,6 +69,7 @@ final class AgentDashboardController implements EventSubscriberInterface {
     private readonly TimeInterface $time,
     private readonly ConfigFactoryInterface $config,
     private readonly CategoryRouting $routing,
+    private readonly ?AgentLoopRegistry $loops = NULL,
   ) {}
 
   /**
@@ -118,6 +120,10 @@ final class AgentDashboardController implements EventSubscriberInterface {
         $events[] = DashboardActivityPayload::event($row, $report, $targetVisible);
       }
       $events = DashboardActivityPayload::events($events, $page['counts'], $page['cursor'], $horizon->format('Y-m-d'));
+      $handlesDuplicates = $this->loops?->find(ProposalStore::DUPLICATE_CAPABILITY) !== NULL;
+      if ($handlesDuplicates) {
+        $events['handlesDuplicates'] = TRUE;
+      }
       if ($filter->eventsOnly) {
         return new JsonResponse($events);
       }

@@ -5,11 +5,15 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_agent\Kernel;
 
 use Drupal\markaspot_agent\AgentSettings;
+use Drupal\markaspot_agent\Controller\AgentDashboardController;
 use Drupal\markaspot_agent\Enum\CheckTrigger;
+use Drupal\markaspot_agent\Loop\AgentLoopInterface;
+use Drupal\markaspot_agent\Loop\AgentLoopRegistry;
 use Drupal\markaspot_agent\ProposalStore;
 use Drupal\markaspot_agent\Record\CheckInput;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
 use Drupal\markaspot_agent\ReportProposalEligibility;
+use Drupal\markaspot_agent\Session\AgentSessionInterface;
 use Drupal\node\NodeInterface;
 use Drupal\user\Entity\Role;
 use PHPUnit\Framework\Attributes\Group;
@@ -162,6 +166,52 @@ final class AgentDuplicateDashboardKernelTest extends AgentDashboardTestBase {
         $this->assertNull($event['after']);
       }
     }
+  }
+
+  /**
+   * Activity reports handlesDuplicates=true only when duplicate loop is active.
+   */
+  public function testActivitySignalsHandlesDuplicatesOnlyWithDuplicateLoop(): void {
+    $this->container->get(AgentSettings::class)->enable((int) $this->city->id(), 10000);
+    $role = Role::load('tenant_admin');
+    $role->grantPermission('view agent work')->save();
+    $admin = $this->dashboardAccount('city_admin_dup_flag', 'tenant_admin');
+    $this->joinArea($this->city, $admin, ['jur-tenant_admin']);
+
+    // Without a duplicate loop, handlesDuplicates is omitted.
+    $withoutLoop = $this->dashboardRead('activity', $admin, ['limit' => '1', 'eventsOnly' => '1']);
+    $this->assertArrayNotHasKey('handlesDuplicates', $withoutLoop);
+
+    // Register a duplicate loop and rebuild the controller with that registry.
+    $loop = new class implements AgentLoopInterface {
+
+      /**
+       * {@inheritdoc}
+       */
+      public function capability(): string {
+        return ProposalStore::DUPLICATE_CAPABILITY;
+      }
+
+      /**
+       * {@inheritdoc}
+       */
+      public function promptVersion(): string {
+        return '2';
+      }
+
+      /**
+       * {@inheritdoc}
+       */
+      public function run(AgentSessionInterface $session): void {}
+
+    };
+    $this->container->set(AgentLoopRegistry::class, new AgentLoopRegistry([$loop]));
+    $this->container->set(AgentDashboardController::class, NULL);
+
+    $eventsOnly = $this->dashboardRead('activity', $admin, ['limit' => '1', 'eventsOnly' => '1']);
+    $this->assertTrue($eventsOnly['handlesDuplicates'] ?? FALSE);
+    $full = $this->dashboardRead('activity', $admin);
+    $this->assertTrue($full['handlesDuplicates'] ?? FALSE);
   }
 
   /**

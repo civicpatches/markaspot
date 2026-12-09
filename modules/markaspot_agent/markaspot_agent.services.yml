@@ -276,5 +276,6 @@ services:
       - '@datetime.time'
       - '@config.factory'
       - '@markaspot_group.category_routing'
+      - '@Drupal\markaspot_agent\Loop\AgentLoopRegistry'
     tags:
       - { name: event_subscriber }

@@ -967,6 +967,23 @@ function _markaspot_ai_is_duplicate_detection_enabled_for_node(NodeInterface $no
     return FALSE;
   }
 
+  // Either/or with KI-Agent: when markaspot_agent handles duplicates for this
+  // city's root jurisdiction, suppress legacy raw-vector duplicate scanning and
+  // review so both workflows never compete (embeddings still run under
+  // aiProcessing as stage 1 input for AgentDuplicateCandidates).
+  if (\Drupal::hasService('Drupal\markaspot_agent\AgentSettings')
+    && \Drupal::hasService('Drupal\markaspot_agent\Loop\AgentLoopRegistry')) {
+    $root_id = (int) $group->id();
+    if (\Drupal::hasService('markaspot_group.hierarchy_resolver')) {
+      $root_id = (int) \Drupal::service('markaspot_group.hierarchy_resolver')
+        ->getRootJurisdictionId($root_id);
+    }
+    if (\Drupal::service('Drupal\markaspot_agent\Loop\AgentLoopRegistry')->find('duplicate') !== NULL
+      && \Drupal::service('Drupal\markaspot_agent\AgentSettings')->isEnabledRoot($root_id)) {
+      return FALSE;
+    }
+  }
+
   $config = _markaspot_ai_read_jurisdiction_nuxt_config($group);
   $duplicate_flag = $config['features']['aiDuplicates'] ?? TRUE;
 
