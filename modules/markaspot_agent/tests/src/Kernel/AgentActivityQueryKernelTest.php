@@ -50,11 +50,11 @@ final class AgentActivityQueryKernelTest extends AgentDashboardTestBase {
     $item = $items[$report->uuid()];
     $this->assertSame(self::REASON, $item['reason']);
     $this->assertSame([['id' => (int) $this->officeA->id(), 'name' => 'Current office name']], $item['offices']);
-    $this->assertIsArray($item['targetOffices']);
+    $this->assertSame([['id' => (int) $this->officeA->id(), 'name' => 'Current office name']], $item['targetOffices']);
     $this->assertSame(gmdate('Y-m-d\TH:i:s\Z', $opened), $item['proposedAt']);
     $this->assertNull($items[$withoutReason->uuid()]['reason']);
     $this->assertSame([], $items[$withoutReason->uuid()]['offices']);
-    $this->assertIsArray($items[$withoutReason->uuid()]['targetOffices']);
+    $this->assertSame([['id' => (int) $this->officeA->id(), 'name' => 'Current office name']], $items[$withoutReason->uuid()]['targetOffices']);
   }
 
   /**

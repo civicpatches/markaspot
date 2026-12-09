@@ -39,6 +39,8 @@ use Symfony\Component\HttpKernel\KernelEvents;
 
 /**
  * Serves the city activity, report detail and settings to cookie accounts.
+ *
+ * @phpstan-import-type OpenProposal from \Drupal\markaspot_agent\ReportProposalEligibility
  */
 final class AgentDashboardController implements EventSubscriberInterface {
 
@@ -107,7 +109,7 @@ final class AgentDashboardController implements EventSubscriberInterface {
       $open = $this->eligibility->forActivity($root, ProposalStore::CATEGORY_CAPABILITY, $reader);
       return new JsonResponse(DashboardActivityPayload::activity(
         $status, $stoppedBy, $this->activity->waiting($root),
-        $open, $this->targetOffices($open),
+        $open, $this->targetOffices($open, $reader),
       ) + $events);
     });
   }
@@ -115,17 +117,23 @@ final class AgentDashboardController implements EventSubscriberInterface {
   /**
    * Resolves the target offices each open proposal would route to.
    *
-   * @param array<int, array{report: \Drupal\node\NodeInterface, target: int}> $open
+   * @param array<int, OpenProposal> $open
    *   Eligible open proposals keyed by report ID.
+   * @param \Drupal\Core\Session\AccountInterface $reader
+   *   The authenticated dashboard reader.
    *
    * @return array<int, list<array{id: int, name: string}>>
    *   Target office labels keyed by report ID.
    */
-  private function targetOffices(array $open): array {
+  private function targetOffices(array $open, AccountInterface $reader): array {
     $idsByReport = [];
     $allGroupIds = [];
     foreach ($open as $reportId => $proposal) {
-      $after = $this->routing->forCategory($proposal['report'], $proposal['target'])['after'];
+      $report = $proposal['report'];
+      if (!$report->hasField('field_organisation') || !$report->get('field_organisation')->access('view', $reader)) {
+        continue;
+      }
+      $after = $this->routing->forCategory($report, $proposal['target'])['after'];
       if ($after === NULL || $after === []) {
         continue;
       }
@@ -143,7 +151,7 @@ final class AgentDashboardController implements EventSubscriberInterface {
       $offices = [];
       foreach ($groupIds as $groupId) {
         $group = $groups[$groupId] ?? NULL;
-        if ($group instanceof GroupInterface) {
+        if ($group instanceof GroupInterface && $group->access('view', $reader)) {
           $offices[] = ['id' => (int) $group->id(), 'name' => (string) $group->label()];
         }
       }

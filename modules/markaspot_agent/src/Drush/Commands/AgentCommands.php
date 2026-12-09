@@ -45,8 +45,12 @@ final class AgentCommands extends DrushCommands {
   #[CLI\Argument(name: 'city', description: 'Root jurisdiction ID.')]
   #[CLI\Argument(name: 'dayLimit', description: 'Positive daily budget.')]
   public function enable(int $city, int $dayLimit = AgentBudget::DEFAULT_DAY_LIMIT): int {
-    $status = $this->run(fn (): bool => $this->settings->enable($city, $dayLimit), 'City enabled and stopped.', 'City already enabled.');
-    if ($status === self::EXIT_SUCCESS && $dayLimit < AgentBudget::REQUEST_LIMIT) {
+    $changed = FALSE;
+    $status = $this->run(function () use ($city, $dayLimit, &$changed): bool {
+      $changed = $this->settings->enable($city, $dayLimit);
+      return $changed;
+    }, 'City enabled and stopped.', 'City already enabled.');
+    if ($status === self::EXIT_SUCCESS && $changed && $dayLimit < AgentBudget::REQUEST_LIMIT) {
       $this->io()->warning(sprintf('Day limit %d is below the per-request reservation ceiling (%d); checks will defer until the limit is raised.', $dayLimit, AgentBudget::REQUEST_LIMIT));
     }
     return $status;
@@ -68,8 +72,12 @@ final class AgentCommands extends DrushCommands {
   #[CLI\Argument(name: 'city', description: 'Root jurisdiction ID.')]
   #[CLI\Argument(name: 'dayLimit', description: 'Positive daily budget.')]
   public function setDayLimit(int $city, int $dayLimit): int {
-    $status = $this->run(fn (): bool => $this->settings->setDayLimit($city, $dayLimit), 'Day limit changed.', 'Day limit unchanged.');
-    if ($status === self::EXIT_SUCCESS && $dayLimit < AgentBudget::REQUEST_LIMIT) {
+    $changed = FALSE;
+    $status = $this->run(function () use ($city, $dayLimit, &$changed): bool {
+      $changed = $this->settings->setDayLimit($city, $dayLimit);
+      return $changed;
+    }, 'Day limit changed.', 'Day limit unchanged.');
+    if ($status === self::EXIT_SUCCESS && $changed && $dayLimit < AgentBudget::REQUEST_LIMIT) {
       $this->io()->warning(sprintf('Day limit %d is below the per-request reservation ceiling (%d); checks will defer until the limit is raised.', $dayLimit, AgentBudget::REQUEST_LIMIT));
     }
     return $status;

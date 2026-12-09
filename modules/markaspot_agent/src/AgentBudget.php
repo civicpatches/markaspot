@@ -82,7 +82,7 @@ final class AgentBudget {
     $streakDay = NULL;
     $result = $this->atomic(function () use ($city, $path, &$streakDay): int|AgentRequestException {
       $settings = $this->database->select('markaspot_agent_city', 'c')
-        ->fields('c', ['enabled', 'stopped', 'day_limit'])->condition('gid', $city)
+        ->fields('c', ['enabled', 'stopped', 'day_limit', 'limit_until'])->condition('gid', $city)
         ->forUpdate()->execute()->fetchAssoc();
       if (empty($settings['enabled'])) {
         return new AgentRequestException(AttemptError::OperatorDisabled);
@@ -96,20 +96,23 @@ final class AgentBudget {
       $tomorrow = $local->modify('tomorrow')->getTimestamp();
       $key = ['gid' => $city, 'day' => $day];
       $this->database->merge('markaspot_agent_budget_day')->keys($key)->execute();
-      $updated = $this->database->update('markaspot_agent_budget_day')
-        ->expression('tokens', 'tokens + :ceiling', [':ceiling' => self::REQUEST_LIMIT])
-        ->condition('gid', $city)->condition('day', $day)->condition('limit_reached', 0)
-        ->condition('tokens', (int) $settings['day_limit'] - self::REQUEST_LIMIT, '<=')->execute();
-      if ($updated === 1) {
-        return (int) $this->database->insert('markaspot_agent_reservation')->fields($key + [
-          'tokens' => self::REQUEST_LIMIT,
-        ])->execute();
+      $latched = (int) ($settings['limit_until'] ?? 0) > $now;
+      if (!$latched) {
+        $updated = $this->database->update('markaspot_agent_budget_day')
+          ->expression('tokens', 'tokens + :ceiling', [':ceiling' => self::REQUEST_LIMIT])
+          ->condition('gid', $city)->condition('day', $day)
+          ->condition('tokens', (int) $settings['day_limit'] - self::REQUEST_LIMIT, '<=')->execute();
+        if ($updated === 1) {
+          return (int) $this->database->insert('markaspot_agent_reservation')->fields($key + [
+            'tokens' => self::REQUEST_LIMIT,
+          ])->execute();
+        }
+        $this->database->update('markaspot_agent_city')->fields(['limit_until' => $tomorrow])
+          ->condition('gid', $city)->execute();
       }
 
       if ($this->database->update('markaspot_agent_budget_day')->fields(['limit_reached' => 1])
         ->condition('gid', $city)->condition('day', $day)->condition('limit_reached', 0)->execute() === 1) {
-        $this->database->update('markaspot_agent_city')->fields(['limit_until' => $tomorrow])
-          ->condition('gid', $city)->execute();
         (new EventStore($this->database, $this->time))->append(
           EventKind::DailyLimitReached, new EventActor(ActorKind::System, path: $path),
           $city, ProposalStore::CATEGORY_CAPABILITY,

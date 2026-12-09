@@ -29,11 +29,12 @@ final class DashboardActivityPayload {
    *
    * Shape: cityState {code, word, changedAt, affiliation, stoppedBy},
    * waiting {count, oldestSince}, needsAttention [{report, sourceName,
-   * targetName, reason, offices, proposedAt}]. stoppedBy is the permitted
-   * display name, recorded affiliation or former account label for a stop,
-   * and null otherwise. reason is the retained reason or null, offices are
-   * the report's current [{id, name}], and proposedAt is the UTC ISO 8601
-   * time the proposal opened.
+   * targetName, reason, offices, targetOffices, proposedAt}]. stoppedBy is
+   * the permitted display name, recorded affiliation or former account label
+   * for a stop, and null otherwise. reason is the retained reason or null,
+   * offices are the report's current [{id, name}], targetOffices are the
+   * proposed category's routed [{id, name}], and proposedAt is the UTC ISO
+   * 8601 time the proposal opened.
    * Use eventsOnly=1 for live search and cursor pages to omit these fields.
    *
    * @param CityStatus $status

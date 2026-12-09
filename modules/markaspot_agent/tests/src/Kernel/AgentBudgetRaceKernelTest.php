@@ -198,24 +198,56 @@ final class AgentBudgetRaceKernelTest extends AgentRequestTestBase {
   }
 
   /**
-   * Raising the day limit above balance + ceiling clears today's tripped latch.
+   * Raising day_limit clears the active latch without corrupting history.
    */
   public function testRaisingDayLimitClearsSameDayLatch(): void {
+    $this->config('system.date')->set('timezone.default', 'Europe/Berlin')->save();
+    $clock = $this->container->get('datetime.time');
+    $clock->now = strtotime('2026-04-01T10:00:00Z');
+    $tomorrow = strtotime('2026-04-01T22:00:00Z');
+
     $city = (int) $this->city->id();
     $budget = $this->container->get(AgentBudget::class);
-    $this->settings->setDayLimit($city, AgentBudget::REQUEST_LIMIT);
+    $this->settings->enterCombination($city, new ModelIdentity('openai', 'save-fixture-model', 'save-fixture.invalid'));
+    $this->settings->setDayLimit($city, 2 * AgentBudget::REQUEST_LIMIT);
 
+    // Exhaust the limit via two concurrent reservations, trip the latch, then
+    // settle down to 1,000 tokens.
     $first = $budget->reserve($city);
-    $budget->settle($first, 1000);
-    // Remaining budget (54,000) is below REQUEST_LIMIT (55,000), so reserve trips the latch.
-    $this->assertDailyLimit(static fn () => $budget->reserve($city), AgentBudget::localTime($this->container->get('config.factory'), $this->container->get('datetime.time')->getCurrentTime())->modify('tomorrow')->getTimestamp());
-    $this->assertSame(CityState::DailyLimit, $this->settings->cityState($city)['state']);
-
-    // Raising the limit enough to admit another reservation unlocks the city immediately.
-    $this->assertTrue($this->settings->setDayLimit($city, 1000 + AgentBudget::REQUEST_LIMIT));
-    $this->assertSame(CityState::Working, $this->settings->cityState($city)['state']);
     $second = $budget->reserve($city);
+    $check = $this->waitingCheck();
+    $this->assertDailyLimit(fn () => $this->send($check), $tomorrow);
+    $this->assertSame('deferred', $this->checks()[0]['state']);
+    $this->assertSame('daily_limit', $this->checks()[0]['defer_code']);
+    $this->assertSame(CityState::DailyLimit, $this->settings->cityState($city)['state']);
+    $this->assertCount(1, $this->requestEvents('daily_limit_reached'));
+
+    $budget->settle($first, 1000);
     $budget->release($second);
+
+    // Lowering the limit must NEVER clear an active daily-limit latch.
+    $this->assertTrue($this->settings->setDayLimit($city, 1000 + AgentBudget::REQUEST_LIMIT));
+    $this->assertSame(CityState::DailyLimit, $this->settings->cityState($city)['state']);
+    $this->assertSame('deferred', $this->checks()[0]['state']);
+    $this->assertDailyLimit(static fn () => $budget->reserve($city), $tomorrow);
+
+    // Raising the limit above balance + ceiling clears limit_until and
+    // releases daily_limit-deferred checks back to waiting.
+    $this->assertTrue($this->settings->setDayLimit($city, 2 * AgentBudget::REQUEST_LIMIT + 1000));
+    $this->assertSame(CityState::Working, $this->settings->cityState($city)['state']);
+    $this->assertSame('waiting', $this->checks()[0]['state']);
+    $this->assertNull($this->checks()[0]['defer_code']);
+    $this->assertNull($this->checks()[0]['due_at']);
+
+    // Re-exhausting the raised limit latches again without emitting a duplicate
+    // daily_limit_reached event on the same day.
+    $third = $budget->reserve($city);
+    $fourth = $budget->reserve($city);
+    $this->assertDailyLimit(static fn () => $budget->reserve($city), $tomorrow);
+    $this->assertSame(CityState::DailyLimit, $this->settings->cityState($city)['state']);
+    $this->assertCount(1, $this->requestEvents('daily_limit_reached'));
+    $budget->release($third);
+    $budget->release($fourth);
   }
 
   /**

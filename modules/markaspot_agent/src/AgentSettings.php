@@ -14,6 +14,7 @@ use Drupal\markaspot_agent\Cache\UncachedReads;
 use Drupal\markaspot_agent\Enum\ActorKind;
 use Drupal\markaspot_agent\Enum\Affiliation;
 use Drupal\markaspot_agent\Enum\AttemptError;
+use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\CityState;
 use Drupal\markaspot_agent\Enum\EventKind;
 use Drupal\markaspot_agent\Enum\SystemPath;
@@ -170,7 +171,9 @@ final class AgentSettings {
       }
       $existing = $this->city($city, lock: TRUE);
       $now = $this->time->getCurrentTime();
-      $this->requireDayBalance($city, $dayLimit, $now);
+      $day = AgentBudget::localTime($this->config, $now)->format('Y-m-d');
+      $balance = $this->requireDayBalance($city, $dayLimit, $day);
+      $admitsRequest = $balance + AgentBudget::REQUEST_LIMIT <= $dayLimit;
       $this->database->merge('markaspot_agent_city')->key('gid', $city)->fields([
         'enabled' => 1,
         'day_limit' => $dayLimit,
@@ -178,8 +181,11 @@ final class AgentSettings {
         'stop_uid' => NULL,
         'stop_changed' => $now,
         'started_at' => NULL,
-        'limit_until' => $existing['limit_until'] ?? NULL,
+        'limit_until' => $admitsRequest ? NULL : ($existing['limit_until'] ?? NULL),
       ])->execute();
+      if ($admitsRequest) {
+        $this->releaseDailyLimitDeferredChecks($city);
+      }
       $this->flagEvent(EventKind::Enabled, $this->operator(), $city, TRUE, $now);
       $previous = isset($existing['day_limit']) ? (int) $existing['day_limit'] : NULL;
       if ($previous !== $dayLimit) {
@@ -219,18 +225,18 @@ final class AgentSettings {
         return FALSE;
       }
       $now = $this->time->getCurrentTime();
-      $balance = $this->requireDayBalance($city, $dayLimit, $now);
+      $day = AgentBudget::localTime($this->config, $now)->format('Y-m-d');
+      $balance = $this->requireDayBalance($city, $dayLimit, $day);
       $fields = ['day_limit' => $dayLimit];
-      if ($balance + AgentBudget::REQUEST_LIMIT <= $dayLimit) {
+      $clearedLatch = $dayLimit > (int) $row['day_limit'] && $balance + AgentBudget::REQUEST_LIMIT <= $dayLimit;
+      if ($clearedLatch) {
         $fields['limit_until'] = NULL;
-        $day = AgentBudget::localTime($this->config, $now)->format('Y-m-d');
-        $this->database->update('markaspot_agent_budget_day')
-          ->fields(['limit_reached' => 0])
-          ->condition('gid', $city)->condition('day', $day)
-          ->execute();
       }
       $this->database->update('markaspot_agent_city')->fields($fields)
         ->condition('gid', $city)->execute();
+      if ($clearedLatch) {
+        $this->releaseDailyLimitDeferredChecks($city);
+      }
       $this->numericEvent(EventKind::DailyLimitChanged, $this->operator(), $city, (int) $row['day_limit'], $dayLimit, $now);
       return TRUE;
     });
@@ -671,15 +677,31 @@ final class AgentSettings {
   /**
    * Rejects a limit below today's settled charges and outstanding reserves.
    */
-  private function requireDayBalance(int $city, int $limit, int $now): int {
+  private function requireDayBalance(int $city, int $limit, string $day): int {
     // Both limit changes and new reservations hold the city row first.
-    $day = AgentBudget::localTime($this->config, $now)->format('Y-m-d');
     $balance = (int) $this->database->select('markaspot_agent_budget_day', 'b')->fields('b', ['tokens'])
       ->condition('gid', $city)->condition('day', $day)->forUpdate()->execute()->fetchField();
     if ($balance > $limit) {
       throw new \DomainException('The day limit is below the current charged and reserved balance.');
     }
     return $balance;
+  }
+
+  /**
+   * Returns checks deferred by daily_limit to waiting after a budget raise.
+   */
+  private function releaseDailyLimitDeferredChecks(int $city): void {
+    $this->database->update('markaspot_agent_check')
+      ->fields([
+        'state' => CheckState::Waiting->value,
+        'due_at' => NULL,
+        'defer_code' => NULL,
+      ])
+      ->condition('root_jurisdiction', $city)
+      ->condition('pending_slot', 1)
+      ->condition('state', CheckState::Deferred->value)
+      ->condition('defer_code', AttemptError::DailyLimit->value)
+      ->execute();
   }
 
   /**
