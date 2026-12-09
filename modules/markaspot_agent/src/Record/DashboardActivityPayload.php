@@ -47,11 +47,13 @@ final class DashboardActivityPayload {
    *   Freshly eligible proposals.
    * @param array<int, list<array{id: int, name: string}>> $targetOffices
    *   Resolved target office labels keyed by report ID.
+   * @param array{checked: int, proposed: int, matched: int, last_checked: ?int}|null $progress
+   *   Today's check counts and latest completion timestamp.
    *
    * @return array<string, mixed>
    *   The initial activity fields.
    */
-  public static function activity(array $status, ?string $stoppedBy, array $waiting, array $open, array $targetOffices = []): array {
+  public static function activity(array $status, ?string $stoppedBy, array $waiting, array $open, array $targetOffices = [], ?array $progress = NULL): array {
     $attention = [];
     foreach ($open as $reportId => $proposal) {
       $attention[] = [
@@ -73,6 +75,12 @@ final class DashboardActivityPayload {
         'stoppedBy' => $stoppedBy,
       ],
       'waiting' => ['count' => $waiting['count'], 'oldestSince' => self::time($waiting['oldest'])],
+      'progress' => [
+        'checkedToday' => $progress['checked'] ?? 0,
+        'proposedToday' => $progress['proposed'] ?? 0,
+        'matchedToday' => $progress['matched'] ?? 0,
+        'lastCheckedAt' => self::time($progress['last_checked'] ?? NULL),
+      ],
       'needsAttention' => $attention,
     ];
   }

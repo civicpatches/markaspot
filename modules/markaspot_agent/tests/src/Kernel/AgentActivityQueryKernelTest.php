@@ -270,6 +270,40 @@ final class AgentActivityQueryKernelTest extends AgentDashboardTestBase {
     ], array_column($page['events'], 'at'));
   }
 
+  /**
+   * Projects today's completed check counts and the latest check timestamp.
+   */
+  public function testProgressSummaryCountsTodayAndLastCheck(): void {
+    $proposed = $this->seedDashboardProposal();
+    $matched = $this->report('Matched report today', $this->officeA);
+    $matchedCheck = $this->records->latestCheckForSave((int) $matched->id(), 'category');
+    $this->assertNotNull($matchedCheck);
+    $this->assertTrue($this->records->recordCheckResult($matchedCheck['id'], CheckState::Matches, [(int) $this->officeA->id()]));
+
+    $waiting = $this->report('Still waiting report', $this->officeA);
+    $this->assertNotNull($this->records->latestCheckForSave((int) $waiting->id(), 'category'));
+
+    $activity = $this->dashboardRead('activity', $this->operator);
+    $this->assertSame(1, $activity['waiting']['count']);
+    $this->assertSame(2, $activity['progress']['checkedToday']);
+    $this->assertSame(1, $activity['progress']['proposedToday']);
+    $this->assertSame(1, $activity['progress']['matchedToday']);
+    $this->assertNotNull($activity['progress']['lastCheckedAt']);
+
+    // Moving the proposal's check to yesterday removes it from today's counts
+    // while keeping lastCheckedAt from today's remaining check.
+    $yesterday = $this->container->get('datetime.time')->getCurrentTime() - 86400;
+    $this->database->update('markaspot_agent_check')
+      ->fields(['finished_at' => $yesterday])
+      ->condition('nid', (int) $proposed->id())
+      ->execute();
+    $after = $this->dashboardRead('activity', $this->operator);
+    $this->assertSame(1, $after['progress']['checkedToday']);
+    $this->assertSame(0, $after['progress']['proposedToday']);
+    $this->assertSame(1, $after['progress']['matchedToday']);
+    $this->assertNotNull($after['progress']['lastCheckedAt']);
+  }
+
 }
 
 /**

@@ -80,14 +80,15 @@ final class AgentDashboardController implements EventSubscriberInterface {
     }
     $now = $this->time->getCurrentTime();
     $horizon = AgentRecords::retentionCutoff($this->config, $now);
+    $todayStart = AgentBudget::localTime($this->config, $now)->setTime(0, 0);
     try {
-      $filter = ActivityFilter::fromRequest($request, $horizon, AgentBudget::localTime($this->config, $now)->setTime(0, 0));
+      $filter = ActivityFilter::fromRequest($request, $horizon, $todayStart);
     }
     catch (\InvalidArgumentException) {
       return self::failure(400, 'invalid_filter');
     }
 
-    return UncachedReads::run(function () use ($root, $reader, $filter, $horizon): JsonResponse {
+    return UncachedReads::run(function () use ($root, $reader, $filter, $horizon, $todayStart): JsonResponse {
       $page = $this->activity->page($root, $filter);
       $ids = array_values(array_unique(array_map('intval', array_filter(array_column($page['rows'], 'nid')))));
       $current = $this->visibility->assessProposalContext($ids, $root);
@@ -110,6 +111,7 @@ final class AgentDashboardController implements EventSubscriberInterface {
       return new JsonResponse(DashboardActivityPayload::activity(
         $status, $stoppedBy, $this->activity->waiting($root),
         $open, $this->targetOffices($open, $reader),
+        $this->activity->progress($root, $todayStart->getTimestamp()),
       ) + $events);
     });
   }

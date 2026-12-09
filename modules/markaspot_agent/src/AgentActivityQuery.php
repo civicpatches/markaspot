@@ -38,6 +38,52 @@ final class AgentActivityQuery {
   }
 
   /**
+   * Summarizes today's completed checks and the latest completion timestamp.
+   *
+   * @param int $city
+   *   The root jurisdiction ID.
+   * @param int $since
+   *   Local midnight Unix timestamp for the current day.
+   *
+   * @return array{checked: int, proposed: int, matched: int, last_checked: ?int}
+   *   Distinct reports checked today, proposal/match counts, and last run time.
+   */
+  public function progress(int $city, int $since): array {
+    $outcomes = [
+      CheckState::ProposalOpen->value,
+      CheckState::Matches->value,
+      CheckState::NoTarget->value,
+      CheckState::Failed->value,
+    ];
+    $today = $this->database->select('markaspot_agent_check', 'c')
+      ->condition('c.root_jurisdiction', $city)
+      ->condition('c.finished_at', $since, '>=')
+      ->condition('c.result', $outcomes, 'IN');
+    $today->addExpression('COUNT(DISTINCT c.nid)', 'checked');
+    $today->addExpression("COUNT(DISTINCT CASE WHEN c.result = :proposed THEN c.nid END)", 'proposed', [
+      ':proposed' => CheckState::ProposalOpen->value,
+    ]);
+    $today->addExpression("COUNT(DISTINCT CASE WHEN c.result = :matched THEN c.nid END)", 'matched', [
+      ':matched' => CheckState::Matches->value,
+    ]);
+    $counts = $today->execute()->fetchAssoc() ?: [];
+
+    $latest = $this->database->select('markaspot_agent_check', 'c')
+      ->condition('c.root_jurisdiction', $city)
+      ->isNotNull('c.finished_at')
+      ->condition('c.result', $outcomes, 'IN');
+    $latest->addExpression('MAX(c.finished_at)', 'last_checked');
+    $last = $latest->execute()->fetchField();
+
+    return [
+      'checked' => (int) ($counts['checked'] ?? 0),
+      'proposed' => (int) ($counts['proposed'] ?? 0),
+      'matched' => (int) ($counts['matched'] ?? 0),
+      'last_checked' => $last !== FALSE && $last !== NULL ? (int) $last : NULL,
+    ];
+  }
+
+  /**
    * Pages matching events and counts kinds before applying kind and cursor.
    *
    * @return array{rows: list<array<string, mixed>>, counts: array<string, int>, cursor: ?int}
