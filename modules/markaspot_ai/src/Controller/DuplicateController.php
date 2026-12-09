@@ -465,43 +465,74 @@ class DuplicateController extends ControllerBase {
     if ($jurisdiction_id !== NULL && !$this->currentUserCanAccessJurisdiction($jurisdiction_id)) {
       return [];
     }
+    if (($jurisdiction_id === NULL || !$this->hierarchyResolver) && !$this->currentUserCanSeeAllJurisdictions()) {
+      return [];
+    }
     if ($jurisdiction_id !== NULL
       && function_exists('_markaspot_ai_agent_handles_duplicates_for_jurisdiction')
       && _markaspot_ai_agent_handles_duplicates_for_jurisdiction($jurisdiction_id)) {
       return [];
     }
 
-    if ($jurisdiction_id !== NULL && $this->hierarchyResolver) {
-      $node_ids = $this->hierarchyResolver->getNodeIdsInJurisdiction($jurisdiction_id);
-    }
-    else {
-      if (!$this->currentUserCanSeeAllJurisdictions()) {
-        return [];
-      }
-      $node_ids = $this->entityTypeManager
-        ->getStorage('node')
-        ->getQuery()
-        ->accessCheck(FALSE)
-        ->condition('type', 'service_request')
-        ->execute();
-    }
-
-    if (empty($node_ids)) {
+    // Only nodes referenced in markaspot_ai_duplicate_matches can contribute
+    // to match counts or pending rows. Intersecting before loadMultiple()
+    // avoids loading tens of thousands of unmatched reports on large cities.
+    $matched_nids = $this->getMatchedNodeIds();
+    if ($matched_nids === []) {
       return [];
     }
 
-    $nodes = $this->entityTypeManager->getStorage('node')->loadMultiple($node_ids);
+    if ($jurisdiction_id !== NULL && $this->hierarchyResolver) {
+      $jur_nids = array_map('intval', $this->hierarchyResolver->getNodeIdsInJurisdiction($jurisdiction_id));
+      $node_ids = array_values(array_intersect($matched_nids, $jur_nids));
+    }
+    else {
+      $node_ids = $matched_nids;
+    }
+
+    if ($node_ids === []) {
+      return [];
+    }
+
+    $storage = $this->entityTypeManager->getStorage('node');
     $enabled = [];
-    foreach ($nodes as $node) {
-      if ($node->bundle() !== 'service_request') {
-        continue;
-      }
-      if ($this->canAccessNode($node, $operation)) {
-        $enabled[] = (int) $node->id();
+    foreach (array_chunk($node_ids, 200) as $chunk) {
+      foreach ($storage->loadMultiple($chunk) as $node) {
+        if ($node->bundle() !== 'service_request') {
+          continue;
+        }
+        if ($this->canAccessNode($node, $operation)) {
+          $enabled[] = (int) $node->id();
+        }
       }
     }
 
     return $enabled;
+  }
+
+  /**
+   * Returns distinct node IDs present in markaspot_ai_duplicate_matches.
+   *
+   * @return int[]
+   *   Unique node IDs referenced as source_nid or match_nid.
+   */
+  protected function getMatchedNodeIds(): array {
+    if (!$this->database->schema()->tableExists('markaspot_ai_duplicate_matches')) {
+      return [];
+    }
+    $rows = $this->database->select('markaspot_ai_duplicate_matches', 'd')
+      ->fields('d', ['source_nid', 'match_nid'])
+      ->execute()
+      ->fetchAll(FetchAs::Associative);
+    if ($rows === []) {
+      return [];
+    }
+    $ids = [];
+    foreach ($rows as $row) {
+      $ids[(int) $row['source_nid']] = TRUE;
+      $ids[(int) $row['match_nid']] = TRUE;
+    }
+    return array_keys($ids);
   }
 
   /**
