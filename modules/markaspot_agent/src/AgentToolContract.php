@@ -139,7 +139,7 @@ final class AgentToolContract {
     if ($capability === ProposalStore::DUPLICATE_CAPABILITY) {
       return [
         ToolName::ReadReport->value => [
-          'Liest den Meldungstext, das Erstelldatum, die aktuelle Kategorie und den öffentlichen Ortshinweis.',
+          'Liest den Meldungstext, das Erstelldatum, die aktuelle Kategorie, den öffentlichen Ortshinweis und ggf. öffentliche Bildbeschreibungen.',
           [],
         ],
         ToolName::ReadCandidates->value => [
@@ -163,7 +163,10 @@ final class AgentToolContract {
       ];
     }
     return [
-      ToolName::ReadReport->value => ['Liest den Meldungstext, das Erstelldatum und die aktuelle Kategorie.', []],
+      ToolName::ReadReport->value => [
+        'Liest den Meldungstext, das Erstelldatum, die aktuelle Kategorie und ggf. öffentliche Bildbeschreibungen.',
+        [],
+      ],
       ToolName::ReadCategories->value => [
         'Liest den Kategorienbaum der Stadt mit der aktuellen und den vorschlagbaren Kategorien.',
         [],

@@ -514,23 +514,47 @@ final class AgentTools {
    */
   private function project(ToolName $tool, NodeInterface $report, string $text, string $capability, array $entries, array $candidates): array {
     return $this->mask->payload(match ($tool) {
-      ToolName::ReadReport => $capability === ProposalStore::DUPLICATE_CAPABILITY
-        ? [
-          'body' => $text,
-          'created' => gmdate('c', (int) $report->getCreatedTime()),
-          'current_category' => ($term = $report->hasField('field_category') ? $report->get('field_category')->entity : NULL) !== NULL
-            ? (string) $term->label() : NULL,
-          'address' => $this->visibility->publicAddress($report),
-        ]
-        : [
-          'body' => $text,
-          'created' => gmdate('c', (int) $report->getCreatedTime()),
-          'current_category' => $entries[AgentCategoryCatalog::current($report)]['name'] ?? NULL,
-        ],
+      ToolName::ReadReport => $this->readReportPayload($report, $text, $capability, $entries),
       ToolName::ReadCategories => ['categories' => $this->tree($report, $entries)],
       ToolName::ReadCandidates => ['candidates' => self::candidateList($candidates)],
       default => throw new \UnexpectedValueException(self::STALE_TOOL_RESULT),
     });
+  }
+
+  /**
+   * Builds the unmasked read_report payload with optional public photo context.
+   *
+   * @param \Drupal\node\NodeInterface $report
+   *   The report visible to an anonymous reader.
+   * @param string $text
+   *   The original body read with anonymous access.
+   * @param string $capability
+   *   The active check capability.
+   * @param array<int, Entry> $entries
+   *   The current category entry, when checking categories.
+   *
+   * @return array<string, mixed>
+   *   The read_report fields before text masking.
+   */
+  private function readReportPayload(NodeInterface $report, string $text, string $capability, array $entries): array {
+    $payload = $capability === ProposalStore::DUPLICATE_CAPABILITY
+      ? [
+        'body' => $text,
+        'created' => gmdate('c', (int) $report->getCreatedTime()),
+        'current_category' => ($term = $report->hasField('field_category') ? $report->get('field_category')->entity : NULL) !== NULL
+          ? (string) $term->label() : NULL,
+        'address' => $this->visibility->publicAddress($report),
+      ]
+      : [
+        'body' => $text,
+        'created' => gmdate('c', (int) $report->getCreatedTime()),
+        'current_category' => $entries[AgentCategoryCatalog::current($report)]['name'] ?? NULL,
+      ];
+    $photos = $this->visibility->publicPhotoDescriptions($report);
+    if ($photos !== []) {
+      $payload['photo_descriptions'] = $photos;
+    }
+    return $payload;
   }
 
   /**

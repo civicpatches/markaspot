@@ -8,6 +8,7 @@ use Drupal\Core\Database\Connection;
 use Drupal\Core\Database\Transaction;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Field\EntityReferenceFieldItemListInterface;
 use Drupal\Core\Hook\Attribute\Hook;
 use Drupal\Core\Hook\Order\Order;
 use Drupal\group\Entity\GroupInterface;
@@ -33,6 +34,7 @@ use Drupal\markaspot_agent\Record\EventActor;
 use Drupal\markaspot_agent\Record\ValueSnapshot;
 use Drupal\markaspot_agent\SaveActor;
 use Drupal\markaspot_mail\Service\DuplicateNotification;
+use Drupal\media\MediaInterface;
 use Drupal\node\NodeInterface;
 use Drupal\node\NodeStorageInterface;
 use Drupal\taxonomy\TermInterface;
@@ -491,9 +493,10 @@ final class AgentHooks {
       $this->records->createOrReplaceCheck($dupInput, $path, $officesBefore);
     }
 
-    // Inaccessible text cannot establish that an earlier sentence is current.
-    if ($hasPrior && ($savedTextChanged || $textChanged || $text === NULL || !$update['visible'])) {
-      $verified = !$savedTextChanged && !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
+    // Inaccessible text or removed photos cannot keep earlier sentences valid.
+    $mediaRemoved = $original !== NULL && array_diff(self::mediaIds($original), self::mediaIds($report)) !== [];
+    if ($hasPrior && ($savedTextChanged || $textChanged || $mediaRemoved || $text === NULL || !$update['visible'])) {
+      $verified = !$savedTextChanged && !$mediaRemoved && !$update['visible'] && $text !== NULL ? hash('sha256', $text) : NULL;
       $this->records->clearResultText($nid, $verified);
     }
 
@@ -663,6 +666,98 @@ final class AgentHooks {
     if ($node->bundle() === 'service_request') {
       $this->cleanupReport((int) $node->id());
     }
+  }
+
+  /**
+   * Clears derived text on reports when a published photo loses visibility.
+   */
+  #[Hook('media_update')]
+  public function updateMedia(EntityInterface $media): void {
+    if (!$media instanceof MediaInterface) {
+      return;
+    }
+    $original = $media->getOriginal();
+    $wasPublished = $original instanceof MediaInterface && $original->isPublished();
+    if (!$wasPublished) {
+      return;
+    }
+    $metadataChanged = $media->hasField('field_ai_metadata')
+      && $original->hasField('field_ai_metadata')
+      && (string) $original->get('field_ai_metadata')->value !== (string) $media->get('field_ai_metadata')->value;
+    $altChanged = self::mediaAlt($original) !== self::mediaAlt($media);
+    if (!$media->isPublished() || AgentReportVisibility::mediaHasPrivacyHold($media) || $metadataChanged || $altChanged) {
+      $this->clearReferencingMediaReports((int) $media->id());
+    }
+  }
+
+  /**
+   * Clears derived text on reports when an attached photo is deleted.
+   */
+  #[Hook('media_delete')]
+  public function deleteMedia(EntityInterface $media): void {
+    if ($media instanceof MediaInterface) {
+      $this->clearReferencingMediaReports((int) $media->id());
+    }
+  }
+
+  /**
+   * Erases derived agent text on reports referencing a changed/deleted photo.
+   */
+  private function clearReferencingMediaReports(int $mediaId): void {
+    if ($mediaId <= 0 || !$this->database->schema()->tableExists('node__field_request_media')) {
+      return;
+    }
+    $savepoint = NULL;
+    try {
+      $savepoint = $this->database->startTransaction();
+      $reportIds = $this->database->select('node__field_request_media', 'm')
+        ->fields('m', ['entity_id'])
+        ->condition('m.bundle', 'service_request')
+        ->condition('m.deleted', 0)
+        ->condition('m.field_request_media_target_id', $mediaId)
+        ->distinct()
+        ->orderBy('m.entity_id')
+        ->execute()
+        ->fetchCol();
+      foreach ($reportIds as $nid) {
+        $this->records->clearResultText((int) $nid);
+      }
+      $savepoint->commitOrRelease();
+    }
+    catch (\Throwable) {
+      $this->rollBackSavepoint($savepoint);
+    }
+  }
+
+  /**
+   * Returns attached media target IDs when field_request_media is a reference.
+   *
+   * @return list<int>
+   *   Media entity IDs attached to the report.
+   */
+  private static function mediaIds(NodeInterface $report): array {
+    if (!$report->hasField('field_request_media')) {
+      return [];
+    }
+    $field = $report->get('field_request_media');
+    if (!$field instanceof EntityReferenceFieldItemListInterface || $field->isEmpty()) {
+      return [];
+    }
+    return array_values(array_map('intval', array_filter(array_column($field->getValue(), 'target_id'))));
+  }
+
+  /**
+   * Returns the first image alt text on a media item, if present.
+   */
+  private static function mediaAlt(MediaInterface $media): string {
+    if (!$media->hasField('field_media_image') || $media->get('field_media_image')->isEmpty()) {
+      return '';
+    }
+    $item = $media->get('field_media_image')->first();
+    if ($item === NULL || $item->getDataDefinition()->getPropertyDefinition('alt') === NULL) {
+      return '';
+    }
+    return (string) ($item->get('alt')->getValue() ?? '');
   }
 
   /**

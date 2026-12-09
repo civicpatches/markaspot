@@ -10,6 +10,7 @@ use Drupal\Core\Access\AccessManagerInterface;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Field\EntityReferenceFieldItemListInterface;
 use Drupal\Core\Session\AccountSwitcherInterface;
 use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\group\Entity\GroupInterface;
@@ -21,6 +22,7 @@ use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
 use Drupal\markaspot_open311\Plugin\rest\resource\GeoreportRequestIndexResource;
 use Drupal\markaspot_open311\Service\GeoreportProcessorServiceInterface;
 use Drupal\markaspot_open311\Service\StatusClassifier;
+use Drupal\media\MediaInterface;
 use Drupal\node\NodeInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
@@ -31,6 +33,12 @@ use Symfony\Component\HttpFoundation\RequestStack;
 final class AgentReportVisibility {
 
   private const PUBLIC_LIST_ROUTE = 'rest.georeport_request_index_resource.GET.json';
+  public const MAX_PHOTO_DESCRIPTIONS = 3;
+  public const MAX_PHOTO_DESCRIPTION_LENGTH = 500;
+  private const GENERIC_ALT_TEXTS = [
+    'documented situation as per description',
+    'dokumentierte situation gemäß beschreibung',
+  ];
 
   /**
    * Constructs the agent's report visibility service.
@@ -195,6 +203,167 @@ final class AgentReportVisibility {
       $parts = array_values(array_filter([$line1, $cityPart], static fn (string $part): bool => $part !== ''));
       return $parts === [] ? NULL : implode(', ', $parts);
     });
+  }
+
+  /**
+   * Reads privacy-clean, anonymously visible photo findings for a report.
+   *
+   * @return list<string>
+   *   Up to 3 deduplicated plain-text photo descriptions.
+   */
+  public function publicPhotoDescriptions(NodeInterface $node): array {
+    $node = $node->getUntranslated();
+    return UncachedReads::run(fn (): array => $this->asAnonymous(static function (AnonymousUserSession $anonymous) use ($node): array {
+      if (!$node->hasField('field_request_media') || $node->get('field_request_media')->isEmpty()) {
+        return [];
+      }
+      $field = $node->get('field_request_media');
+      if (!$field instanceof EntityReferenceFieldItemListInterface || !$field->access('view', $anonymous)) {
+        return [];
+      }
+      $langcode = strtolower($node->language()->getId());
+      $descriptions = [];
+      $seen = [];
+      foreach ($field->referencedEntities() as $entity) {
+        if (!$entity instanceof MediaInterface) {
+          continue;
+        }
+        $media = $entity->getUntranslated();
+        if (!$media->isPublished() || !$media->access('view', $anonymous)) {
+          continue;
+        }
+        if (self::mediaHasPrivacyHold($media)) {
+          continue;
+        }
+        $text = self::extractMediaPhotoText($media, $anonymous, $langcode);
+        if ($text === NULL || isset($seen[$text])) {
+          continue;
+        }
+        $seen[$text] = TRUE;
+        $descriptions[] = $text;
+        if (count($descriptions) >= self::MAX_PHOTO_DESCRIPTIONS) {
+          break;
+        }
+      }
+      return $descriptions;
+    }));
+  }
+
+  /**
+   * Checks whether a media item carries any persisted or raw privacy hold.
+   */
+  public static function mediaHasPrivacyHold(MediaInterface $media): bool {
+    if ($media->hasField('field_ai_privacy_flag') && (bool) $media->get('field_ai_privacy_flag')->value) {
+      return TRUE;
+    }
+    if ($media->hasField('field_ai_privacy_issues')
+      && trim((string) $media->get('field_ai_privacy_issues')->value) !== '') {
+      return TRUE;
+    }
+    if ($media->hasField('field_ai_metadata') && !$media->get('field_ai_metadata')->isEmpty()) {
+      $meta = json_decode((string) $media->get('field_ai_metadata')->value, TRUE);
+      if (is_array($meta) && self::metadataHasPrivacyFlag($meta)) {
+        return TRUE;
+      }
+    }
+    return FALSE;
+  }
+
+  /**
+   * Checks raw vision and intake-screening privacy markers in AI metadata.
+   *
+   * @param array<string, mixed> $meta
+   *   Decoded JSON metadata from field_ai_metadata.
+   */
+  private static function metadataHasPrivacyFlag(array $meta): bool {
+    if (!empty($meta['privacy_flag']) || !empty($meta['privacy_issues'])) {
+      return TRUE;
+    }
+    $intake = $meta['intake_suggestions'] ?? NULL;
+    return is_array($intake) && (!empty($intake['privacy_flag']) || !empty($intake['privacy_issues']));
+  }
+
+  /**
+   * Extracts a clean factual photo description from public media fields.
+   */
+  private static function extractMediaPhotoText(MediaInterface $media, AnonymousUserSession $anonymous, string $langcode): ?string {
+    if ($media->hasField('field_ai_metadata')
+      && !$media->get('field_ai_metadata')->isEmpty()
+      && $media->get('field_ai_metadata')->access('view', $anonymous)) {
+      $meta = json_decode((string) $media->get('field_ai_metadata')->value, TRUE);
+      if (is_array($meta)) {
+        $fromMeta = self::extractDescriptionFromMetadata($meta, $langcode);
+        if ($fromMeta !== NULL) {
+          return $fromMeta;
+        }
+      }
+    }
+    if ($media->hasField('field_media_image')
+      && !$media->get('field_media_image')->isEmpty()
+      && $media->get('field_media_image')->access('view', $anonymous)) {
+      $item = $media->get('field_media_image')->first();
+      if ($item !== NULL && $item->getDataDefinition()->getPropertyDefinition('alt') !== NULL) {
+        $alt = self::cleanPhotoText((string) ($item->get('alt')->getValue() ?? ''));
+        if ($alt !== NULL && !in_array(mb_strtolower($alt, 'UTF-8'), self::GENERIC_ALT_TEXTS, TRUE)
+          && !preg_match('/\A[A-Za-z0-9._-]+\.(?:jpe?g|png|webp|heic|gif)\z/i', $alt)) {
+          return $alt;
+        }
+      }
+    }
+    return NULL;
+  }
+
+  /**
+   * Reads factual description keys from decoded vision metadata.
+   *
+   * @param array<string, mixed> $meta
+   *   Decoded JSON metadata from field_ai_metadata.
+   * @param string $langcode
+   *   Lowercase original language code of the report.
+   */
+  private static function extractDescriptionFromMetadata(array $meta, string $langcode): ?string {
+    $containers = [];
+    if (isset($meta['intake_suggestions']) && is_array($meta['intake_suggestions'])) {
+      $containers[] = $meta['intake_suggestions'];
+    }
+    $containers[] = $meta;
+    $preferredKeys = ['description'];
+    if ($langcode !== '' && preg_match('/\A[a-z]{2}(?:-[a-z]{2})?\z/', $langcode)) {
+      $preferredKeys[] = 'description_' . $langcode;
+    }
+    foreach ($containers as $source) {
+      foreach ($preferredKeys as $key) {
+        if (isset($source[$key]) && is_string($source[$key])) {
+          $clean = self::cleanPhotoText($source[$key]);
+          if ($clean !== NULL) {
+            return $clean;
+          }
+        }
+      }
+    }
+    foreach ($containers as $source) {
+      foreach ($source as $key => $value) {
+        if (is_string($key) && is_string($value) && preg_match('/\Adescription_[a-z]{2}(?:-[a-z]{2})?\z/', $key)) {
+          $clean = self::cleanPhotoText($value);
+          if ($clean !== NULL) {
+            return $clean;
+          }
+        }
+      }
+    }
+    return NULL;
+  }
+
+  /**
+   * Normalizes and bounds plain-text photo findings.
+   */
+  private static function cleanPhotoText(string $raw): ?string {
+    $plain = Html::decodeEntities(strip_tags($raw));
+    $normalized = trim((string) preg_replace('/\s+/u', ' ', $plain));
+    if ($normalized === '') {
+      return NULL;
+    }
+    return mb_substr($normalized, 0, self::MAX_PHOTO_DESCRIPTION_LENGTH, 'UTF-8');
   }
 
   /**
