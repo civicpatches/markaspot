@@ -122,7 +122,8 @@ final class ProposalDecisionController implements EventSubscriberInterface {
     if (!$authorized) {
       return new JsonResponse(['error' => 'not_found'], 404);
     }
-    if ($this->duplicateCloser === NULL) {
+    $duplicateCloser = $this->duplicateCloser;
+    if ($duplicateCloser === NULL) {
       return new JsonResponse(['reason' => 'unavailable'], 409);
     }
 
@@ -131,9 +132,12 @@ final class ProposalDecisionController implements EventSubscriberInterface {
       return new JsonResponse(['reason' => 'in_progress'], 409);
     }
     try {
-      return UncachedReads::run(function () use ($root, $id, $nid, $targetNid, $keepNid, $closeNid, $requestedKeep, $requestedClose, $account): JsonResponse {
-        $transaction = $this->database->startTransaction();
-        try {
+      $transaction = $this->database->startTransaction();
+      try {
+        // Perform locked validation and authorization reads without touching
+        // shared caches, then run entity saves outside UncachedReads so Drupal
+        // evicts cache_entity and invalidates cache tags normally.
+        $prepared = UncachedReads::run(function () use ($root, $id, $nid, $targetNid, $keepNid, $closeNid, $requestedKeep, $requestedClose, $account, $duplicateCloser): JsonResponse|array {
           // Always lock node rows in ascending ID order to avoid deadlocks.
           if (!$this->records->lockReport($keepNid) || !$this->records->lockReport($closeNid)) {
             return new JsonResponse(['error' => 'not_found'], 404);
@@ -167,52 +171,71 @@ final class ProposalDecisionController implements EventSubscriberInterface {
           if ($refusal !== NULL) {
             return $this->conflict($refusal);
           }
-          $closedTid = $this->duplicateCloser->resolveClosedStatusTid($closeNode);
+          $closedTid = $duplicateCloser->resolveClosedStatusTid($closeNode);
           if ($closedTid === NULL) {
             return new JsonResponse(['reason' => 'no_closed_status'], 409);
           }
-          if ($this->duplicateCloser->isAlreadyClosedAsDuplicate($closeNode, $closedTid)) {
+          if ($duplicateCloser->isAlreadyClosedAsDuplicate($closeNode, $closedTid)) {
             return $this->conflict(DecisionRefusal::ReportClosed);
           }
 
           $offices = AgentAffiliation::offices($report);
           $actor = $this->affiliation->capture($account, $report, $root, $offices);
-          $targetNumber = $this->duplicateCloser->serviceRequestId($targetNode);
-          $decided = $this->records->decideProposal(
-            $id,
-            ProposalEnd::Accepted,
-            $actor,
-            $offices,
-            after: new ValueSnapshot($targetNid, '#' . ltrim($targetNumber, '#')),
-            lineRevision: (int) $report->getRevisionId(),
-          );
-          if (!$decided) {
-            return $this->conflict(DecisionRefusal::NotOpen);
-          }
-
-          $this->duplicateCloser->recordConfirmedMatch($keepNid, $closeNid, (int) $account->id(), $input['distance_meters']);
-          $this->duplicateCloser->confirmDuplicate($closeNode, $keepNode, $closedTid);
-          $transaction->commitOrRelease();
-
-          return new JsonResponse([
-            'proposal' => $id,
-            'state' => ProposalEnd::Accepted->value,
-            'kept' => [
-              'nid' => $keepNid,
-              'request_id' => $this->duplicateCloser->serviceRequestId($keepNode),
-            ],
-            'closed' => [
-              'nid' => $closeNid,
-              'request_id' => $this->duplicateCloser->serviceRequestId($closeNode),
-            ],
-          ]);
+          return [
+            'report' => $report,
+            'targetNode' => $targetNode,
+            'keepNode' => $keepNode,
+            'closeNode' => $closeNode,
+            'closedTid' => $closedTid,
+            'offices' => $offices,
+            'actor' => $actor,
+            'distance_meters' => $input['distance_meters'],
+          ];
+        });
+        if ($prepared instanceof JsonResponse) {
+          return $prepared;
         }
-        catch (\Throwable $exception) {
-          $transaction->rollBack();
-          $this->entities->getStorage('node')->resetCache([$keepNid, $closeNid]);
-          throw $exception;
+
+        $report = $prepared['report'];
+        $targetNode = $prepared['targetNode'];
+        $keepNode = $prepared['keepNode'];
+        $closeNode = $prepared['closeNode'];
+        $closedTid = $prepared['closedTid'];
+        $targetNumber = $duplicateCloser->serviceRequestId($targetNode);
+        $decided = $this->records->decideProposal(
+          $id,
+          ProposalEnd::Accepted,
+          $prepared['actor'],
+          $prepared['offices'],
+          after: new ValueSnapshot($targetNid, '#' . ltrim($targetNumber, '#')),
+          lineRevision: (int) $report->getRevisionId(),
+        );
+        if (!$decided) {
+          return $this->conflict(DecisionRefusal::NotOpen);
         }
-      });
+
+        $duplicateCloser->recordConfirmedMatch($keepNid, $closeNid, (int) $account->id(), $prepared['distance_meters']);
+        $duplicateCloser->confirmDuplicate($closeNode, $keepNode, $closedTid);
+        $transaction->commitOrRelease();
+
+        return new JsonResponse([
+          'proposal' => $id,
+          'state' => ProposalEnd::Accepted->value,
+          'kept' => [
+            'nid' => $keepNid,
+            'request_id' => $duplicateCloser->serviceRequestId($keepNode),
+          ],
+          'closed' => [
+            'nid' => $closeNid,
+            'request_id' => $duplicateCloser->serviceRequestId($closeNode),
+          ],
+        ]);
+      }
+      catch (\Throwable $exception) {
+        $transaction->rollBack();
+        $this->entities->getStorage('node')->resetCache([$keepNid, $closeNid]);
+        throw $exception;
+      }
     }
     finally {
       $this->lock->release($lockName);
