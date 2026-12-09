@@ -8,6 +8,7 @@ use Drupal\markaspot_agent\AgentToolContract;
 use Drupal\markaspot_agent\Enum\CheckState;
 use Drupal\markaspot_agent\Enum\ToolName;
 use Drupal\markaspot_agent\Enum\ToolRefusal;
+use Drupal\markaspot_agent\ProposalStore;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -56,6 +57,7 @@ final class AgentToolContractUnitTest extends TestCase {
     $this->assertSame([
       'tool' => $tool,
       'category' => NULL,
+      'candidate' => NULL,
       'outcome' => NULL,
       'reason' => NULL,
       'refusal' => $refusal,
@@ -103,6 +105,58 @@ final class AgentToolContractUnitTest extends TestCase {
     $this->assertNull($call['refusal']);
     $this->assertSame(12, $call['category']);
     $this->assertSame(200, mb_strlen($call['reason']));
+  }
+
+  /**
+   * Checks closed duplicate tool schemas, handle bounds and capability scope.
+   */
+  public function testDuplicateDefinitionsAndArguments(): void {
+    $definitions = AgentToolContract::definitions(capability: ProposalStore::DUPLICATE_CAPABILITY);
+    $expected = [
+      'read_report' => [],
+      'read_candidates' => [],
+      'propose_duplicate' => ['candidate', 'reason'],
+      'record_result' => ['outcome', 'reason'],
+    ];
+    $this->assertSame(array_keys($expected), array_column(array_column($definitions, 'function'), 'name'));
+    $this->assertSame(
+      ['candidate_1', 'candidate_2', 'candidate_3', 'candidate_4', 'candidate_5'],
+      $definitions[2]['function']['parameters']['properties']->candidate['enum'],
+    );
+    $this->assertSame(
+      [AgentToolContract::NO_DUPLICATE_OUTCOME],
+      $definitions[3]['function']['parameters']['properties']->outcome['enum'],
+    );
+
+    $valid = AgentToolContract::validate(
+      'propose_duplicate',
+      '{"candidate":"candidate_2","reason":"Dieselbe kaputte Laterne."}',
+      ProposalStore::DUPLICATE_CAPABILITY,
+    );
+    $this->assertNull($valid['refusal']);
+    $this->assertSame('candidate_2', $valid['candidate']);
+
+    $noDup = AgentToolContract::validate(
+      'record_result',
+      '{"outcome":"kein Duplikat","reason":"Andere Hausnummer."}',
+      ProposalStore::DUPLICATE_CAPABILITY,
+    );
+    $this->assertNull($noDup['refusal']);
+    $this->assertSame(CheckState::Matches, $noDup['outcome']);
+
+    $badHandle = AgentToolContract::validate(
+      'propose_duplicate',
+      '{"candidate":"candidate_6","reason":"Dieselbe Laterne."}',
+      ProposalStore::DUPLICATE_CAPABILITY,
+    );
+    $this->assertSame(ToolRefusal::UnexpectedInput, $badHandle['refusal']);
+
+    $crossCap = AgentToolContract::validate(
+      'propose_category',
+      '{"category_id":12,"reason":"Falscher Aufruf."}',
+      ProposalStore::DUPLICATE_CAPABILITY,
+    );
+    $this->assertSame(ToolRefusal::UnknownTool, $crossCap['refusal']);
   }
 
 }
