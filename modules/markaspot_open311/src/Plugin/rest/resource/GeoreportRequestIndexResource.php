@@ -286,14 +286,16 @@ class GeoreportRequestIndexResource extends ResourceBase {
       $query->condition('request_id', $parameters['id']);
     }
 
-    // Handle custom field filters
-    $fields = array_filter(
-      $parameters,
-      function ($key) {
-        return(strpos($key, 'field_') !== FALSE);
-      },
-      ARRAY_FILTER_USE_KEY
-    );
+    // Handle custom field filters.
+    //
+    // The endpoint is reachable anonymously, so the previous substring
+    // match `strpos($key, 'field_') !== FALSE` let any caller probe entity
+    // schema by passing arbitrary `field_*` query parameters: invalid
+    // names surface as 500s and valid ones run as `WHERE field_* = …`.
+    // Both behaviours are useful to an attacker mapping field structure.
+    // The allowlist below mirrors the intentionally filterable surface
+    // and is enforced via the named helper so the unit test can pin it.
+    $fields = self::filterAllowedFieldParameters($parameters);
     foreach ($fields as $field => $value) {
       $query->condition($field, $value, '=');
     }
@@ -470,6 +472,43 @@ class GeoreportRequestIndexResource extends ResourceBase {
     else {
       return TRUE;
     }
+  }
+
+  /**
+   * Allowlist of node fields filterable via direct field_* query parameters.
+   *
+   * The endpoint is reachable anonymously. Limiting equality filtering to
+   * this explicit set prevents schema probing through arbitrary field_*
+   * names and matches the surface the frontend actually queries.
+   *
+   * SECURITY: before adding a field here, confirm it carries no per-row
+   * access constraints that the entity query bypasses. Node access checks
+   * do not enforce field permissions. Fields gated by field permissions
+   * (e.g. field_internal_remark) must NEVER be in this list.
+   */
+  public const ALLOWED_FIELD_FILTERS = [
+    'field_status',
+    'field_category',
+    'field_district',
+    'field_sublocality',
+    'field_hazard_level',
+    'field_facility',
+  ];
+
+  /**
+   * Return only the query parameters that target allowlisted node fields.
+   *
+   * Extracted from the main get() flow so the security boundary has a
+   * named, unit-tested surface.
+   */
+  public static function filterAllowedFieldParameters(array $parameters): array {
+    return array_filter(
+      $parameters,
+      function ($key) {
+        return in_array($key, self::ALLOWED_FIELD_FILTERS, TRUE);
+      },
+      ARRAY_FILTER_USE_KEY
+    );
   }
 
 }
