@@ -23,10 +23,12 @@ use Drupal\group\Entity\GroupMembership;
 use Drupal\Component\Utility\EmailValidator;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_group\Trait\JurisdictionIdResolverTrait;
+use Drupal\markaspot_nuxt\Exception\FontStorageUnavailableException;
 use Drupal\markaspot_nuxt\Image\BrandingImageDimensions;
 use Drupal\markaspot_nuxt\Service\BoundaryGeoJsonValidator;
 use Drupal\markaspot_nuxt\Service\CitizenWordingResolver;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Drupal\markaspot_nuxt\Service\JurisdictionFontService;
 use Drupal\markaspot_nuxt\Service\ReviewBeforePublish;
 use CommerceGuys\Addressing\Country\CountryRepositoryInterface;
 use enshrined\svgSanitize\Sanitizer;
@@ -188,6 +190,11 @@ final class TenantSettingsController extends ControllerBase {
     'enableBoundsFiltering',
     'deferredMap',
   ];
+
+  /**
+   * Maximum custom CSS payload length in bytes.
+   */
+  public const CUSTOM_CSS_MAX_BYTES = 16384;
 
   /**
    * Curated wording preset IDs.
@@ -383,6 +390,11 @@ final class TenantSettingsController extends ControllerBase {
   protected ?ReviewBeforePublish $reviewBeforePublish;
 
   /**
+   * The jurisdiction font service (NULL in minimal unit test containers).
+   */
+  protected ?JurisdictionFontService $jurisdictionFontService;
+
+  /**
    * Constructs a TenantSettingsController.
    */
   public function __construct(
@@ -397,6 +409,7 @@ final class TenantSettingsController extends ControllerBase {
     EmailValidator $email_validator,
     ?CountryRepositoryInterface $country_repository,
     ?ReviewBeforePublish $review_before_publish = NULL,
+    ?JurisdictionFontService $jurisdiction_font_service = NULL,
   ) {
     $this->entityTypeManager = $entity_type_manager;
     $this->streamWrapperManager = $stream_wrapper_manager;
@@ -409,6 +422,7 @@ final class TenantSettingsController extends ControllerBase {
     $this->emailValidator = $email_validator;
     $this->countryRepository = $country_repository;
     $this->reviewBeforePublish = $review_before_publish;
+    $this->jurisdictionFontService = $jurisdiction_font_service;
   }
 
   /**
@@ -430,6 +444,9 @@ final class TenantSettingsController extends ControllerBase {
         : NULL,
       $container->has('markaspot_nuxt.review_before_publish')
         ? $container->get('markaspot_nuxt.review_before_publish')
+        : NULL,
+      $container->has('markaspot_nuxt.jurisdiction_font_service')
+        ? $container->get('markaspot_nuxt.jurisdiction_font_service')
         : NULL,
     );
   }
@@ -2110,6 +2127,13 @@ final class TenantSettingsController extends ControllerBase {
       $customCss = $group->get('field_custom_css')->value;
     }
 
+    $fonts = $this->jurisdictionFontService !== NULL
+      ? $this->jurisdictionFontService->getManagementData($group)
+      : [
+        'heading' => ['family' => '', 'faces' => []],
+        'body' => ['family' => '', 'faces' => []],
+      ];
+
     return new JsonResponse([
       'jurisdiction_id' => (int) $group->id(),
       'theme' => [
@@ -2117,11 +2141,9 @@ final class TenantSettingsController extends ControllerBase {
         'secondary' => $theme['secondary'] ?? '',
         'neutral' => $theme['neutral'] ?? '',
       ],
-      'fonts' => [
-        'heading' => $theme['fonts']['heading'] ?? '',
-        'body' => $theme['fonts']['body'] ?? '',
-      ],
+      'fonts' => $fonts,
       'custom_css' => $customCss,
+      'custom_css_editable' => $this->canEditCustomCss(),
     ]);
   }
 
@@ -2155,10 +2177,13 @@ final class TenantSettingsController extends ControllerBase {
 
     $hasTheme = isset($data['theme']) && is_array($data['theme']);
     $hasCss = array_key_exists('custom_css', $data);
-    $hasFonts = isset($data['fonts']) && is_array($data['fonts']);
 
-    if (!$hasTheme && !$hasCss && !$hasFonts) {
-      return new JsonResponse(['error' => 'No valid fields provided. Supply theme, fonts, and/or custom_css.'], 400);
+    if ($hasCss && !$this->canEditCustomCss()) {
+      return new JsonResponse(['error' => 'Custom CSS editing is disabled on self-service workspaces.'], 403);
+    }
+
+    if (!$hasTheme && !$hasCss) {
+      return new JsonResponse(['error' => 'No valid fields provided. Supply theme and/or custom_css.'], 400);
     }
 
     // Validate theme color values.
@@ -2185,23 +2210,8 @@ final class TenantSettingsController extends ControllerBase {
       }
     }
 
-    // Validate font values: alphanumeric, spaces, hyphens, commas only.
-    if ($hasFonts) {
-      $fontPattern = '/^[a-zA-Z0-9\s\-,]*$/';
-      foreach (['heading', 'body'] as $fontKey) {
-        if (isset($data['fonts'][$fontKey])) {
-          if (!is_string($data['fonts'][$fontKey])) {
-            return new JsonResponse(['error' => "fonts.$fontKey must be a string."], 422);
-          }
-          if (!preg_match($fontPattern, $data['fonts'][$fontKey])) {
-            return new JsonResponse(['error' => "fonts.$fontKey may only contain alphanumeric characters, spaces, hyphens, and commas."], 422);
-          }
-        }
-      }
-    }
-
     // Read-modify-write: load existing config, update only theme colors.
-    if ($hasTheme || $hasFonts) {
+    if ($hasTheme) {
       $config = [];
       if ($group->hasField('field_nuxt_config') && !$group->get('field_nuxt_config')->isEmpty()) {
         $decoded = json_decode($group->get('field_nuxt_config')->value, TRUE);
@@ -2210,27 +2220,14 @@ final class TenantSettingsController extends ControllerBase {
         }
       }
 
-      if (!isset($config['theme'])) {
+      if (!isset($config['theme']) || !is_array($config['theme'])) {
         $config['theme'] = [];
       }
 
-      if ($hasTheme) {
-        $colorKeys = ['primary', 'secondary', 'neutral'];
-        foreach ($colorKeys as $key) {
-          if (isset($data['theme'][$key])) {
-            $config['theme'][$key] = $data['theme'][$key];
-          }
-        }
-      }
-
-      if ($hasFonts) {
-        if (!isset($config['theme']['fonts'])) {
-          $config['theme']['fonts'] = [];
-        }
-        foreach (['heading', 'body'] as $fontKey) {
-          if (isset($data['fonts'][$fontKey])) {
-            $config['theme']['fonts'][$fontKey] = $data['fonts'][$fontKey];
-          }
+      $colorKeys = ['primary', 'secondary', 'neutral'];
+      foreach ($colorKeys as $key) {
+        if (isset($data['theme'][$key])) {
+          $config['theme'][$key] = $data['theme'][$key];
         }
       }
 
@@ -2263,6 +2260,266 @@ final class TenantSettingsController extends ControllerBase {
 
     // Return the current state (same shape as GET).
     return $this->getBrandingSettings($request, $jurisdiction_id);
+  }
+
+  /**
+   * Returns structured WOFF2 font settings for a jurisdiction group.
+   */
+  public function getFonts(Request $request, string $jurisdiction_id): JsonResponse {
+    if ($this->jurisdictionFontService === NULL) {
+      return new JsonResponse(['error' => 'Font storage service unavailable.'], 503);
+    }
+
+    $group = $this->loadJurisdictionGroup($jurisdiction_id);
+    if (!$group) {
+      return new JsonResponse(['error' => 'Jurisdiction not found.'], 404);
+    }
+
+    return new JsonResponse([
+      'jurisdiction_id' => (int) $group->id(),
+      'fonts' => $this->jurisdictionFontService->getManagementData($group),
+    ]);
+  }
+
+  /**
+   * Uploads and registers a WOFF2 font face for a jurisdiction slot.
+   */
+  public function uploadFont(Request $request, string $jurisdiction_id): JsonResponse {
+    if ($this->jurisdictionFontService === NULL) {
+      return new JsonResponse(['error' => 'Font storage service unavailable.'], 503);
+    }
+
+    $group = $this->loadJurisdictionGroup($jurisdiction_id);
+    if (!$group) {
+      return new JsonResponse(['error' => 'Jurisdiction not found.'], 404);
+    }
+
+    $slot = $request->request->get('slot');
+    $family = $request->request->get('family');
+    $weight = $request->request->get('weight');
+    $style = $request->request->get('style');
+    $uploadedFile = $request->files->get('font');
+
+    if (!is_string($slot) || !is_string($family) || !is_string($style)) {
+      return new JsonResponse(['error' => 'slot, family, weight, and style are required.'], 422);
+    }
+    if (!$uploadedFile instanceof UploadedFile || !$uploadedFile->isValid()) {
+      return new JsonResponse(['error' => 'Valid WOFF2 font file upload is required.'], 422);
+    }
+    if ($uploadedFile->getSize() > JurisdictionFontService::MAX_FILE_BYTES) {
+      return new JsonResponse(['error' => 'Font file exceeds the 512 KB limit.'], 422);
+    }
+
+    $bytes = @file_get_contents($uploadedFile->getPathname());
+    if (!is_string($bytes)) {
+      return new JsonResponse(['error' => 'Failed to read uploaded font file.'], 422);
+    }
+
+    try {
+      $fonts = $this->jurisdictionFontService->importFace(
+        $group,
+        $slot,
+        $family,
+        $weight,
+        $style,
+        $bytes,
+        fn(GroupInterface $target) => $this->saveGroupWithProtectedFields($target),
+      );
+    }
+    catch (\InvalidArgumentException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 422);
+    }
+    catch (FontStorageUnavailableException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 503);
+    }
+    catch (AccessDeniedHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 403);
+    }
+    catch (\Exception $e) {
+      $refusal = $e->getPrevious();
+      if ($refusal instanceof HttpExceptionInterface && $refusal->getStatusCode() < 500) {
+        return new JsonResponse(['error' => $refusal->getMessage()], $refusal->getStatusCode());
+      }
+      $this->getLogger('markaspot_nuxt')->error(
+        'Failed to upload font for jurisdiction @id: @message',
+        ['@id' => $group->id(), '@message' => $e->getMessage()]
+      );
+      return new JsonResponse(['error' => 'Failed to save font settings.'], 500);
+    }
+
+    $this->getLogger('markaspot_nuxt')->notice(
+      'User @user uploaded @slot font face (@weight @style) for jurisdiction @id',
+      [
+        '@user' => $this->currentUser->getDisplayName(),
+        '@slot' => $slot,
+        '@weight' => (string) $weight,
+        '@style' => $style,
+        '@id' => $group->id(),
+      ]
+    );
+
+    return new JsonResponse([
+      'jurisdiction_id' => (int) $group->id(),
+      'fonts' => $fonts,
+    ]);
+  }
+
+  /**
+   * Updates the font family name for a slot (including shared-family mode).
+   */
+  public function updateFontFamily(Request $request, string $jurisdiction_id): JsonResponse {
+    if ($this->jurisdictionFontService === NULL) {
+      return new JsonResponse(['error' => 'Font storage service unavailable.'], 503);
+    }
+
+    $group = $this->loadJurisdictionGroup($jurisdiction_id);
+    if (!$group) {
+      return new JsonResponse(['error' => 'Jurisdiction not found.'], 404);
+    }
+
+    $data = json_decode($request->getContent(), TRUE);
+    if (!is_array($data)) {
+      return new JsonResponse(['error' => 'Invalid JSON body.'], 400);
+    }
+    if (!isset($data['slot']) || !is_string($data['slot']) || !array_key_exists('family', $data) || !is_string($data['family'])) {
+      return new JsonResponse(['error' => 'slot and family strings are required.'], 422);
+    }
+
+    try {
+      $fonts = $this->jurisdictionFontService->setFamily(
+        $group,
+        $data['slot'],
+        $data['family'],
+        fn(GroupInterface $target) => $this->saveGroupWithProtectedFields($target),
+      );
+    }
+    catch (\InvalidArgumentException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 422);
+    }
+    catch (AccessDeniedHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 403);
+    }
+    catch (\Exception $e) {
+      $refusal = $e->getPrevious();
+      if ($refusal instanceof HttpExceptionInterface && $refusal->getStatusCode() < 500) {
+        return new JsonResponse(['error' => $refusal->getMessage()], $refusal->getStatusCode());
+      }
+      $this->getLogger('markaspot_nuxt')->error(
+        'Failed to update font family for jurisdiction @id: @message',
+        ['@id' => $group->id(), '@message' => $e->getMessage()]
+      );
+      return new JsonResponse(['error' => 'Failed to save font settings.'], 500);
+    }
+
+    return new JsonResponse([
+      'jurisdiction_id' => (int) $group->id(),
+      'fonts' => $fonts,
+    ]);
+  }
+
+  /**
+   * Deletes one font face by slot, weight, and style.
+   */
+  public function deleteFontFace(
+    Request $request,
+    string $jurisdiction_id,
+    string $slot,
+    string $weight,
+    string $style,
+  ): JsonResponse {
+    if ($this->jurisdictionFontService === NULL) {
+      return new JsonResponse(['error' => 'Font storage service unavailable.'], 503);
+    }
+
+    $group = $this->loadJurisdictionGroup($jurisdiction_id);
+    if (!$group) {
+      return new JsonResponse(['error' => 'Jurisdiction not found.'], 404);
+    }
+
+    $normalizedWeight = $this->jurisdictionFontService->normalizeWeight($weight);
+    if ($normalizedWeight === NULL) {
+      return new JsonResponse(['error' => 'Invalid font weight.'], 422);
+    }
+
+    try {
+      $fonts = $this->jurisdictionFontService->deleteFace(
+        $group,
+        $slot,
+        $normalizedWeight,
+        $style,
+        fn(GroupInterface $target) => $this->saveGroupWithProtectedFields($target),
+      );
+    }
+    catch (\InvalidArgumentException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 422);
+    }
+    catch (AccessDeniedHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 403);
+    }
+    catch (\Exception $e) {
+      $refusal = $e->getPrevious();
+      if ($refusal instanceof HttpExceptionInterface && $refusal->getStatusCode() < 500) {
+        return new JsonResponse(['error' => $refusal->getMessage()], $refusal->getStatusCode());
+      }
+      $this->getLogger('markaspot_nuxt')->error(
+        'Failed to delete font face for jurisdiction @id: @message',
+        ['@id' => $group->id(), '@message' => $e->getMessage()]
+      );
+      return new JsonResponse(['error' => 'Failed to delete font face.'], 500);
+    }
+
+    if ($fonts === NULL) {
+      return new JsonResponse(['error' => 'Font face not found.'], 404);
+    }
+
+    return new JsonResponse([
+      'jurisdiction_id' => (int) $group->id(),
+      'fonts' => $fonts,
+    ]);
+  }
+
+  /**
+   * Clears all font faces and family configuration for a slot.
+   */
+  public function deleteFontSlot(Request $request, string $jurisdiction_id, string $slot): JsonResponse {
+    if ($this->jurisdictionFontService === NULL) {
+      return new JsonResponse(['error' => 'Font storage service unavailable.'], 503);
+    }
+
+    $group = $this->loadJurisdictionGroup($jurisdiction_id);
+    if (!$group) {
+      return new JsonResponse(['error' => 'Jurisdiction not found.'], 404);
+    }
+
+    try {
+      $fonts = $this->jurisdictionFontService->clearSlot(
+        $group,
+        $slot,
+        fn(GroupInterface $target) => $this->saveGroupWithProtectedFields($target),
+      );
+    }
+    catch (\InvalidArgumentException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 422);
+    }
+    catch (AccessDeniedHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 403);
+    }
+    catch (\Exception $e) {
+      $refusal = $e->getPrevious();
+      if ($refusal instanceof HttpExceptionInterface && $refusal->getStatusCode() < 500) {
+        return new JsonResponse(['error' => $refusal->getMessage()], $refusal->getStatusCode());
+      }
+      $this->getLogger('markaspot_nuxt')->error(
+        'Failed to clear font slot for jurisdiction @id: @message',
+        ['@id' => $group->id(), '@message' => $e->getMessage()]
+      );
+      return new JsonResponse(['error' => 'Failed to clear font slot.'], 500);
+    }
+
+    return new JsonResponse([
+      'jurisdiction_id' => (int) $group->id(),
+      'fonts' => $fonts,
+    ]);
   }
 
   /**
@@ -3239,10 +3496,7 @@ final class TenantSettingsController extends ControllerBase {
   }
 
   /**
-   * Validates custom CSS for dangerous patterns.
-   *
-   * Blocks known CSS injection vectors such as @import, javascript: URIs,
-   * expression(), behavior:, -moz-binding, script tags, and external url().
+   * Validates custom CSS for dangerous patterns, escapes, and size limits.
    *
    * @param string $css
    *   The CSS string to validate.
@@ -3251,39 +3505,77 @@ final class TenantSettingsController extends ControllerBase {
    *   An error message if dangerous content is found, NULL if safe.
    */
   private function validateCustomCss(string $css): ?string {
-    $lower = strtolower($css);
+    if (strlen($css) > self::CUSTOM_CSS_MAX_BYTES) {
+      return 'CSS must not exceed 16384 bytes.';
+    }
 
-    if (str_contains($lower, '@import')) {
-      return 'CSS must not contain @import directives.';
+    if (preg_match('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', $css) !== 0 || preg_last_error() !== PREG_NO_ERROR) {
+      return 'CSS must not contain control characters.';
     }
-    if (str_contains($lower, 'javascript:')) {
-      return 'CSS must not contain javascript: URIs.';
+
+    if (str_contains($css, '\\')) {
+      return 'CSS must not contain backslash escape sequences.';
     }
-    if (str_contains($lower, 'expression(')) {
-      return 'CSS must not contain expression() functions.';
+
+    if (str_contains($css, '<') || str_contains($css, '>')) {
+      return 'CSS must not contain HTML angle brackets.';
     }
-    if (str_contains($lower, 'behavior:')) {
-      return 'CSS must not contain behavior: properties.';
+
+    $stripped = preg_replace('~/\*[^*]*\*+(?:[^/*][^*]*\*+)*/~', '', $css);
+    if ($stripped === NULL || preg_last_error() !== PREG_NO_ERROR) {
+      return 'CSS comment parsing failed.';
     }
-    if (str_contains($lower, '-moz-binding')) {
-      return 'CSS must not contain -moz-binding properties.';
+    if (str_contains($stripped, '/*')) {
+      return 'CSS must not contain unclosed comments.';
     }
-    if (preg_match('/<\s*script/i', $css)) {
-      return 'CSS must not contain script tags.';
-    }
-    if (preg_match('/url\s*\(\s*["\']?\s*https?:/i', $css)) {
-      return 'CSS must not contain external url() references.';
+
+    $normalized = strtolower($stripped);
+    $lower = strtolower($css);
+    $checks = [
+      '/@\s*import\b/i' => 'CSS must not contain @import directives.',
+      '/@\s*charset\b/i' => 'CSS must not contain @charset directives.',
+      '/expression\s*\(/i' => 'CSS must not contain expression() functions.',
+      '/behavior\s*:/i' => 'CSS must not contain behavior: properties.',
+      '/-moz-binding\b/i' => 'CSS must not contain -moz-binding properties.',
+      '/javascript\s*:/i' => 'CSS must not contain javascript: URIs.',
+      '/vbscript\s*:/i' => 'CSS must not contain vbscript: URIs.',
+      '/\b(?:url|(?:-[a-z]+-)?image-set)\s*\(/i' => 'CSS must not contain url() or image-set() references.',
+    ];
+
+    foreach ($checks as $pattern => $error) {
+      $rawMatch = preg_match($pattern, $lower);
+      if ($rawMatch === FALSE || preg_last_error() !== PREG_NO_ERROR) {
+        return $error;
+      }
+      $strippedMatch = preg_match($pattern, $normalized);
+      if ($strippedMatch === FALSE || preg_last_error() !== PREG_NO_ERROR) {
+        return $error;
+      }
+      if ($rawMatch === 1 || $strippedMatch === 1) {
+        return $error;
+      }
     }
 
     return NULL;
   }
 
   /**
+   * Checks whether the current user can edit free-text custom CSS.
+   */
+  private function canEditCustomCss(): bool {
+    if ($this->currentUserCanManageWorkspaceBlock()) {
+      return TRUE;
+    }
+    return $this->featureScopeResolver->allowsEnterpriseFeatures();
+  }
+
+  /**
    * Checks whether the current user can change the platform block state.
    */
   private function currentUserCanManageWorkspaceBlock(): bool {
+    $roles = $this->currentUser->getRoles();
     return (int) $this->currentUser->id() === 1
-      || in_array('administrator', $this->currentUser->getRoles(), TRUE);
+      || (is_array($roles) && in_array('administrator', $roles, TRUE));
   }
 
   /**

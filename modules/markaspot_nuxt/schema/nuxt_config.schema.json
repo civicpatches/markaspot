@@ -80,21 +80,105 @@
         "fonts": {
           "type": "object",
           "title": "Typography",
-          "description": "Font families for headings and body text",
+          "description": "Structured WOFF2 font configuration managed via the dashboard or Drush",
           "properties": {
             "heading": {
-              "type": "string",
+              "type": "object",
               "title": "Heading Font",
-              "description": "Font for headings (h1-h6)",
-              "maxLength": 100,
-              "examples": ["Inter", "Roboto", "Open Sans", "Montserrat"]
+              "properties": {
+                "family": {
+                  "type": "string",
+                  "title": "Font Family",
+                  "pattern": "^[A-Za-z0-9 ]{1,64}$",
+                  "maxLength": 64
+                },
+                "faces": {
+                  "type": "array",
+                  "title": "Font Faces",
+                  "maxItems": 4,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "hash": {
+                        "type": "string",
+                        "title": "SHA-256 Hash",
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      "fid": {
+                        "type": "integer",
+                        "title": "File ID",
+                        "minimum": 1
+                      },
+                      "weight": {
+                        "type": "integer",
+                        "title": "Font Weight",
+                        "enum": [100, 200, 300, 400, 500, 600, 700, 800, 900]
+                      },
+                      "style": {
+                        "type": "string",
+                        "title": "Font Style",
+                        "enum": ["normal", "italic"]
+                      },
+                      "size": {
+                        "type": "integer",
+                        "title": "File Size (Bytes)",
+                        "minimum": 48,
+                        "maximum": 524288
+                      }
+                    },
+                    "required": ["hash", "fid", "weight", "style", "size"]
+                  }
+                }
+              }
             },
             "body": {
-              "type": "string",
+              "type": "object",
               "title": "Body Font",
-              "description": "Font for body text",
-              "maxLength": 100,
-              "examples": ["Inter", "Roboto", "Open Sans", "Source Sans Pro"]
+              "properties": {
+                "family": {
+                  "type": "string",
+                  "title": "Font Family",
+                  "pattern": "^[A-Za-z0-9 ]{1,64}$",
+                  "maxLength": 64
+                },
+                "faces": {
+                  "type": "array",
+                  "title": "Font Faces",
+                  "maxItems": 4,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "hash": {
+                        "type": "string",
+                        "title": "SHA-256 Hash",
+                        "pattern": "^[0-9a-f]{64}$"
+                      },
+                      "fid": {
+                        "type": "integer",
+                        "title": "File ID",
+                        "minimum": 1
+                      },
+                      "weight": {
+                        "type": "integer",
+                        "title": "Font Weight",
+                        "enum": [100, 200, 300, 400, 500, 600, 700, 800, 900]
+                      },
+                      "style": {
+                        "type": "string",
+                        "title": "Font Style",
+                        "enum": ["normal", "italic"]
+                      },
+                      "size": {
+                        "type": "integer",
+                        "title": "File Size (Bytes)",
+                        "minimum": 48,
+                        "maximum": 524288
+                      }
+                    },
+                    "required": ["hash", "fid", "weight", "style", "size"]
+                  }
+                }
+              }
             }
           }
         },

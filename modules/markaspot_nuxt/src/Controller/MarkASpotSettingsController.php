@@ -20,10 +20,10 @@ use Drupal\markaspot_nuxt\Image\LogoDimensionResolver;
 use Drupal\markaspot_nuxt\Service\CitizenWordingResolver;
 use Drupal\markaspot_nuxt\Service\EnterpriseFeatureGate;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Drupal\markaspot_nuxt\Service\JurisdictionFontService;
 use Drupal\service_request\Access\InternalServiceRequestCreatePolicy;
 use Drupal\service_request\OrganisationNotificationPolicy;
 use Symfony\Component\HttpFoundation\Request;
-use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Language\LanguageManagerInterface;
@@ -126,6 +126,8 @@ class MarkASpotSettingsController extends ControllerBase {
    * @param \Drupal\Core\Extension\ProfileExtensionList $profileExtensionList
    *   The profile extension list. Reserved for the server-only version
    *   contract; the public settings response carries no profile version.
+   * @param \Drupal\markaspot_nuxt\Service\JurisdictionFontService|null $jurisdictionFontService
+   *   The jurisdiction font service (optional for minimal unit tests).
    */
   public function __construct(
     EntityTypeManagerInterface $entity_type_manager,
@@ -139,6 +141,7 @@ class MarkASpotSettingsController extends ControllerBase {
     LanguageManagerInterface $language_manager,
     LogoDimensionResolver $logo_dimension_resolver,
     protected ProfileExtensionList $profileExtensionList,
+    protected ?JurisdictionFontService $jurisdictionFontService = NULL,
   ) {
     $this->entityTypeManager = $entity_type_manager;
     $this->configFactory = $config_factory;
@@ -168,6 +171,9 @@ class MarkASpotSettingsController extends ControllerBase {
       $container->get('language_manager'),
       $container->get('markaspot_nuxt.logo_dimension_resolver'),
       $container->get('extension.list.profile'),
+      $container->has('markaspot_nuxt.jurisdiction_font_service')
+        ? $container->get('markaspot_nuxt.jurisdiction_font_service')
+        : NULL,
     );
   }
 
@@ -260,8 +266,7 @@ class MarkASpotSettingsController extends ControllerBase {
 
     if ($jurisdiction_param) {
       // Accept both slugs and numeric IDs for backwards compatibility
-      // (embed URLs, ENV vars). Uses the same resolver as getFontsCss()
-      // and getOrganisations().
+      // (embed URLs, ENV vars). Uses the same resolver as getOrganisations().
       $resolved_id = $this->resolveJurisdictionId($jurisdiction_param, $jur_type);
       if ($resolved_id !== NULL) {
         $group = $this->entityTypeManager->getStorage('group')->load($resolved_id);
@@ -768,32 +773,19 @@ class MarkASpotSettingsController extends ControllerBase {
         }
       }
 
-      // Add font URLs from file fields (relative paths for frontend proxy).
-      $fonts = [];
-      if ($group->hasField('field_font_heading') && !$group->get('field_font_heading')->isEmpty()) {
-        $file = $group->get('field_font_heading')->entity;
-        if ($file) {
-          $fonts['headingUrl'] = $getRelativePath($file);
-          // Add cache dependency on file entity.
-          $cache_metadata->addCacheableDependency($file);
-        }
+      // Replace any legacy or raw theme.fonts value with verified structured
+      // WOFF2 metadata (or omit when unconfigured).
+      if (is_array($settings['theme'] ?? NULL)) {
+        unset($settings['theme']['fonts']);
       }
-      if ($group->hasField('field_font_body') && !$group->get('field_font_body')->isEmpty()) {
-        $file = $group->get('field_font_body')->entity;
-        if ($file) {
-          $fonts['bodyUrl'] = $getRelativePath($file);
-          // Add cache dependency on file entity.
-          $cache_metadata->addCacheableDependency($file);
+      if ($this->jurisdictionFontService !== NULL) {
+        $public_fonts = $this->jurisdictionFontService->buildPublicThemeFonts($group, $cache_metadata);
+        if ($public_fonts !== NULL) {
+          if (!isset($settings['theme']) || !is_array($settings['theme'])) {
+            $settings['theme'] = [];
+          }
+          $settings['theme']['fonts'] = $public_fonts;
         }
-      }
-      if (!empty($fonts)) {
-        if (!isset($settings['theme'])) {
-          $settings['theme'] = [];
-        }
-        if (!isset($settings['theme']['fonts'])) {
-          $settings['theme']['fonts'] = [];
-        }
-        $settings['theme']['fonts'] = array_merge($settings['theme']['fonts'], $fonts);
       }
 
       // Add operator data for legal pages (Impressum, Privacy).
@@ -2262,102 +2254,6 @@ class MarkASpotSettingsController extends ControllerBase {
     }
 
     $settings['features']['forms'] = array_replace($legacy_forms, $feature_forms);
-  }
-
-  /**
-   * Returns custom font CSS for a jurisdiction as text/css.
-   *
-   * Combines @font-face declarations (from field_custom_css) with
-   * CSS custom properties (--font-heading, --font-body) derived from
-   * the jurisdiction's font configuration. Designed to be loaded as a
-   * <link rel="stylesheet"> from the Nuxt SSR plugin, which makes it
-   * immune to client-side JS hydration overwriting inline style tags.
-   *
-   * @param \Symfony\Component\HttpFoundation\Request $request
-   *   The HTTP request, may contain 'jurisdiction' query parameter.
-   *
-   * @return \Symfony\Component\HttpFoundation\Response
-   *   CSS response with @font-face and custom property declarations.
-   */
-  public function getFontsCss(Request $request): Response {
-    $open311_config = $this->configFactory->get('markaspot_open311.settings');
-    $jur_type = $open311_config->get('jurisdiction_group_type') ?? 'jur';
-    $jurisdiction_param = $request->query->get('jurisdiction');
-    $group = NULL;
-
-    $resolved_id = $this->resolveJurisdictionId($jurisdiction_param, $jur_type);
-    if ($resolved_id !== NULL) {
-      $loaded_group = $this->entityTypeManager->getStorage('group')->load($resolved_id);
-      if ($this->isJurisdictionGroup($loaded_group) && $loaded_group->isPublished()) {
-        $group = $loaded_group;
-      }
-    }
-
-    if ($group === NULL) {
-      $group_ids = $this->entityTypeManager->getStorage('group')
-        ->getQuery()
-        ->accessCheck(FALSE)
-        ->condition('type', $jur_type)
-        ->condition('status', 1)
-        ->sort('id', 'ASC')
-        ->range(0, 1)
-        ->execute();
-      if (!empty($group_ids)) {
-        $group = $this->entityTypeManager->getStorage('group')->load(reset($group_ids));
-      }
-    }
-
-    $css_parts = [];
-
-    if ($group) {
-      // Read field_nuxt_config JSON for theme.customCss and theme.fonts.
-      $nuxt_config = [];
-      if ($group->hasField('field_nuxt_config') && !$group->get('field_nuxt_config')->isEmpty()) {
-        $nuxt_config = json_decode($group->get('field_nuxt_config')->value ?? '{}', TRUE) ?: [];
-      }
-
-      // 1. @font-face declarations.
-      //    Primary: theme.customCss inside field_nuxt_config.
-      //    Secondary: field_custom_css standalone field.
-      $custom_css = trim($nuxt_config['theme']['customCss'] ?? '');
-      if (!$custom_css && $group->hasField('field_custom_css') && !$group->get('field_custom_css')->isEmpty()) {
-        $custom_css = trim($group->get('field_custom_css')->value ?? '');
-      }
-      if ($custom_css) {
-        $css_parts[] = $custom_css;
-      }
-
-      // 2. CSS custom properties from theme.fonts.
-      $fonts = $nuxt_config['theme']['fonts'] ?? [];
-      $font_vars = [];
-
-      if (!empty($fonts['heading'])) {
-        // Sanitize: allow only font-name safe characters.
-        $heading = preg_replace('/[^a-zA-Z0-9\s\-\'",]/', '', (string) $fonts['heading']);
-        if ($heading) {
-          $font_vars[] = "  --font-heading: \"{$heading}\", system-ui, sans-serif;";
-        }
-      }
-      if (!empty($fonts['body'])) {
-        $body = preg_replace('/[^a-zA-Z0-9\s\-\'",]/', '', (string) $fonts['body']);
-        if ($body) {
-          $font_vars[] = "  --font-body: \"{$body}\", system-ui, sans-serif;";
-        }
-      }
-
-      if ($font_vars) {
-        $css_parts[] = "html:root {\n" . implode("\n", $font_vars) . "\n}";
-      }
-    }
-
-    $css = implode("\n\n", $css_parts);
-
-    return new Response($css, 200, [
-      'Content-Type' => 'text/css; charset=UTF-8',
-      'Cache-Control' => 'public, max-age=86400',
-      'Access-Control-Allow-Origin' => '*',
-      'Vary' => 'Accept-Encoding',
-    ]);
   }
 
 }

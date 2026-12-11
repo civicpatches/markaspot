@@ -322,6 +322,17 @@ function markaspot_nuxt_group_update(GroupInterface $group): void {
 }
 
 /**
+ * Implements hook_ENTITY_TYPE_delete() for group entities.
+ */
+function markaspot_nuxt_group_delete(GroupInterface $group): void {
+  $jur_type = \Drupal::config('markaspot_open311.settings')->get('jurisdiction_group_type') ?: 'jur';
+  if (in_array($group->bundle(), ['jur', $jur_type], TRUE)
+    && \Drupal::hasService('markaspot_nuxt.jurisdiction_font_service')) {
+    \Drupal::service('markaspot_nuxt.jurisdiction_font_service')->cleanupGroupFonts($group);
+  }
+}
+
+/**
  * Implements hook_ENTITY_TYPE_presave() for user_role entities.
  *
  * On the shared self-service platform the edit history of a report belongs

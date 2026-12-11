@@ -53,19 +53,18 @@
       },
       "fonts": {
         "ui:options": {
-          "title": "Typography"
+          "title": "Typography",
+          "description": "Structured WOFF2 fonts managed via the dashboard or Drush"
         },
         "properties": {
           "heading": {
             "ui:options": {
-              "widget": "textfield",
-              "placeholder": "e.g. Inter, Roboto"
+              "title": "Heading Font"
             }
           },
           "body": {
             "ui:options": {
-              "widget": "textfield",
-              "placeholder": "e.g. Inter, Open Sans"
+              "title": "Body Font"
             }
           }
         }

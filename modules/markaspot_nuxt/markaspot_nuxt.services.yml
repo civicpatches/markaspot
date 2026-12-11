@@ -112,3 +112,12 @@ services:
   markaspot_nuxt.staff_capability:
     class: Drupal\markaspot_nuxt\Service\StaffCapability
     arguments: ['@config.factory', '@entity_type.manager']
+  markaspot_nuxt.jurisdiction_font_service:
+    class: Drupal\markaspot_nuxt\Service\JurisdictionFontService
+    arguments:
+      - '@entity_type.manager'
+      - '@stream_wrapper_manager'
+      - '@file_system'
+      - '@file.repository'
+      - '@file.usage'
+      - '@logger.channel.markaspot_nuxt'

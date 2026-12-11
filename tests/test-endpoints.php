@@ -336,12 +336,10 @@ else {
     }
   }
 
-  // GET /api/fonts.css.
+  // Legacy /api/fonts.css endpoint must be removed (404).
   $http = \Drupal::httpClient();
   $r = $http->get("$base/api/fonts.css", ['http_errors' => FALSE]);
-  $ct = $r->getHeader('Content-Type')[0] ?? '';
-  assert_equal(200, $r->getStatusCode(), 'GET /api/fonts.css returns 200');
-  assert_true(str_contains($ct, 'text/css'), "fonts.css Content-Type is text/css (got: $ct)");
+  assert_equal(404, $r->getStatusCode(), 'GET /api/fonts.css returns 404 (removed)');
 
   // GET /api/vote-sum/{uuid}.
   if ($sample_uuid) {
@@ -764,14 +762,6 @@ if ($module_handler->moduleExists('markaspot_emergency')) {
   $r = $http->get("$base/api/emergency-mode/status$emergency_suffix", ['http_errors' => FALSE]);
   $cc = $r->getHeader('Cache-Control')[0] ?? '';
   assert_true(str_contains($cc, 'no-cache') || str_contains($cc, 'no-store'), "Emergency status: Cache-Control contains no-cache (got: $cc)");
-}
-
-// Fonts CSS should have public cache.
-if ($module_handler->moduleExists('markaspot_nuxt')) {
-  $http = \Drupal::httpClient();
-  $r = $http->get("$base/api/fonts.css", ['http_errors' => FALSE]);
-  $cc = $r->getHeader('Cache-Control')[0] ?? '';
-  assert_true(str_contains($cc, 'public') || str_contains($cc, 'max-age'), "fonts.css: has cache headers (got: $cc)");
 }
 
 // ===========================================================================

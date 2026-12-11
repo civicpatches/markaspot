@@ -70,13 +70,16 @@ markaspot_nuxt.field_options:
   requirements:
     _permission: 'access content'
 
-markaspot_nuxt.fonts_css:
-  path: '/api/fonts.css'
+markaspot_nuxt.jurisdiction_font:
+  path: '/api/jurisdictions/{jurisdiction}/fonts/{font}'
   defaults:
-    _controller: '\Drupal\markaspot_nuxt\Controller\MarkASpotSettingsController::getFontsCss'
-    _title: 'Custom Fonts CSS'
+    _controller: '\Drupal\markaspot_nuxt\Controller\JurisdictionFontController::serve'
+    _title: 'Jurisdiction Font'
+  methods: [GET]
   requirements:
     _access: 'TRUE'
+    jurisdiction: '[a-z0-9_-]{1,64}'
+    font: '[0-9a-f]{64}\.woff2'
 
 markaspot_nuxt.jurisdictions:
   path: '/api/jurisdictions'
@@ -234,6 +237,74 @@ markaspot_nuxt.tenant_settings_branding_patch:
     _custom_access: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::accessCheck'
     _csrf_request_header_token: 'TRUE'
     jurisdiction_id: '[a-z0-9_-]+'
+  options:
+    _format: 'json'
+
+markaspot_nuxt.tenant_settings_fonts_get:
+  path: '/api/tenant-settings/{jurisdiction_id}/fonts'
+  defaults:
+    _controller: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::getFonts'
+    _title: 'Get Tenant Font Settings'
+  methods: [GET]
+  requirements:
+    _custom_access: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::accessCheck'
+    jurisdiction_id: '[a-z0-9_-]+'
+  options:
+    _format: 'json'
+
+markaspot_nuxt.tenant_settings_fonts_upload:
+  path: '/api/tenant-settings/{jurisdiction_id}/fonts'
+  defaults:
+    _controller: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::uploadFont'
+    _title: 'Upload Tenant Font Face'
+  methods: [POST]
+  requirements:
+    _custom_access: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::accessCheck'
+    _csrf_request_header_token: 'TRUE'
+    jurisdiction_id: '[a-z0-9_-]+'
+  options:
+    _format: 'json'
+
+markaspot_nuxt.tenant_settings_fonts_family_patch:
+  path: '/api/tenant-settings/{jurisdiction_id}/fonts'
+  defaults:
+    _controller: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::updateFontFamily'
+    _title: 'Update Tenant Font Family'
+  methods: [PATCH]
+  requirements:
+    _custom_access: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::accessCheck'
+    _csrf_request_header_token: 'TRUE'
+    jurisdiction_id: '[a-z0-9_-]+'
+  options:
+    _format: 'json'
+
+markaspot_nuxt.tenant_settings_fonts_face_delete:
+  path: '/api/tenant-settings/{jurisdiction_id}/fonts/{slot}/{weight}/{style}'
+  defaults:
+    _controller: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::deleteFontFace'
+    _title: 'Delete Tenant Font Face'
+  methods: [DELETE]
+  requirements:
+    _custom_access: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::accessCheck'
+    _csrf_request_header_token: 'TRUE'
+    jurisdiction_id: '[a-z0-9_-]+'
+    slot: 'heading|body'
+    weight: '100|200|300|400|500|600|700|800|900'
+    style: 'normal|italic'
+  options:
+    _format: 'json'
+
+markaspot_nuxt.tenant_settings_fonts_slot_delete:
+  path: '/api/tenant-settings/{jurisdiction_id}/fonts/{slot}'
+  defaults:
+    _controller: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::deleteFontSlot'
+    _title: 'Delete Tenant Font Slot'
+  methods: [DELETE]
+  requirements:
+    _custom_access: '\Drupal\markaspot_nuxt\Controller\TenantSettingsController::accessCheck'
+    _csrf_request_header_token: 'TRUE'
+    jurisdiction_id: '[a-z0-9_-]+'
+    slot: 'heading|body'
   options:
     _format: 'json'
 

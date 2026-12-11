@@ -31,6 +31,7 @@ use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_nuxt\Controller\TenantSettingsController;
 use Drupal\Core\Extension\ModuleHandlerInterface;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
+use Drupal\markaspot_nuxt\Service\JurisdictionFontService;
 use Drupal\markaspot_nuxt\Service\ReviewBeforePublish;
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\KeyValueStore\KeyValueMemoryFactory;
@@ -40,6 +41,8 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 require_once dirname(__DIR__, 4) . '/markaspot_group/src/Trait/JurisdictionIdResolverTrait.php';
+require_once dirname(__DIR__, 3) . '/src/Exception/FontStorageUnavailableException.php';
+require_once dirname(__DIR__, 3) . '/src/Service/JurisdictionFontService.php';
 require_once dirname(__DIR__, 3) . '/src/Controller/TenantSettingsController.php';
 require_once dirname(__DIR__, 3) . '/src/Service/FeatureScopeResolver.php';
 
@@ -5278,6 +5281,274 @@ class TenantSettingsControllerTest extends UnitTestCase {
         ['<!DOCTYPE', '<?xml'],
       ],
     ];
+  }
+
+  /**
+   * Tests validateCustomCss() rejects CSS injection and obfuscation vectors.
+   *
+   * @covers ::validateCustomCss
+   *
+   * @dataProvider customCssVectorProvider
+   */
+  public function testValidateCustomCssVectors(string $css, bool $expectedValid): void {
+    $method = new \ReflectionMethod($this->controller, 'validateCustomCss');
+    $result = $method->invoke($this->controller, $css);
+
+    if ($expectedValid) {
+      $this->assertNull($result, "Expected valid CSS to pass, got error: $result");
+    }
+    else {
+      $this->assertNotNull($result, 'Expected dangerous CSS to be rejected.');
+    }
+  }
+
+  /**
+   * Provides custom CSS payloads for attack-vector and boundary testing.
+   */
+  public static function customCssVectorProvider(): array {
+    return [
+      'empty string allowed' => ['', TRUE],
+      'whitespace only allowed' => ["  \n\t\r  ", TRUE],
+      'safe rules with closed comment' => ["/* brand */\n.header { color: #111827; }", TRUE],
+      'exact 16384 byte boundary' => [str_repeat('a', 16384), TRUE],
+      'exceeds 16384 byte limit' => [str_repeat('a', 16385), FALSE],
+      'nul byte' => [".a { color: red; }\x00", FALSE],
+      'bell control char' => [".a { color: red; }\x07", FALSE],
+      'escape control char' => [".a { color: red; }\x1B", FALSE],
+      'backslash escape import' => ['@\69mport "evil.css";', FALSE],
+      'backslash escape url' => ['body { background: u\72l(evil.png); }', FALSE],
+      'closing style tag' => ['</style><script>alert(1)</script>', FALSE],
+      'case-insensitive closing style tag' => ['</STYLE >', FALSE],
+      'bare angle bracket' => ['.a > .b { color: red; }', FALSE],
+      'unclosed comment' => ['.a { color: red; } /* unclosed', FALSE],
+      'comment obfuscated import' => ['@/*bypass*/import "evil.css";', FALSE],
+      'comment obfuscated url' => ['body { background: url/**/(evil.png); }', FALSE],
+      '@charset directive' => ['@charset "utf-8";', FALSE],
+      'behavior property' => ['.a { behavior: url(xss.htc); }', FALSE],
+      '-moz-binding property' => ['.a { -moz-binding: none; }', FALSE],
+      'vbscript uri' => ['.a { background: vbscript:msgbox(1); }', FALSE],
+      'relative url rejected' => ['@font-face { src: url(/api/fonts/x.woff2); }', FALSE],
+      'data url rejected' => ['.a { background: url(data:image/png;base64,AAAA); }', FALSE],
+      'image-set rejected' => ['.a { background-image: image-set("a.png" 1x); }', FALSE],
+      'webkit-image-set rejected' => ['.a { background-image: -webkit-image-set("a.png" 1x); }', FALSE],
+    ];
+  }
+
+  /**
+   * Tests self-service tenant admin is blocked from editing custom_css.
+   *
+   * @covers ::getBrandingSettings
+   * @covers ::updateBrandingSettings
+   * @covers ::canEditCustomCss
+   */
+  public function testSelfServiceBlocksCustomCssButAllowsThemeAndAdmins(): void {
+    new Settings(['markaspot_operating_mode' => 'saas']);
+
+    $storedNuxtConfig = json_encode(['theme' => ['primary' => 'blue']]);
+    $storedCss = '.existing { color: red; }';
+
+    $group = $this->createMock(GroupInterface::class);
+    $group->method('id')->willReturn('14');
+    $group->method('bundle')->willReturn('jur');
+    $group->method('isPublished')->willReturn(TRUE);
+    $group->method('isDefaultTranslation')->willReturn(TRUE);
+    $group->method('hasField')->willReturnCallback(
+      static fn(string $name): bool => in_array($name, ['field_nuxt_config', 'field_custom_css'], TRUE)
+    );
+    $group->method('get')->willReturnCallback(static function (string $name) use (&$storedNuxtConfig, &$storedCss) {
+      $value = $name === 'field_nuxt_config' ? $storedNuxtConfig : $storedCss;
+      return new class ($value) {
+
+        /**
+         * The field value.
+         */
+        public string $value;
+
+        /**
+         * Constructs a field item stub.
+         */
+        public function __construct(string $value) {
+          $this->value = $value;
+        }
+
+        /**
+         * Returns whether the field is empty.
+         */
+        public function isEmpty(): bool {
+          return $this->value === '';
+        }
+
+      };
+    });
+    $group->method('set')->willReturnCallback(function (string $name, string $value) use (&$storedNuxtConfig, &$storedCss, $group) {
+      if ($name === 'field_nuxt_config') {
+        $storedNuxtConfig = $value;
+      }
+      elseif ($name === 'field_custom_css') {
+        $storedCss = $value;
+      }
+      return $group;
+    });
+    $group->method('save');
+    $this->groupStorage->method('load')->with(14)->willReturn($group);
+
+    // 1. Non-admin tenant_admin on SaaS sees custom_css_editable = false.
+    $tenantUser = $this->createMock(AccountInterface::class);
+    $tenantUser->method('id')->willReturn('7');
+    $tenantUser->method('getRoles')->willReturn(['authenticated', 'tenant_admin']);
+    $tenantUser->method('getDisplayName')->willReturn('tenant_user');
+    $controller = $this->buildControllerWithUser($tenantUser, FALSE);
+
+    $getResponse = $controller->getBrandingSettings(Request::create('/api/tenant-settings/14/branding', 'GET'), '14');
+    $this->assertSame(200, $getResponse->getStatusCode());
+    $getData = json_decode($getResponse->getContent(), TRUE);
+    $this->assertFalse($getData['custom_css_editable']);
+
+    // 2. PATCH with custom_css returns 403 even if theme is also supplied.
+    $patchCssRequest = Request::create(
+      '/api/tenant-settings/14/branding',
+      'PATCH',
+      [],
+      [],
+      [],
+      ['CONTENT_TYPE' => 'application/json'],
+      json_encode(['theme' => ['primary' => 'cyan'], 'custom_css' => '.new { color: green; }'])
+    );
+    $patchCssResponse = $controller->updateBrandingSettings($patchCssRequest, '14');
+    $this->assertSame(403, $patchCssResponse->getStatusCode());
+    $this->assertSame('.existing { color: red; }', $storedCss);
+
+    // 3. PATCH with theme alone succeeds (200).
+    $patchThemeRequest = Request::create(
+      '/api/tenant-settings/14/branding',
+      'PATCH',
+      [],
+      [],
+      [],
+      ['CONTENT_TYPE' => 'application/json'],
+      json_encode(['theme' => ['primary' => 'cyan']])
+    );
+    $patchThemeResponse = $controller->updateBrandingSettings($patchThemeRequest, '14');
+    $this->assertSame(200, $patchThemeResponse->getStatusCode());
+
+    // 4. PATCH with legacy fonts-only payload is rejected (400).
+    $patchFontsRequest = Request::create(
+      '/api/tenant-settings/14/branding',
+      'PATCH',
+      [],
+      [],
+      [],
+      ['CONTENT_TYPE' => 'application/json'],
+      json_encode(['fonts' => ['heading' => 'Inter']])
+    );
+    $patchFontsResponse = $controller->updateBrandingSettings($patchFontsRequest, '14');
+    $this->assertSame(400, $patchFontsResponse->getStatusCode());
+
+    // 5. Platform administrator can edit custom_css even on SaaS.
+    $adminUser = $this->createMock(AccountInterface::class);
+    $adminUser->method('id')->willReturn('1');
+    $adminUser->method('getRoles')->willReturn(['authenticated']);
+    $adminUser->method('getDisplayName')->willReturn('admin_user');
+    $adminController = $this->buildControllerWithUser($adminUser, FALSE);
+
+    $adminGetResponse = $adminController->getBrandingSettings(Request::create('/api/tenant-settings/14/branding', 'GET'), '14');
+    $adminGetData = json_decode($adminGetResponse->getContent(), TRUE);
+    $this->assertTrue($adminGetData['custom_css_editable']);
+
+    $adminPatchRequest = Request::create(
+      '/api/tenant-settings/14/branding',
+      'PATCH',
+      [],
+      [],
+      [],
+      ['CONTENT_TYPE' => 'application/json'],
+      json_encode(['custom_css' => '.admin { color: navy; }'])
+    );
+    $adminPatchResponse = $adminController->updateBrandingSettings($adminPatchRequest, '14');
+    $this->assertSame(200, $adminPatchResponse->getStatusCode());
+    $this->assertSame('.admin { color: navy; }', $storedCss);
+  }
+
+  /**
+   * Tests enterprise showcase allows tenant_admin to edit custom_css on SaaS.
+   *
+   * @covers ::getBrandingSettings
+   * @covers ::updateBrandingSettings
+   * @covers ::canEditCustomCss
+   */
+  public function testEnterpriseShowcaseAllowsCustomCssOnSaas(): void {
+    new Settings(['markaspot_operating_mode' => 'saas']);
+
+    $tenantUser = $this->createMock(AccountInterface::class);
+    $tenantUser->method('id')->willReturn('7');
+    $tenantUser->method('getRoles')->willReturn(['authenticated', 'tenant_admin']);
+    $tenantUser->method('getDisplayName')->willReturn('tenant_user');
+
+    $controller = $this->buildControllerWithUser($tenantUser, TRUE);
+    $group = $this->createMockGroup(['field_nuxt_config' => '{}', 'field_custom_css' => '']);
+    $this->groupStorage->method('load')->with(14)->willReturn($group);
+
+    $getResponse = $controller->getBrandingSettings(Request::create('/api/tenant-settings/14/branding', 'GET'), '14');
+    $getData = json_decode($getResponse->getContent(), TRUE);
+    $this->assertTrue($getData['custom_css_editable']);
+  }
+
+  /**
+   * Tests font management endpoints fail closed with 503 when service is NULL.
+   *
+   * @covers ::getFonts
+   * @covers ::uploadFont
+   * @covers ::updateFontFamily
+   * @covers ::deleteFontFace
+   * @covers ::deleteFontSlot
+   */
+  public function testFontEndpointsFailClosedWhenServiceMissing(): void {
+    $this->assertSame(503, $this->controller->getFonts(Request::create('/api/tenant-settings/14/fonts', 'GET'), '14')->getStatusCode());
+    $this->assertSame(503, $this->controller->uploadFont(Request::create('/api/tenant-settings/14/fonts', 'POST'), '14')->getStatusCode());
+    $this->assertSame(503, $this->controller->updateFontFamily(Request::create('/api/tenant-settings/14/fonts', 'PATCH'), '14')->getStatusCode());
+    $this->assertSame(503, $this->controller->deleteFontFace(Request::create('/api/tenant-settings/14/fonts/heading/400/normal', 'DELETE'), '14', 'heading', '400', 'normal')->getStatusCode());
+    $this->assertSame(503, $this->controller->deleteFontSlot(Request::create('/api/tenant-settings/14/fonts/heading', 'DELETE'), '14', 'heading')->getStatusCode());
+  }
+
+  /**
+   * Builds a controller with custom user and enterprise showcase setting.
+   */
+  private function buildControllerWithUser(AccountInterface $user, bool $enterpriseShowcase): TenantSettingsController {
+    $nuxtConfig = $this->createMock(ImmutableConfig::class);
+    $nuxtConfig->method('get')
+      ->willReturnCallback(static fn(string $key) => $key === 'enterprise_showcase' && $enterpriseShowcase ? 'enabled' : NULL);
+    $configFactory = $this->createMock(ConfigFactoryInterface::class);
+    $configFactory->method('get')->willReturn($nuxtConfig);
+
+    $scopeResolver = new FeatureScopeResolver(
+      $this->entityTypeManager,
+      $configFactory,
+      $this->hierarchyResolver,
+      $this->moduleHandler,
+    );
+    $fontService = new JurisdictionFontService(
+      $this->entityTypeManager,
+      $this->streamWrapperManager,
+      $this->fileSystem,
+      $this->fileRepository,
+      $this->fileUsage,
+      $this->createMock(LoggerInterface::class),
+    );
+
+    return new TenantSettingsController(
+      $this->entityTypeManager,
+      $this->streamWrapperManager,
+      $this->fileSystem,
+      $this->fileRepository,
+      $this->fileUsage,
+      $user,
+      $this->hierarchyResolver,
+      $scopeResolver,
+      new EmailValidator(),
+      NULL,
+      NULL,
+      $fontService,
+    );
   }
 
 }

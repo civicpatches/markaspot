@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_fastmap\Kernel;
 
+use Drupal\Core\DependencyInjection\ContainerBuilder;
+use Drupal\Core\StreamWrapper\PrivateStream;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\file\FileInterface;
@@ -12,6 +14,7 @@ use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\markaspot_fastmap\Service\DemoStaffAccount;
 use Drupal\markaspot_fastmap\Service\WorkspaceProvisioningServiceInterface;
 use Drupal\markaspot_nuxt\Controller\TenantSettingsController;
 use Drupal\node\Entity\NodeType;
@@ -89,8 +92,24 @@ final class BrandingAssetLifecycleKernelTest extends KernelTestBase {
   /**
    * {@inheritdoc}
    */
+  public function register(ContainerBuilder $container): void {
+    parent::register($container);
+    $this->setSetting('file_private_path', $this->siteDirectory . '/private');
+    $container->register('stream_wrapper.private', PrivateStream::class)
+      ->addTag('stream_wrapper', ['scheme' => 'private']);
+  }
+
+  /**
+   * {@inheritdoc}
+   */
   protected function setUp(): void {
     parent::setUp();
+
+    $this->setSetting('file_private_path', $this->siteDirectory . '/private');
+    if (!is_dir($this->siteDirectory . '/private')) {
+      mkdir($this->siteDirectory . '/private', 0777, TRUE);
+    }
+    $this->container->get('stream_wrapper_manager')->register();
 
     $this->installEntitySchema('user');
     $this->installEntitySchema('node');
@@ -286,6 +305,74 @@ final class BrandingAssetLifecycleKernelTest extends KernelTestBase {
     $this->assertNull($file, 'The generated signet must not survive its workspace.');
     $this->assertGroupFileUsage($fid, $group, 0);
     $this->assertFileDoesNotExist($path, 'The signet bytes must be gone from disk.');
+  }
+
+  /**
+   * Tears down a workspace with uploaded WOFF2 fonts and verifies zero orphans.
+   */
+  public function testWorkspaceTeardownRemovesUploadedFonts(): void {
+    $group = $this->provisionWorkspace('teardown-fonts');
+    $gid = (int) $group->id();
+
+    foreach (['GET', 'POST', 'PATCH', 'DELETE'] as $method) {
+      $this->assertTrue(DemoStaffAccount::isDeniedPath("/api/tenant-settings/{$gid}/fonts", $method));
+    }
+    $this->assertTrue(DemoStaffAccount::isDeniedPath("/api/tenant-settings/{$gid}/fonts/heading", 'DELETE'));
+    $this->assertTrue(DemoStaffAccount::isDeniedPath("/api/tenant-settings/{$gid}/fonts/heading/400/normal", 'DELETE'));
+
+    $header = 'wOF2' . pack('N', 0x00010000) . pack('N', 64) . pack('n', 1) . pack('n', 0);
+    $woff2Bytes = $header . str_repeat("\x1A", 64 - strlen($header));
+    $hash = hash('sha256', $woff2Bytes);
+
+    $tmp = tempnam(sys_get_temp_dir(), 'teardown-woff2-');
+    $this->assertIsString($tmp);
+    file_put_contents($tmp, $woff2Bytes);
+    $uploaded = new UploadedFile($tmp, 'brand.woff2', 'font/woff2', NULL, TRUE);
+
+    $uploadRequest = new Request(
+      [],
+      [
+        'slot' => 'heading',
+        'family' => 'Brand Sans',
+        'weight' => '400',
+        'style' => 'normal',
+      ],
+      [],
+      [],
+      ['font' => $uploaded],
+    );
+    $uploadResponse = $this->controller->uploadFont($uploadRequest, (string) $gid);
+    @unlink($tmp);
+    $this->assertSame(200, $uploadResponse->getStatusCode(), (string) $uploadResponse->getContent());
+
+    $group = $this->reloadGroup($group);
+    $config = json_decode((string) $group->get('field_nuxt_config')->value, TRUE);
+    $fontFid = (int) $config['theme']['fonts']['heading']['faces'][0]['fid'];
+    $fontPath = $this->siteDirectory . "/private/jurisdictions/{$gid}/fonts/{$hash}.woff2";
+    $this->assertFileExists($fontPath);
+
+    $this->provisioning->teardownWorkspace($gid);
+
+    $this->container->get('entity_type.manager')->getStorage('group')->resetCache([$gid]);
+    $this->assertNull(Group::load($gid));
+
+    $this->container->get('entity_type.manager')->getStorage('file')->resetCache([$fontFid]);
+    $this->assertNull(
+      $this->container->get('entity_type.manager')->getStorage('file')->load($fontFid),
+      'Uploaded WOFF2 File entity must be deleted on workspace teardown.',
+    );
+    $this->assertFileDoesNotExist($fontPath, 'Uploaded WOFF2 bytes must be gone from private storage.');
+
+    $usageCount = (int) $this->container->get('database')
+      ->select('file_usage', 'fu')
+      ->condition('fid', $fontFid)
+      ->condition('module', 'markaspot_nuxt')
+      ->condition('type', 'group')
+      ->condition('id', (string) $gid)
+      ->countQuery()
+      ->execute()
+      ->fetchField();
+    $this->assertSame(0, $usageCount);
   }
 
   /**
