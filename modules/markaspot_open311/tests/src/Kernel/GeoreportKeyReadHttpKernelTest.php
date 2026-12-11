@@ -43,22 +43,24 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
    * The API key value sent in the request header.
    */
   private const KEY = 'kernel-test-key-0001';
+  private const INTEGRATION_KEY = 'kernel-test-key-0002';
 
   /**
    * {@inheritdoc}
    */
   protected static $modules = [
     'system', 'user', 'field', 'field_permissions', 'file', 'filter', 'text',
-    'node', 'taxonomy', 'serialization', 'rest', 'token',
+    'node', 'taxonomy', 'serialization', 'rest', 'token', 'page_cache', 'dynamic_page_cache',
     'entity', 'flexible_permissions', 'group', 'gnode',
     'services_api_key_auth', 'markaspot_validation', 'markaspot_request_id',
-    'markaspot_group', 'markaspot_nuxt', 'markaspot_open311',
+    'markaspot_group', 'markaspot_nuxt', 'markaspot_open311', 'markaspot_restricted_filter_test',
   ];
 
   /**
    * The account the key maps to.
    */
   private UserInterface $keyAccount;
+  private GroupInterface $jurisdiction;
 
   /**
    * {@inheritdoc}
@@ -134,6 +136,7 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
 
     $jurisdiction = Group::create(['type' => 'jur', 'label' => 'Jurisdiction']);
     $jurisdiction->save();
+    $this->jurisdiction = $jurisdiction;
     $jurisdiction->addMember($this->keyAccount, ['group_roles' => ['jur-member']]);
     // No category: organisation routing on save is not under test here.
     $this->createRequest($jurisdiction, TRUE, 'REQ-PUB-1');
@@ -166,6 +169,53 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
   }
 
   /**
+   * The grant follows the authenticated credential when accounts are shared.
+   */
+  public function testRestrictedFilterUsesAuthenticatedCredential(): void {
+    $this->createRequest($this->jurisdiction, TRUE, 'REQ-TRANSFERRED-1', 1);
+    ApiKey::create([
+      'id' => 'integration',
+      'label' => 'Integration',
+      'key' => self::INTEGRATION_KEY,
+      'user_uuid' => $this->keyAccount->uuid(),
+    ])->save();
+    $this->config('markaspot_open311.restricted_list_filters')
+      ->set('grants.integration', ['field_fixture_status'])
+      ->save();
+    $this->config('services_api_key_auth.settings')
+      ->set('api_key_get_parameter_name', 'fixture_token')
+      ->save();
+    $this->config('system.performance')->set('cache.page.max_age', 300)->save();
+
+    $path = '/georeport/v2/requests.json';
+    $filter = $path . '?field_fixture_status=0';
+    $baseline = ['REQ-PUB-1', 'REQ-TRANSFERRED-1'];
+    $response = $this->get($filter, self::INTEGRATION_KEY);
+    $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
+    $this->assertSame('UNCACHEABLE (no cacheability)', $response->headers->get('X-Drupal-Dynamic-Cache'));
+    $this->assertSame('UNCACHEABLE (request policy)', $response->headers->get('X-Drupal-Cache'));
+    $this->assertSame(['REQ-PUB-1'], $this->requestIds($response));
+    $this->assertSame(['REQ-PUB-1'], $this->requestIds($this->get($filter . '&fixture_token=' . self::INTEGRATION_KEY)));
+    $response = $this->get($filter, self::KEY);
+    $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
+    $this->assertSame('UNCACHEABLE (no cacheability)', $response->headers->get('X-Drupal-Dynamic-Cache'));
+    $this->assertSame('UNCACHEABLE (request policy)', $response->headers->get('X-Drupal-Cache'));
+    $this->assertSame($baseline, $this->requestIds($response));
+    $this->assertSame($baseline, $this->requestIds($this->get($filter . '&fixture_token=' . self::INTEGRATION_KEY, self::KEY)));
+    $this->assertSame(['REQ-PUB-1'], $this->requestIds($this->get($filter . '&fixture_token=' . self::KEY, self::INTEGRATION_KEY)));
+    $this->assertSame($baseline, $this->requestIds($this->get($path . '?field_fixture_status[]=0', self::INTEGRATION_KEY)));
+
+    Role::load('anonymous')
+      ->grantPermission('access content')
+      ->grantPermission('restful get georeport_request_index_resource')
+      ->save();
+    $this->container->get('current_user')->setAccount(new AnonymousUserSession());
+    $this->assertSame($this->requestIds($this->get($path)), $this->requestIds($this->get($filter)));
+    $this->container->get('current_user')->setAccount($this->keyAccount);
+    $this->assertSame($this->requestIds($this->get($path)), $this->requestIds($this->get($filter)));
+  }
+
+  /**
    * A key read of a single draft answers like an unknown request ID.
    */
   public function testKeyReadSingleRequestReturnsPublishedOnly(): void {
@@ -189,7 +239,7 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
    * Sends a GET request through the HTTP kernel.
    */
   private function get(string $path, ?string $key = NULL): Response {
-    if ($key !== NULL) {
+    if ($key !== NULL || str_contains($path, 'fixture_token=')) {
       // The key alone must authenticate; no session account carries over.
       $this->container->get('current_user')->setAccount(new AnonymousUserSession());
     }
@@ -228,6 +278,16 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
   private function createRequestFields(): void {
     Vocabulary::create(['vid' => 'service_category', 'name' => 'Category'])->save();
     Vocabulary::create(['vid' => 'service_status', 'name' => 'Status'])->save();
+    FieldStorageConfig::create([
+      'field_name' => 'field_fixture_status',
+      'entity_type' => 'node',
+      'type' => 'integer',
+    ])->save();
+    FieldConfig::create([
+      'field_name' => 'field_fixture_status',
+      'entity_type' => 'node',
+      'bundle' => 'service_request',
+    ])->save();
     $fields = [
       'field_category' => ['taxonomy_term', 'service_category'],
       'field_status' => ['taxonomy_term', 'service_status'],
@@ -268,14 +328,17 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
   /**
    * Creates a service request in a jurisdiction, authored by uid 1.
    */
-  private function createRequest(GroupInterface $jurisdiction, bool $published, string $requestId): void {
+  private function createRequest(GroupInterface $jurisdiction, bool $published, string $requestId, int $fixtureStatus = 0): void {
     $node = Node::create([
       'type' => 'service_request',
+      'field_fixture_status' => $fixtureStatus,
       'title' => $published ? 'Published request' : 'Draft request',
       'uid' => 1,
       'status' => (int) $published,
       'request_id' => $requestId,
       'field_jurisdiction' => $jurisdiction->id(),
+      'created' => 100,
+      'changed' => 100,
     ]);
     $node->save();
     if ($jurisdiction->getRelationshipsByEntity($node, 'group_node:service_request') === []) {
