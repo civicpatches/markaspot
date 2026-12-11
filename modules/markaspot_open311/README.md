@@ -141,6 +141,29 @@ $query = $processor->createNodeQuery($parameters, $user);
 - `hook_markaspot_open311_request_alter(&$request, $node)` - Modify API response
 - `hook_markaspot_open311_create_alter(&$values, $request_data)` - Modify node creation
 
+### Credential-restricted list filters
+
+An integration can tag a service that implements
+`RestrictedListFilterInterface` with `markaspot_open311.restricted_list_filter`.
+The service selects a fixed entity field and normalizes values for its named
+query parameter. GeoReport applies the resulting equality condition to the
+existing collection query, with its normal access restrictions.
+
+Grant a registered parameter to a named API key config entity in
+`markaspot_open311.restricted_list_filters`:
+
+```yaml
+grants:
+  integration_key:
+    - field_integration_status
+```
+
+Grants use the ID of the credential Drupal authenticated. They apply even
+when credentials share an account, and they do not grant field serialization
+or access to additional reports.
+Use a separate API credential for any proxy that attaches its key to public
+requests. A shared key represents the same caller to Drupal.
+
 ## Changelog
 
 See CHANGELOG.md for version history.

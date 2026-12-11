@@ -1,0 +1,5 @@
+services:
+  markaspot_restricted_filter_test.status_filter:
+    class: Drupal\markaspot_restricted_filter_test\TestStatusFilter
+    tags:
+      - { name: markaspot_open311.restricted_list_filter }

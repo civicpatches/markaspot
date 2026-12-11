@@ -20,6 +20,7 @@ use Symfony\Component\Routing\Route;
 use Symfony\Component\Routing\RouteCollection;
 use Symfony\Component\HttpFoundation\RequestStack;
 use Drupal\markaspot_open311\Exception\GeoreportException;
+use Drupal\markaspot_open311\Query\RestrictedListFilters;
 use Drupal\markaspot_open311\Service\GeoreportProcessorService;
 
 /**
@@ -123,6 +124,7 @@ class GeoreportRequestIndexResource extends ResourceBase {
     RequestStack $request_stack,
     EntityTypeManagerInterface $entity_type_manager,
     GeoreportProcessorService $georeport_processor,
+    protected ?RestrictedListFilters $restrictedListFilters = NULL,
   ) {
     parent::__construct($configuration, $plugin_id, $plugin_definition, $serializer_formats, $logger);
     $this->currentUser = $current_user;
@@ -150,7 +152,8 @@ class GeoreportRequestIndexResource extends ResourceBase {
       $container->get('datetime.time'),
       $container->get('request_stack'),
       $container->get('entity_type.manager'),
-      $container->get('markaspot_open311.processor')
+      $container->get('markaspot_open311.processor'),
+      $container->get('markaspot_open311.restricted_list_filters'),
     );
   }
 
@@ -358,6 +361,8 @@ class GeoreportRequestIndexResource extends ResourceBase {
         $query->condition($field, $value, '=');
       }
     }
+
+    $this->restrictedListFilters?->apply($query, $this->currentUser, $parameters);
 
     // Handle bounding box.
     if (isset($parameters['bbox'])) {

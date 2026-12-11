@@ -1,4 +1,15 @@
 services:
+  markaspot_open311.verified_api_key_auth:
+    class: Drupal\markaspot_open311\Authentication\VerifiedApiKeyAuth
+    decorates: services_api_key_auth.authentication.api_key_auth
+    arguments: ['@markaspot_open311.verified_api_key_auth.inner', '@config.factory', '@entity_type.manager']
+
+  markaspot_open311.restricted_list_filters:
+    class: Drupal\markaspot_open311\Query\RestrictedListFilters
+    arguments: ['@config.factory', '@request_stack', '@markaspot_open311.verified_api_key_auth']
+    tags:
+      - { name: service_collector, tag: markaspot_open311.restricted_list_filter, call: addFilter }
+
   markaspot_open311.serializer.encoder.xml:
     class: Drupal\markaspot_open311\Encoder\Open311Encoder
     tags:

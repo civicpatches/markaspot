@@ -1,0 +1,12 @@
+markaspot_open311.restricted_list_filters:
+  type: config_object
+  label: 'Restricted GeoReport list filters'
+  mapping:
+    grants:
+      type: sequence
+      label: 'Filter grants keyed by API credential ID'
+      sequence:
+        type: sequence
+        label: 'Granted filter parameters'
+        sequence:
+          type: string
