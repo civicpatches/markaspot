@@ -683,8 +683,7 @@ class MarkASpotSettingsController extends ControllerBase {
     }
 
     // Add file URLs from group's file fields if available.
-    // Return relative paths. Frontend proxies through /api/images/ or
-    // /api/fonts/.
+    // Return relative paths. Frontend proxies through /api/images/.
     if ($group) {
       // Helper to convert file URI to relative path.
       $getRelativePath = function ($file) {
@@ -762,11 +761,20 @@ class MarkASpotSettingsController extends ControllerBase {
         }
       }
 
-      // Add custom CSS from field_custom_css.
-      if ($group->hasField('field_custom_css') && !$group->get('field_custom_css')->isEmpty()) {
+      // Suppress any raw customCss from field_nuxt_config and emit
+      // field_custom_css only on enterprise/showcase stacks (never on shared
+      // self-service workspaces).
+      if (is_array($settings['theme'] ?? NULL)) {
+        unset($settings['theme']['customCss']);
+      }
+      unset($settings['customCss']);
+      $allows_enterprise_branding = $this->featureScopeResolver->allowsEnterpriseFeatures();
+      if ($allows_enterprise_branding
+        && $group->hasField('field_custom_css')
+        && !$group->get('field_custom_css')->isEmpty()) {
         $custom_css = $group->get('field_custom_css')->value;
         if (!empty(trim($custom_css))) {
-          if (!isset($settings['theme'])) {
+          if (!isset($settings['theme']) || !is_array($settings['theme'])) {
             $settings['theme'] = [];
           }
           $settings['theme']['customCss'] = $custom_css;
@@ -774,11 +782,12 @@ class MarkASpotSettingsController extends ControllerBase {
       }
 
       // Replace any legacy or raw theme.fonts value with verified structured
-      // WOFF2 metadata (or omit when unconfigured).
+      // WOFF2 metadata on enterprise/showcase stacks (or omit when
+      // unconfigured or on shared self-service workspaces).
       if (is_array($settings['theme'] ?? NULL)) {
         unset($settings['theme']['fonts']);
       }
-      if ($this->jurisdictionFontService !== NULL) {
+      if ($allows_enterprise_branding && $this->jurisdictionFontService !== NULL) {
         $public_fonts = $this->jurisdictionFontService->buildPublicThemeFonts($group, $cache_metadata);
         if ($public_fonts !== NULL) {
           if (!isset($settings['theme']) || !is_array($settings['theme'])) {

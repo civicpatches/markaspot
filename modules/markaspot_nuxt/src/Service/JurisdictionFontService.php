@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Drupal\markaspot_nuxt\Service;
 
 use Drupal\Core\Cache\CacheableMetadata;
+use Drupal\Core\Database\Connection;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\File\FileExists;
 use Drupal\Core\File\FileSystemInterface;
+use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperManagerInterface;
 use Drupal\file\FileInterface;
 use Drupal\file\FileRepositoryInterface;
@@ -15,6 +17,7 @@ use Drupal\file\FileUsage\FileUsageInterface;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_nuxt\Exception\FontStorageUnavailableException;
 use Psr\Log\LoggerInterface;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 /**
  * Validates, stores, and resolves jurisdiction-scoped WOFF2 fonts.
@@ -62,6 +65,11 @@ class JurisdictionFontService {
   public const HASH_PATTERN = '/^[0-9a-f]{64}$/';
 
   /**
+   * Lock prefix shared across all field_nuxt_config read-modify-write paths.
+   */
+  public const CONFIG_LOCK_PREFIX = 'markaspot_nuxt_config_';
+
+  /**
    * Valid jurisdiction slug pattern matching delivery route requirements.
    */
   private const SLUG_PATTERN = '/^[a-z0-9_-]{1,64}$/';
@@ -76,6 +84,8 @@ class JurisdictionFontService {
     protected FileRepositoryInterface $fileRepository,
     protected FileUsageInterface $fileUsage,
     protected LoggerInterface $logger,
+    protected ?LockBackendInterface $lock = NULL,
+    protected ?Connection $database = NULL,
   ) {}
 
   /**
@@ -413,84 +423,86 @@ class JurisdictionFontService {
       throw new FontStorageUnavailableException('Private file storage is unavailable.');
     }
 
-    $fonts = $this->getStructuredFonts($group);
-    $existingIndex = $this->findFaceIndex($fonts[$slot]['faces'], $normalizedWeight, (string) $style);
-    if ($existingIndex === NULL && count($fonts[$slot]['faces']) >= self::MAX_FACES_PER_SLOT) {
-      throw new \InvalidArgumentException('Maximum of 4 font faces per slot exceeded.');
-    }
+    return $this->withGroupConfigLock($group, function (GroupInterface $target) use ($slot, $trimmedFamily, $normalizedWeight, $style, $bytes, $groupSaver): array {
+      $fonts = $this->getStructuredFonts($target);
+      $existingIndex = $this->findFaceIndex($fonts[$slot]['faces'], $normalizedWeight, (string) $style);
+      if ($existingIndex === NULL && count($fonts[$slot]['faces']) >= self::MAX_FACES_PER_SLOT) {
+        throw new \InvalidArgumentException('Maximum of 4 font faces per slot exceeded.');
+      }
 
-    $gid = (int) $group->id();
-    $hash = hash('sha256', $bytes);
-    $size = strlen($bytes);
-    $dir = 'private://jurisdictions/' . $gid . '/fonts';
-    if (!$this->fileSystem->prepareDirectory($dir, FileSystemInterface::CREATE_DIRECTORY | FileSystemInterface::MODIFY_PERMISSIONS)) {
-      throw new FontStorageUnavailableException('Font storage directory is not writable.');
-    }
+      $gid = (int) $target->id();
+      $hash = hash('sha256', $bytes);
+      $size = strlen($bytes);
+      $dir = 'private://jurisdictions/' . $gid . '/fonts';
+      if (!$this->fileSystem->prepareDirectory($dir, FileSystemInterface::CREATE_DIRECTORY | FileSystemInterface::MODIFY_PERMISSIONS)) {
+        throw new FontStorageUnavailableException('Font storage directory is not writable.');
+      }
 
-    $uri = $this->buildPrivateUri($gid, $hash);
-    $file = $this->loadOrWriteFontFile($uri, $bytes, $hash);
-    $newFid = (int) $file->id();
+      $uri = $this->buildPrivateUri($gid, $hash);
+      $file = $this->loadOrWriteFontFile($uri, $bytes, $hash);
+      $newFid = (int) $file->id();
 
-    $oldFace = $existingIndex !== NULL ? $fonts[$slot]['faces'][$existingIndex] : NULL;
-    $oldFid = $oldFace !== NULL ? (int) $oldFace['fid'] : NULL;
-    $oldFamily = $fonts[$slot]['family'];
+      $oldFace = $existingIndex !== NULL ? $fonts[$slot]['faces'][$existingIndex] : NULL;
+      $oldFid = $oldFace !== NULL ? (int) $oldFace['fid'] : NULL;
+      $oldFamily = $fonts[$slot]['family'];
 
-    $newFace = [
-      'hash' => $hash,
-      'fid' => $newFid,
-      'weight' => $normalizedWeight,
-      'style' => (string) $style,
-      'size' => $size,
-    ];
-    if ($existingIndex !== NULL) {
-      $fonts[$slot]['faces'][$existingIndex] = $newFace;
-    }
-    else {
-      $fonts[$slot]['faces'][] = $newFace;
-    }
-    $fonts[$slot]['faces'] = $this->sortFaces($fonts[$slot]['faces']);
-    $fonts[$slot]['family'] = $trimmedFamily;
+      $newFace = [
+        'hash' => $hash,
+        'fid' => $newFid,
+        'weight' => $normalizedWeight,
+        'style' => (string) $style,
+        'size' => $size,
+      ];
+      if ($existingIndex !== NULL) {
+        $fonts[$slot]['faces'][$existingIndex] = $newFace;
+      }
+      else {
+        $fonts[$slot]['faces'][] = $newFace;
+      }
+      $fonts[$slot]['faces'] = $this->sortFaces($fonts[$slot]['faces']);
+      $fonts[$slot]['family'] = $trimmedFamily;
 
-    // Preserve shared-family invariant on the sibling slot if it has no faces.
-    $otherSlot = $slot === 'heading' ? 'body' : 'heading';
-    if ($fonts[$otherSlot]['faces'] === []
-      && $fonts[$otherSlot]['family'] !== ''
-      && $fonts[$otherSlot]['family'] === $oldFamily
-      && $oldFamily !== $trimmedFamily) {
-      $fonts[$otherSlot]['family'] = '';
-    }
+      // Preserve shared-family invariant on sibling slot when it has no faces.
+      $otherSlot = $slot === 'heading' ? 'body' : 'heading';
+      if ($fonts[$otherSlot]['faces'] === []
+        && $fonts[$otherSlot]['family'] !== ''
+        && $fonts[$otherSlot]['family'] === $oldFamily
+        && $oldFamily !== $trimmedFamily) {
+        $fonts[$otherSlot]['family'] = '';
+      }
 
-    $addedUsage = $oldFid !== $newFid;
-    if ($addedUsage) {
-      $this->fileUsage->add($file, 'markaspot_nuxt', 'group', (string) $gid, 1);
-    }
-
-    try {
-      $this->persistFonts($group, $fonts, $groupSaver);
-    }
-    catch (\Throwable $e) {
+      $addedUsage = $oldFid !== $newFid;
       if ($addedUsage) {
-        $this->fileUsage->delete($file, 'markaspot_nuxt', 'group', (string) $gid, 1);
-        if ($this->fileUsage->listUsage($file) === []) {
-          try {
-            $file->delete();
-          }
-          catch (\Throwable $deleteError) {
-            $this->logger->warning('Failed to roll back unused font file @fid: @message', [
-              '@fid' => $file->id(),
-              '@message' => $deleteError->getMessage(),
-            ]);
+        $this->fileUsage->add($file, 'markaspot_nuxt', 'group', (string) $gid, 1);
+      }
+
+      try {
+        $this->persistFonts($target, $fonts, $groupSaver);
+      }
+      catch (\Throwable $e) {
+        if ($addedUsage) {
+          $this->fileUsage->delete($file, 'markaspot_nuxt', 'group', (string) $gid, 1);
+          if ($this->fileUsage->listUsage($file) === [] && $this->isGroupFontUri((string) $file->getFileUri(), $gid)) {
+            try {
+              $file->delete();
+            }
+            catch (\Throwable $deleteError) {
+              $this->logger->warning('Failed to roll back unused font file @fid: @message', [
+                '@fid' => $file->id(),
+                '@message' => $deleteError->getMessage(),
+              ]);
+            }
           }
         }
+        throw $e;
       }
-      throw $e;
-    }
 
-    if ($oldFid !== NULL && $oldFid !== $newFid) {
-      $this->releaseFaceFile($oldFid, $gid, 1);
-    }
+      if ($oldFid !== NULL && $oldFid !== $newFid) {
+        $this->releaseFaceFile($oldFid, $gid, 1);
+      }
 
-    return $this->getManagementData($group);
+      return $this->getManagementData($target);
+    });
   }
 
   /**
@@ -514,34 +526,36 @@ class JurisdictionFontService {
       throw new \InvalidArgumentException($error);
     }
 
-    $fonts = $this->getStructuredFonts($group);
-    $otherSlot = $slot === 'heading' ? 'body' : 'heading';
+    return $this->withGroupConfigLock($group, function (GroupInterface $target) use ($slot, $trimmedFamily, $groupSaver): array {
+      $fonts = $this->getStructuredFonts($target);
+      $otherSlot = $slot === 'heading' ? 'body' : 'heading';
 
-    if ($trimmedFamily === '') {
-      if ($fonts[$slot]['faces'] !== []) {
-        throw new \InvalidArgumentException('Cannot clear font family while faces are present.');
+      if ($trimmedFamily === '') {
+        if ($fonts[$slot]['faces'] !== []) {
+          throw new \InvalidArgumentException('Cannot clear font family while faces are present.');
+        }
+        $fonts[$slot]['family'] = '';
       }
-      $fonts[$slot]['family'] = '';
-    }
-    elseif ($fonts[$slot]['faces'] === []) {
-      if ($fonts[$otherSlot]['faces'] === [] || $fonts[$otherSlot]['family'] !== $trimmedFamily) {
-        throw new \InvalidArgumentException('An empty slot may only reference the font family of the other configured slot.');
+      elseif ($fonts[$slot]['faces'] === []) {
+        if ($fonts[$otherSlot]['faces'] === [] || $fonts[$otherSlot]['family'] !== $trimmedFamily) {
+          throw new \InvalidArgumentException('An empty slot may only reference the font family of the other configured slot.');
+        }
+        $fonts[$slot]['family'] = $trimmedFamily;
       }
-      $fonts[$slot]['family'] = $trimmedFamily;
-    }
-    else {
-      $oldFamily = $fonts[$slot]['family'];
-      $fonts[$slot]['family'] = $trimmedFamily;
-      if ($fonts[$otherSlot]['faces'] === []
-        && $fonts[$otherSlot]['family'] !== ''
-        && $fonts[$otherSlot]['family'] === $oldFamily
-        && $oldFamily !== $trimmedFamily) {
-        $fonts[$otherSlot]['family'] = '';
+      else {
+        $oldFamily = $fonts[$slot]['family'];
+        $fonts[$slot]['family'] = $trimmedFamily;
+        if ($fonts[$otherSlot]['faces'] === []
+          && $fonts[$otherSlot]['family'] !== ''
+          && $fonts[$otherSlot]['family'] === $oldFamily
+          && $oldFamily !== $trimmedFamily) {
+          $fonts[$otherSlot]['family'] = '';
+        }
       }
-    }
 
-    $this->persistFonts($group, $fonts, $groupSaver);
-    return $this->getManagementData($group);
+      $this->persistFonts($target, $fonts, $groupSaver);
+      return $this->getManagementData($target);
+    });
   }
 
   /**
@@ -567,28 +581,30 @@ class JurisdictionFontService {
       throw new \InvalidArgumentException($error);
     }
 
-    $fonts = $this->getStructuredFonts($group);
-    $index = $this->findFaceIndex($fonts[$slot]['faces'], $weight, $style);
-    if ($index === NULL) {
-      return NULL;
-    }
-
-    $removedFid = (int) $fonts[$slot]['faces'][$index]['fid'];
-    $oldFamily = $fonts[$slot]['family'];
-    array_splice($fonts[$slot]['faces'], $index, 1);
-
-    $otherSlot = $slot === 'heading' ? 'body' : 'heading';
-    if ($fonts[$slot]['faces'] === []) {
-      $fonts[$slot]['family'] = '';
-      if ($fonts[$otherSlot]['faces'] === [] && $fonts[$otherSlot]['family'] === $oldFamily) {
-        $fonts[$otherSlot]['family'] = '';
+    return $this->withGroupConfigLock($group, function (GroupInterface $target) use ($slot, $weight, $style, $groupSaver): ?array {
+      $fonts = $this->getStructuredFonts($target);
+      $index = $this->findFaceIndex($fonts[$slot]['faces'], $weight, $style);
+      if ($index === NULL) {
+        return NULL;
       }
-    }
 
-    $this->persistFonts($group, $fonts, $groupSaver);
-    $this->releaseFaceFile($removedFid, (int) $group->id(), 1);
+      $removedFid = (int) $fonts[$slot]['faces'][$index]['fid'];
+      $oldFamily = $fonts[$slot]['family'];
+      array_splice($fonts[$slot]['faces'], $index, 1);
 
-    return $this->getManagementData($group);
+      $otherSlot = $slot === 'heading' ? 'body' : 'heading';
+      if ($fonts[$slot]['faces'] === []) {
+        $fonts[$slot]['family'] = '';
+        if ($fonts[$otherSlot]['faces'] === [] && $fonts[$otherSlot]['family'] === $oldFamily) {
+          $fonts[$otherSlot]['family'] = '';
+        }
+      }
+
+      $this->persistFonts($target, $fonts, $groupSaver);
+      $this->releaseFaceFile($removedFid, (int) $target->id(), 1);
+
+      return $this->getManagementData($target);
+    });
   }
 
   /**
@@ -603,66 +619,180 @@ class JurisdictionFontService {
       throw new \InvalidArgumentException($error);
     }
 
-    $fonts = $this->getStructuredFonts($group);
-    $removedFids = array_map(
-      static fn(array $face): int => (int) $face['fid'],
-      $fonts[$slot]['faces']
-    );
+    return $this->withGroupConfigLock($group, function (GroupInterface $target) use ($slot, $groupSaver): array {
+      $fonts = $this->getStructuredFonts($target);
+      $removedFids = array_map(
+        static fn(array $face): int => (int) $face['fid'],
+        $fonts[$slot]['faces']
+      );
 
-    $fonts[$slot] = ['family' => '', 'faces' => []];
-    $otherSlot = $slot === 'heading' ? 'body' : 'heading';
-    if ($fonts[$otherSlot]['faces'] === []) {
-      $fonts[$otherSlot]['family'] = '';
-    }
+      $fonts[$slot] = ['family' => '', 'faces' => []];
+      $otherSlot = $slot === 'heading' ? 'body' : 'heading';
+      if ($fonts[$otherSlot]['faces'] === []) {
+        $fonts[$otherSlot]['family'] = '';
+      }
 
-    $this->persistFonts($group, $fonts, $groupSaver);
-    $gid = (int) $group->id();
-    foreach ($removedFids as $fid) {
-      $this->releaseFaceFile($fid, $gid, 1);
-    }
+      $this->persistFonts($target, $fonts, $groupSaver);
+      $gid = (int) $target->id();
+      foreach ($removedFids as $fid) {
+        $this->releaseFaceFile($fid, $gid, 1);
+      }
 
-    return $this->getManagementData($group);
+      return $this->getManagementData($target);
+    });
   }
 
   /**
    * Clears all font slots and faces for a jurisdiction group.
    */
   public function clearAll(GroupInterface $group, ?callable $groupSaver = NULL): array {
-    $fonts = $this->getStructuredFonts($group);
-    $removedFids = [];
-    foreach (self::SLOTS as $slot) {
-      foreach ($fonts[$slot]['faces'] as $face) {
-        $removedFids[] = (int) $face['fid'];
+    return $this->withGroupConfigLock($group, function (GroupInterface $target) use ($groupSaver): array {
+      $fonts = $this->getStructuredFonts($target);
+      $removedFids = [];
+      foreach (self::SLOTS as $slot) {
+        foreach ($fonts[$slot]['faces'] as $face) {
+          $removedFids[] = (int) $face['fid'];
+        }
+        $fonts[$slot] = ['family' => '', 'faces' => []];
       }
-      $fonts[$slot] = ['family' => '', 'faces' => []];
-    }
 
-    $this->persistFonts($group, $fonts, $groupSaver);
-    $gid = (int) $group->id();
-    foreach ($removedFids as $fid) {
-      $this->releaseFaceFile($fid, $gid, 1);
-    }
+      $this->persistFonts($target, $fonts, $groupSaver);
+      $gid = (int) $target->id();
+      foreach ($removedFids as $fid) {
+        $this->releaseFaceFile($fid, $gid, 1);
+      }
 
-    return $this->getManagementData($group);
+      return $this->getManagementData($target);
+    });
   }
 
   /**
-   * Releases file usage and deletes unreferenced font files on group deletion.
+   * Collects verified private font File entities belonging to a group.
+   *
+   * Reads both structured theme.fonts entries and file_usage rows for this
+   * group so any orphaned font file still owned by the group is also cleaned.
+   *
+   * @return array<int, \Drupal\file\FileInterface>
+   *   Managed font File entities keyed by fid.
    */
-  public function cleanupGroupFonts(GroupInterface $group): void {
-    $fonts = $this->getStructuredFonts($group);
+  public function collectGroupFontFiles(GroupInterface $group): array {
     $gid = (int) $group->id();
     $fids = [];
 
+    $fonts = $this->getStructuredFonts($group);
     foreach (self::SLOTS as $slot) {
       foreach ($fonts[$slot]['faces'] as $face) {
         $fids[(int) $face['fid']] = TRUE;
       }
     }
 
-    foreach (array_keys($fids) as $fid) {
-      $this->releaseFaceFile((int) $fid, $gid, 0);
+    if ($this->database !== NULL && $this->database->schema()->tableExists('file_usage')) {
+      $usageFids = $this->database->select('file_usage', 'fu')
+        ->fields('fu', ['fid'])
+        ->condition('module', 'markaspot_nuxt')
+        ->condition('type', 'group')
+        ->condition('id', (string) $gid)
+        ->execute()
+        ->fetchCol();
+      foreach ($usageFids as $usageFid) {
+        $intFid = (int) $usageFid;
+        if ($intFid > 0) {
+          $fids[$intFid] = TRUE;
+        }
+      }
     }
+
+    $files = [];
+    $fileStorage = $this->entityTypeManager->getStorage('file');
+    foreach (array_keys($fids) as $fid) {
+      $file = $fileStorage->load($fid);
+      if (!$file instanceof FileInterface) {
+        continue;
+      }
+      if (!$this->isGroupFontUri((string) $file->getFileUri(), $gid)) {
+        $this->logger->warning('Skipped non-font file @fid (@uri) while collecting fonts for group @gid.', [
+          '@fid' => $fid,
+          '@uri' => $file->getFileUri(),
+          '@gid' => $gid,
+        ]);
+        continue;
+      }
+      $files[$fid] = $file;
+    }
+
+    return $files;
+  }
+
+  /**
+   * Releases file_usage records for a group's fonts without deleting bytes.
+   *
+   * Safe to invoke inside a database transaction: if the transaction rolls
+   * back, the usage rows are restored and the underlying font bytes remain.
+   */
+  public function releaseGroupFontUsage(GroupInterface $group): void {
+    $gid = (int) $group->id();
+    foreach ($this->collectGroupFontFiles($group) as $file) {
+      $this->fileUsage->delete($file, 'markaspot_nuxt', 'group', (string) $gid, 0);
+    }
+  }
+
+  /**
+   * Deletes previously collected font files that no longer have any usage.
+   *
+   * Call after a workspace teardown transaction commits so a rollback cannot
+   * lose font bytes on disk or object storage.
+   *
+   * @param \Drupal\file\FileInterface[] $files
+   *   Candidate font files previously collected for the group.
+   * @param int $gid
+   *   The jurisdiction group ID.
+   *
+   * @return int
+   *   Number of font files deleted.
+   */
+  public function deleteUnreferencedGroupFontFiles(array $files, int $gid): int {
+    $deleted = 0;
+    foreach ($files as $file) {
+      if (!$file instanceof FileInterface) {
+        continue;
+      }
+      if (!$this->isGroupFontUri((string) $file->getFileUri(), $gid)) {
+        $this->logger->warning('Refused to delete non-font file @fid (@uri) for group @gid.', [
+          '@fid' => $file->id(),
+          '@uri' => $file->getFileUri(),
+          '@gid' => $gid,
+        ]);
+        continue;
+      }
+      if ($this->fileUsage->listUsage($file) !== []) {
+        continue;
+      }
+      try {
+        $file->delete();
+        $deleted++;
+      }
+      catch (\Throwable $e) {
+        $this->logger->warning('Could not delete unreferenced font file @fid for group @gid: @message', [
+          '@fid' => $file->id(),
+          '@gid' => $gid,
+          '@message' => $e->getMessage(),
+        ]);
+      }
+    }
+
+    return $deleted;
+  }
+
+  /**
+   * Releases file usage and deletes unreferenced font files on group deletion.
+   */
+  public function cleanupGroupFonts(GroupInterface $group): void {
+    $gid = (int) $group->id();
+    $files = $this->collectGroupFontFiles($group);
+    foreach ($files as $file) {
+      $this->fileUsage->delete($file, 'markaspot_nuxt', 'group', (string) $gid, 0);
+    }
+    $this->deleteUnreferencedGroupFontFiles($files, $gid);
   }
 
   /**
@@ -734,11 +864,75 @@ class JurisdictionFontService {
   }
 
   /**
+   * Checks whether a file URI belongs strictly to a group's private font dir.
+   */
+  public function isGroupFontUri(string $uri, int $gid): bool {
+    return $gid > 0 && str_starts_with($uri, 'private://jurisdictions/' . $gid . '/fonts/');
+  }
+
+  /**
+   * Acquires per-group config lock, reloads fresh entity, and runs callback.
+   *
+   * @throws \Symfony\Component\HttpKernel\Exception\ConflictHttpException
+   *   When the per-group lock cannot be acquired.
+   */
+  private function withGroupConfigLock(GroupInterface $group, callable $callback): mixed {
+    $gid = (int) $group->id();
+    $lockName = self::CONFIG_LOCK_PREFIX . $gid;
+    $locked = FALSE;
+
+    if ($this->lock !== NULL) {
+      $locked = $this->lock->acquire($lockName, 15.0);
+      if (!$locked) {
+        $this->lock->wait($lockName, 5);
+        $locked = $this->lock->acquire($lockName, 15.0);
+      }
+      if (!$locked) {
+        throw new ConflictHttpException('Concurrent settings update in progress. Please retry.');
+      }
+    }
+
+    try {
+      $target = $group;
+      if ($this->lock !== NULL && $gid > 0) {
+        $fresh = $this->entityTypeManager->getStorage('group')->loadUnchanged($gid);
+        if ($fresh instanceof GroupInterface) {
+          $target = $fresh;
+        }
+      }
+
+      $result = $callback($target);
+
+      if ($target !== $group
+        && $target->hasField('field_nuxt_config')
+        && $group->hasField('field_nuxt_config')) {
+        $group->set('field_nuxt_config', $target->get('field_nuxt_config')->value);
+      }
+
+      return $result;
+    }
+    finally {
+      if ($locked && $this->lock !== NULL) {
+        $this->lock->release($lockName);
+      }
+    }
+  }
+
+  /**
    * Decrements file usage for a group and deletes the File when unreferenced.
    */
   private function releaseFaceFile(int $fid, int $gid, int $count): void {
     $file = $this->entityTypeManager->getStorage('file')->load($fid);
     if (!$file instanceof FileInterface) {
+      return;
+    }
+
+    if (!$this->isGroupFontUri((string) $file->getFileUri(), $gid)) {
+      $this->logger->warning('Refused to release or delete non-font file @fid (@uri) for group @gid.', [
+        '@fid' => $fid,
+        '@uri' => $file->getFileUri(),
+        '@gid' => $gid,
+      ]);
       return;
     }
 

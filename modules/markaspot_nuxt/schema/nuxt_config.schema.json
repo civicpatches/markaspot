@@ -102,12 +102,14 @@
                       "hash": {
                         "type": "string",
                         "title": "SHA-256 Hash",
-                        "pattern": "^[0-9a-f]{64}$"
+                        "pattern": "^[0-9a-f]{64}$",
+                        "readOnly": true
                       },
                       "fid": {
                         "type": "integer",
                         "title": "File ID",
-                        "minimum": 1
+                        "minimum": 1,
+                        "readOnly": true
                       },
                       "weight": {
                         "type": "integer",
@@ -123,7 +125,8 @@
                         "type": "integer",
                         "title": "File Size (Bytes)",
                         "minimum": 48,
-                        "maximum": 524288
+                        "maximum": 524288,
+                        "readOnly": true
                       }
                     },
                     "required": ["hash", "fid", "weight", "style", "size"]
@@ -151,12 +154,14 @@
                       "hash": {
                         "type": "string",
                         "title": "SHA-256 Hash",
-                        "pattern": "^[0-9a-f]{64}$"
+                        "pattern": "^[0-9a-f]{64}$",
+                        "readOnly": true
                       },
                       "fid": {
                         "type": "integer",
                         "title": "File ID",
-                        "minimum": 1
+                        "minimum": 1,
+                        "readOnly": true
                       },
                       "weight": {
                         "type": "integer",
@@ -172,7 +177,8 @@
                         "type": "integer",
                         "title": "File Size (Bytes)",
                         "minimum": 48,
-                        "maximum": 524288
+                        "maximum": 524288,
+                        "readOnly": true
                       }
                     },
                     "required": ["hash", "fid", "weight", "style", "size"]

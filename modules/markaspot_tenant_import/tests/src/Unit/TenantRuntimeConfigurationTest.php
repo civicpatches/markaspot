@@ -150,7 +150,14 @@ final class TenantRuntimeConfigurationTest extends UnitTestCase {
     $existing = [
       'theme' => [
         'neutral' => '#999999',
-        'fonts' => ['bodyUrl' => '/font.woff2'],
+        'fonts' => [
+          'heading' => [
+            'family' => 'Civic Sans',
+            'faces' => [
+              ['hash' => str_repeat('a', 64), 'fid' => 7, 'weight' => 600, 'style' => 'normal', 'size' => 1024],
+            ],
+          ],
+        ],
       ],
       'languages' => ['available' => ['de', 'en', 'fr']],
       'features' => ['aiAnalysis' => TRUE, 'feedback' => TRUE],
@@ -166,7 +173,10 @@ final class TenantRuntimeConfigurationTest extends UnitTestCase {
     $this->assertSame([], TenantRuntimeConfiguration::validate($tenant));
     $merged = TenantRuntimeConfiguration::merge($existing, $tenant);
     $this->assertSame('#999999', $merged['theme']['neutral']);
-    $this->assertSame('/font.woff2', $merged['theme']['fonts']['bodyUrl']);
+    // Legacy tenant.font_family must not overwrite structured WOFF2 theme.fonts.
+    $this->assertSame($existing['theme']['fonts'], $merged['theme']['fonts']);
+    $this->assertNotEmpty(TenantRuntimeConfiguration::warnings($tenant));
+    $this->assertStringContainsString('font_family', TenantRuntimeConfiguration::warnings($tenant)[0]);
     $this->assertFalse($merged['features']['aiAnalysis']);
     $this->assertTrue($merged['features']['feedback']);
     $this->assertSame(['de'], $merged['languages']['available']);

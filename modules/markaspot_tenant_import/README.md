@@ -261,8 +261,10 @@ existing `users` input; a document without users creates no tenant admin.
 Runtime input supported by both bootstrap and subsequent imports:
 
 - `primary_color`, `secondary_color`: six-digit hex colours; blank preserves.
-- `font_family`: letters, numbers, spaces, commas and hyphens. Applies the family
-  stack to headings and body; does not install licensed font files.
+- `font_family`: deprecated legacy input. Validated for backwards compatibility
+  with existing manifests, but not applied to `theme.fonts` (emits a warning).
+  Configure structured WOFF2 fonts via `drush markaspot:fonts:import` or the
+  dashboard instead.
 - `map_center`: `[longitude, latitude]`, and `map_zoom`: integer 1..22. Both are
   mandatory for bootstrap. Address geocoding is deliberately not implicit.
 - `languages`: supported UI locale codes, first entry is default; lists replace.

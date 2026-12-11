@@ -33,6 +33,7 @@ services:
       - '@?markaspot_nuxt.citizen_wording_resolver'
       - '@file.usage'
       - '@markaspot_fastmap.workspace_lifecycle'
+      - '@?markaspot_nuxt.jurisdiction_font_service'
 
   markaspot_fastmap.workspace_lifecycle:
     class: Drupal\markaspot_fastmap\Service\WorkspaceLifecycle

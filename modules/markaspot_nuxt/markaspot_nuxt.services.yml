@@ -121,3 +121,5 @@ services:
       - '@file.repository'
       - '@file.usage'
       - '@logger.channel.markaspot_nuxt'
+      - '@lock'
+      - '@database'

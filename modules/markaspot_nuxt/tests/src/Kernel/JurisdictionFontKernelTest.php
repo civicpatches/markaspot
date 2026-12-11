@@ -277,6 +277,7 @@ final class JurisdictionFontKernelTest extends KernelTestBase {
       $this->assertStringContainsString('public', $cacheControl);
       $this->assertStringContainsString('max-age=31536000', $cacheControl);
       $this->assertStringContainsString('immutable', $cacheControl);
+      $this->assertSame('0', $response->headers->get('X-Accel-Expires'));
       $this->assertNull($response->headers->get('Access-Control-Allow-Origin'));
       $this->assertSame([], $response->headers->getCookies());
     }
@@ -294,8 +295,18 @@ final class JurisdictionFontKernelTest extends KernelTestBase {
       $failResponse = $this->handleHttp(Request::create($uri, 'GET'));
       $this->assertSame(404, $failResponse->getStatusCode(), $label);
       $this->assertStringContainsString('no-store', (string) $failResponse->headers->get('Cache-Control'), $label);
+      $this->assertSame('0', $failResponse->headers->get('X-Accel-Expires'), $label);
       $this->assertSame('Not Found', $failResponse->getContent(), $label);
     }
+
+    // 2b. On-disk WOFF2 content modified after registration (hash mismatch)
+    // must fail closed with 404.
+    $diskPathA = $this->siteDirectory . '/private/jurisdictions/' . $this->groupA->id() . '/fonts/' . $hashA . '.woff2';
+    file_put_contents($diskPathA, $this->buildWoff2(128, "\x99"));
+    $mismatchResponse = $this->handleHttp(Request::create("/api/jurisdictions/alpha-city/fonts/{$hashA}.woff2", 'GET'));
+    $this->assertSame(404, $mismatchResponse->getStatusCode());
+    $this->assertStringContainsString('no-store', (string) $mismatchResponse->headers->get('Cache-Control'));
+    file_put_contents($diskPathA, $bytesA);
 
     // 3. Tampered fid in Group A pointing to Group B's File must still 404.
     $configA = json_decode((string) $this->groupA->get('field_nuxt_config')->value, TRUE);
@@ -354,9 +365,11 @@ final class JurisdictionFontKernelTest extends KernelTestBase {
     $outsiderGet = $this->handleHttp($this->createSessionRequest($basePath, 'GET', $this->outsider), $this->outsider);
     $this->assertSame(403, $outsiderGet->getStatusCode());
 
-    // 3. Scoped tenant_admin gets 200 on GET.
+    // 3. Scoped tenant_admin gets 200 on GET with fonts_editable = true.
     $scopedGet = $this->handleHttp($this->createSessionRequest($basePath, 'GET', $this->tenantAdminA), $this->tenantAdminA);
     $this->assertSame(200, $scopedGet->getStatusCode());
+    $scopedGetData = json_decode((string) $scopedGet->getContent(), TRUE);
+    $this->assertTrue($scopedGetData['fonts_editable']);
 
     // 4. Cookie POST without CSRF token returns 403.
     $bytes = $this->buildWoff2(96, "\x33");
@@ -445,16 +458,31 @@ final class JurisdictionFontKernelTest extends KernelTestBase {
     $this->assertFileExists($privateFilePath);
     $this->assertNotNull(File::load($fid));
 
+    // Also register an orphaned font file tracked only via file_usage (absent
+    // from field_nuxt_config) to verify cleanupGroupFonts() removes it too.
+    $orphanBytes = $this->buildWoff2(112, "\x77");
+    $orphanHash = hash('sha256', $orphanBytes);
+    $orphanUri = 'private://jurisdictions/' . $this->groupA->id() . '/fonts/' . $orphanHash . '.woff2';
+    $orphanPath = $this->siteDirectory . '/private/jurisdictions/' . $this->groupA->id() . '/fonts/' . $orphanHash . '.woff2';
+    $orphanFile = $this->container->get('file.repository')->writeData($orphanBytes, $orphanUri);
+    $orphanFile->setMimeType('font/woff2');
+    $orphanFile->setPermanent();
+    $orphanFile->save();
+    $orphanFid = (int) $orphanFile->id();
+    $this->container->get('file.usage')->add($orphanFile, 'markaspot_nuxt', 'group', (string) $this->groupA->id(), 1);
+    $this->assertFileExists($orphanPath);
+
     $gid = (string) $this->groupA->id();
     $this->groupA->delete();
 
-    $this->container->get('entity_type.manager')->getStorage('file')->resetCache([$fid]);
+    $this->container->get('entity_type.manager')->getStorage('file')->resetCache([$fid, $orphanFid]);
     $this->assertNull(File::load($fid), 'Font File entity must be deleted on group deletion.');
     $this->assertFileDoesNotExist($privateFilePath, 'Private WOFF2 file must be removed on group deletion.');
+    $this->assertNull(File::load($orphanFid), 'Orphaned font File entity tracked in file_usage must be deleted on group deletion.');
+    $this->assertFileDoesNotExist($orphanPath, 'Orphaned WOFF2 file bytes must be removed on group deletion.');
 
     $usageCount = (int) $this->container->get('database')
       ->select('file_usage', 'fu')
-      ->condition('fid', $fid)
       ->condition('module', 'markaspot_nuxt')
       ->condition('type', 'group')
       ->condition('id', $gid)

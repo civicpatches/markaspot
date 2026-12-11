@@ -83,10 +83,18 @@ final class JurisdictionFontController extends ControllerBase {
       return $this->notFound();
     }
 
-    $bytes = @file_get_contents($file->getFileUri());
-    if (!is_string($bytes) || $this->jurisdictionFontService->validateWoff2Bytes($bytes) !== NULL) {
+    $bytes = @file_get_contents(
+      $file->getFileUri(),
+      FALSE,
+      NULL,
+      0,
+      JurisdictionFontService::MAX_FILE_BYTES + 1,
+    );
+    if (!is_string($bytes)
+      || $this->jurisdictionFontService->validateWoff2Bytes($bytes) !== NULL
+      || !hash_equals($hash, hash('sha256', $bytes))) {
       $this->getLogger('markaspot_nuxt')->warning(
-        'Font file unreadable or invalid WOFF2 bytes for jurisdiction @gid and hash @hash.',
+        'Font file unreadable, hash-mismatched, or invalid WOFF2 bytes for jurisdiction @gid and hash @hash.',
         ['@gid' => $group->id(), '@hash' => $hash]
       );
       return $this->notFound();
@@ -96,6 +104,7 @@ final class JurisdictionFontController extends ControllerBase {
       'Content-Type' => 'font/woff2',
       'X-Content-Type-Options' => 'nosniff',
       'Cache-Control' => 'public, max-age=31536000, immutable',
+      'X-Accel-Expires' => '0',
     ]);
   }
 
@@ -106,6 +115,7 @@ final class JurisdictionFontController extends ControllerBase {
     return new Response('Not Found', 404, [
       'Content-Type' => 'text/plain; charset=UTF-8',
       'Cache-Control' => 'no-store',
+      'X-Accel-Expires' => '0',
     ]);
   }
 

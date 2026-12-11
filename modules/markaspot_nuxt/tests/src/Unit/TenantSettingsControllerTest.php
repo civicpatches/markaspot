@@ -18,6 +18,7 @@ use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\File\FileExists;
 use Drupal\Core\File\FileSystemInterface;
+use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\Site\Settings;
 use Drupal\Core\StreamWrapper\StreamWrapperManagerInterface;
@@ -5319,7 +5320,9 @@ class TenantSettingsControllerTest extends UnitTestCase {
       'backslash escape url' => ['body { background: u\72l(evil.png); }', FALSE],
       'closing style tag' => ['</style><script>alert(1)</script>', FALSE],
       'case-insensitive closing style tag' => ['</STYLE >', FALSE],
-      'bare angle bracket' => ['.a > .b { color: red; }', FALSE],
+      'bare less-than angle bracket' => ['body { content: "<"; }', FALSE],
+      'child combinator allowed' => ['.a > .b { color: red; }', TRUE],
+      'range media query allowed' => ['@media (width >= 768px) { .a > .b { color: red; } }', TRUE],
       'unclosed comment' => ['.a { color: red; } /* unclosed', FALSE],
       'comment obfuscated import' => ['@/*bypass*/import "evil.css";', FALSE],
       'comment obfuscated url' => ['body { background: url/**/(evil.png); }', FALSE],
@@ -5329,6 +5332,8 @@ class TenantSettingsControllerTest extends UnitTestCase {
       'vbscript uri' => ['.a { background: vbscript:msgbox(1); }', FALSE],
       'relative url rejected' => ['@font-face { src: url(/api/fonts/x.woff2); }', FALSE],
       'data url rejected' => ['.a { background: url(data:image/png;base64,AAAA); }', FALSE],
+      'src() function rejected' => ['body { background: src("evil.png"); }', FALSE],
+      'image() function rejected' => ['body { background: image("evil.png"); }', FALSE],
       'image-set rejected' => ['.a { background-image: image-set("a.png" 1x); }', FALSE],
       'webkit-image-set rejected' => ['.a { background-image: -webkit-image-set("a.png" 1x); }', FALSE],
     ];
@@ -5403,8 +5408,34 @@ class TenantSettingsControllerTest extends UnitTestCase {
     $this->assertSame(200, $getResponse->getStatusCode());
     $getData = json_decode($getResponse->getContent(), TRUE);
     $this->assertFalse($getData['custom_css_editable']);
+    $this->assertFalse($getData['fonts_editable']);
 
-    // 2. PATCH with custom_css returns 403 even if theme is also supplied.
+    // 1b. Self-service GET /fonts reports fonts_editable = false; POST/PATCH
+    // return 403, while DELETE remains allowed to clear pre-existing fonts.
+    $getFontsResponse = $controller->getFonts(Request::create('/api/tenant-settings/14/fonts', 'GET'), '14');
+    $this->assertSame(200, $getFontsResponse->getStatusCode());
+    $getFontsData = json_decode($getFontsResponse->getContent(), TRUE);
+    $this->assertFalse($getFontsData['fonts_editable']);
+
+    $postFontResponse = $controller->uploadFont(Request::create('/api/tenant-settings/14/fonts', 'POST'), '14');
+    $this->assertSame(403, $postFontResponse->getStatusCode());
+
+    $patchFamilyRequest = Request::create(
+      '/api/tenant-settings/14/fonts',
+      'PATCH',
+      [],
+      [],
+      [],
+      ['CONTENT_TYPE' => 'application/json'],
+      json_encode(['slot' => 'heading', 'family' => 'Civic Sans']),
+    );
+    $patchFamilyResponse = $controller->updateFontFamily($patchFamilyRequest, '14');
+    $this->assertSame(403, $patchFamilyResponse->getStatusCode());
+
+    $deleteSlotResponse = $controller->deleteFontSlot(Request::create('/api/tenant-settings/14/fonts/heading', 'DELETE'), '14', 'heading');
+    $this->assertSame(200, $deleteSlotResponse->getStatusCode());
+
+    // 2. PATCH with non-empty custom_css returns 403 even if theme is supplied.
     $patchCssRequest = Request::create(
       '/api/tenant-settings/14/branding',
       'PATCH',
@@ -5417,6 +5448,20 @@ class TenantSettingsControllerTest extends UnitTestCase {
     $patchCssResponse = $controller->updateBrandingSettings($patchCssRequest, '14');
     $this->assertSame(403, $patchCssResponse->getStatusCode());
     $this->assertSame('.existing { color: red; }', $storedCss);
+
+    // 2b. PATCH with empty string custom_css clears pre-existing CSS on SaaS.
+    $clearCssRequest = Request::create(
+      '/api/tenant-settings/14/branding',
+      'PATCH',
+      [],
+      [],
+      [],
+      ['CONTENT_TYPE' => 'application/json'],
+      json_encode(['custom_css' => ''])
+    );
+    $clearCssResponse = $controller->updateBrandingSettings($clearCssRequest, '14');
+    $this->assertSame(200, $clearCssResponse->getStatusCode());
+    $this->assertSame('', $storedCss);
 
     // 3. PATCH with theme alone succeeds (200).
     $patchThemeRequest = Request::create(
@@ -5454,6 +5499,7 @@ class TenantSettingsControllerTest extends UnitTestCase {
     $adminGetResponse = $adminController->getBrandingSettings(Request::create('/api/tenant-settings/14/branding', 'GET'), '14');
     $adminGetData = json_decode($adminGetResponse->getContent(), TRUE);
     $this->assertTrue($adminGetData['custom_css_editable']);
+    $this->assertTrue($adminGetData['fonts_editable']);
 
     $adminPatchRequest = Request::create(
       '/api/tenant-settings/14/branding',
@@ -5491,6 +5537,40 @@ class TenantSettingsControllerTest extends UnitTestCase {
     $getResponse = $controller->getBrandingSettings(Request::create('/api/tenant-settings/14/branding', 'GET'), '14');
     $getData = json_decode($getResponse->getContent(), TRUE);
     $this->assertTrue($getData['custom_css_editable']);
+    $this->assertTrue($getData['fonts_editable']);
+  }
+
+  /**
+   * Tests updateBrandingSettings() returns 409 when config lock is busy.
+   *
+   * @covers ::updateBrandingSettings
+   */
+  public function testUpdateBrandingSettingsReturns409OnLockContention(): void {
+    $tenantUser = $this->createMock(AccountInterface::class);
+    $tenantUser->method('id')->willReturn('1');
+    $tenantUser->method('getRoles')->willReturn(['administrator']);
+    $tenantUser->method('getDisplayName')->willReturn('admin_user');
+
+    $busyLock = $this->createMock(LockBackendInterface::class);
+    $busyLock->method('acquire')->willReturn(FALSE);
+    $busyLock->expects($this->once())->method('wait')->with('markaspot_nuxt_config_14', 5);
+    $busyLock->expects($this->never())->method('release');
+
+    $controller = $this->buildControllerWithUser($tenantUser, TRUE, $busyLock);
+    $group = $this->createMockGroup(['field_nuxt_config' => '{}', 'field_custom_css' => '']);
+    $this->groupStorage->method('load')->with(14)->willReturn($group);
+
+    $request = Request::create(
+      '/api/tenant-settings/14/branding',
+      'PATCH',
+      [],
+      [],
+      [],
+      ['CONTENT_TYPE' => 'application/json'],
+      json_encode(['theme' => ['primary' => 'emerald']])
+    );
+    $response = $controller->updateBrandingSettings($request, '14');
+    $this->assertSame(409, $response->getStatusCode());
   }
 
   /**
@@ -5511,9 +5591,13 @@ class TenantSettingsControllerTest extends UnitTestCase {
   }
 
   /**
-   * Builds a controller with custom user and enterprise showcase setting.
+   * Builds a controller with custom user, showcase flag, and optional lock.
    */
-  private function buildControllerWithUser(AccountInterface $user, bool $enterpriseShowcase): TenantSettingsController {
+  private function buildControllerWithUser(
+    AccountInterface $user,
+    bool $enterpriseShowcase,
+    ?LockBackendInterface $lock = NULL,
+  ): TenantSettingsController {
     $nuxtConfig = $this->createMock(ImmutableConfig::class);
     $nuxtConfig->method('get')
       ->willReturnCallback(static fn(string $key) => $key === 'enterprise_showcase' && $enterpriseShowcase ? 'enabled' : NULL);
@@ -5533,6 +5617,7 @@ class TenantSettingsControllerTest extends UnitTestCase {
       $this->fileRepository,
       $this->fileUsage,
       $this->createMock(LoggerInterface::class),
+      $lock,
     );
 
     return new TenantSettingsController(
@@ -5548,6 +5633,7 @@ class TenantSettingsControllerTest extends UnitTestCase {
       NULL,
       NULL,
       $fontService,
+      $lock,
     );
   }
 

@@ -9,6 +9,7 @@ use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\File\FileExists;
 use Drupal\Core\File\FileSystemInterface;
+use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperInterface;
 use Drupal\Core\StreamWrapper\StreamWrapperManagerInterface;
 use Drupal\file\FileInterface;
@@ -22,6 +23,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use Psr\Log\LoggerInterface;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
 require_once dirname(__DIR__, 3) . '/src/Exception/FontStorageUnavailableException.php';
 require_once dirname(__DIR__, 3) . '/src/Service/JurisdictionFontService.php';
@@ -253,7 +255,7 @@ final class JurisdictionFontServiceTest extends UnitTestCase {
     $this->assertNotNull($this->service->validateSlot('footer'));
 
     $this->assertNull($this->service->validateFamily('Overpass'));
-    $this->assertNull($this->service->validateFamily('  Neo Sans W01  '));
+    $this->assertNull($this->service->validateFamily('  Civic Sans 01  '));
     $this->assertNull($this->service->validateFamily(str_repeat('A', 64)));
     $this->assertNotNull($this->service->validateFamily(''));
     $this->assertNull($this->service->validateFamily('', TRUE));
@@ -497,6 +499,134 @@ final class JurisdictionFontServiceTest extends UnitTestCase {
     ];
     $legacyGroup = $this->createMutableGroup($legacyFields, 14);
     $this->assertNull($this->service->buildPublicThemeFonts($legacyGroup, new CacheableMetadata()));
+  }
+
+  /**
+   * Tests releaseFaceFile() refuses files outside the group's private font dir.
+   */
+  public function testReleaseFaceFileRefusesForeignUri(): void {
+    $hash = str_repeat('b', 64);
+    $foreignFile = $this->createMockFile(777, 'private://service_requests/citizen-photo.jpg', 'image/jpeg');
+    $foreignFile->expects($this->never())->method('delete');
+    $otherGroupFile = $this->createMockFile(778, "private://jurisdictions/99/fonts/{$hash}.woff2");
+    $otherGroupFile->expects($this->never())->method('delete');
+
+    $this->fileStorage->method('load')
+      ->willReturnCallback(static fn($fid) => match ((int) $fid) {
+        777 => $foreignFile,
+        778 => $otherGroupFile,
+        default => NULL,
+      });
+    $this->fileUsage->expects($this->never())->method('delete');
+
+    $fields = [
+      'field_slug' => 'demo-city',
+      'field_nuxt_config' => json_encode([
+        'theme' => [
+          'fonts' => [
+            'heading' => [
+              'family' => 'Civic Sans',
+              'faces' => [
+                ['hash' => $hash, 'fid' => 777, 'weight' => 400, 'style' => 'normal', 'size' => 128],
+                ['hash' => $hash, 'fid' => 778, 'weight' => 700, 'style' => 'normal', 'size' => 128],
+              ],
+            ],
+          ],
+        ],
+      ]),
+    ];
+    $group = $this->createMutableGroup($fields, 14);
+
+    $this->service->clearSlot($group, 'heading');
+    $this->service->cleanupGroupFonts($group);
+  }
+
+  /**
+   * Tests per-group lock acquisition, loadUnchanged() refresh, and 409.
+   */
+  public function testGroupConfigLockRefreshesAndThrowsOnContention(): void {
+    $wrapper = $this->createMock(StreamWrapperInterface::class);
+    $this->streamWrapperManager->method('getViaScheme')->with('private')->willReturn($wrapper);
+    $this->fileSystem->method('prepareDirectory')->willReturn(TRUE);
+
+    $bytesHeading = $this->buildWoff2(48, NULL, 1, 0, 'wOF2', "\x11");
+    $hashHeading = hash('sha256', $bytesHeading);
+    $bytesBody = $this->buildWoff2(48, NULL, 1, 0, 'wOF2', "\x22");
+    $hashBody = hash('sha256', $bytesBody);
+
+    $bodyFile = $this->createMockFile(402, "private://jurisdictions/14/fonts/{$hashBody}.woff2");
+    $this->fileRepository->method('loadByUri')->willReturn(NULL);
+    $this->fileRepository->method('writeData')->willReturn($bodyFile);
+
+    // Caller holds a stale group without the heading face, while storage
+    // already contains a concurrently uploaded heading face.
+    $staleFields = ['field_nuxt_config' => '{}', 'field_slug' => 'demo-city'];
+    $staleGroup = $this->createMutableGroup($staleFields, 14);
+
+    $freshFields = [
+      'field_slug' => 'demo-city',
+      'field_nuxt_config' => json_encode([
+        'theme' => [
+          'primary' => 'emerald',
+          'fonts' => [
+            'heading' => [
+              'family' => 'Civic Heading',
+              'faces' => [
+                ['hash' => $hashHeading, 'fid' => 401, 'weight' => 700, 'style' => 'normal', 'size' => 48],
+              ],
+            ],
+          ],
+        ],
+      ]),
+    ];
+    $freshGroup = $this->createMutableGroup($freshFields, 14);
+
+    $groupStorage = $this->createMock(EntityStorageInterface::class);
+    $groupStorage->expects($this->once())->method('loadUnchanged')->with(14)->willReturn($freshGroup);
+
+    $entityTypeManager = $this->createMock(EntityTypeManagerInterface::class);
+    $entityTypeManager->method('getStorage')->willReturnCallback(
+      fn(string $type) => $type === 'group' ? $groupStorage : $this->fileStorage
+    );
+
+    $lock = $this->createMock(LockBackendInterface::class);
+    $lock->expects($this->once())->method('acquire')->with('markaspot_nuxt_config_14', 15.0)->willReturn(TRUE);
+    $lock->expects($this->once())->method('release')->with('markaspot_nuxt_config_14');
+
+    $lockedService = new JurisdictionFontService(
+      $entityTypeManager,
+      $this->streamWrapperManager,
+      $this->fileSystem,
+      $this->fileRepository,
+      $this->fileUsage,
+      $this->logger,
+      $lock,
+    );
+
+    $result = $lockedService->importFace($staleGroup, 'body', 'Civic Body', 400, 'normal', $bytesBody);
+    $this->assertSame('Civic Heading', $result['heading']['family']);
+    $this->assertCount(1, $result['heading']['faces']);
+    $this->assertSame('Civic Body', $result['body']['family']);
+    $this->assertCount(1, $result['body']['faces']);
+
+    // Verify lock contention fails with ConflictHttpException (409).
+    $busyLock = $this->createMock(LockBackendInterface::class);
+    $busyLock->method('acquire')->willReturn(FALSE);
+    $busyLock->expects($this->once())->method('wait')->with('markaspot_nuxt_config_14', 5);
+    $busyLock->expects($this->never())->method('release');
+
+    $busyService = new JurisdictionFontService(
+      $entityTypeManager,
+      $this->streamWrapperManager,
+      $this->fileSystem,
+      $this->fileRepository,
+      $this->fileUsage,
+      $this->logger,
+      $busyLock,
+    );
+
+    $this->expectException(ConflictHttpException::class);
+    $busyService->importFace($staleGroup, 'body', 'Civic Body', 400, 'normal', $bytesBody);
   }
 
 }

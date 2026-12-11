@@ -213,9 +213,6 @@ final class TenantRuntimeConfiguration {
         $patch['theme'][$target] = $tenant[$key];
       }
     }
-    if (!empty($tenant['font_family'])) {
-      $patch['theme']['fonts'] = ['heading' => $tenant['font_family'], 'body' => $tenant['font_family']];
-    }
     if (!empty($tenant['map_center'])) {
       $patch['map']['center'] = array_map('floatval', $tenant['map_center']);
     }
@@ -295,11 +292,15 @@ final class TenantRuntimeConfiguration {
   public static function warnings(array $tenant): array {
     $supported = [
       'slug', 'label', 'short_name', 'platform_name', 'email', 'address',
-      'primary_color', 'secondary_color', 'font_family', 'map_center', 'map_zoom',
+      'primary_color', 'secondary_color', 'map_center', 'map_zoom',
       'languages', 'features', 'logo_file', 'logo_dark_file', 'boundary_file',
     ];
     $warnings = [];
     foreach ($tenant as $key => $value) {
+      if ($key === 'font_family' && $value !== '' && $value !== NULL) {
+        $warnings[] = 'tenant.font_family is not applied: configure structured WOFF2 fonts via drush markaspot:fonts:import or the dashboard.';
+        continue;
+      }
       if (!in_array($key, $supported, TRUE) && $value !== '' && $value !== NULL && $value !== []) {
         $warnings[] = "tenant.$key is informational and was not applied to the runtime.";
       }

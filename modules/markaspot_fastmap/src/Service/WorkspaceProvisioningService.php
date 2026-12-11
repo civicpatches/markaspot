@@ -32,6 +32,7 @@ use Drupal\markaspot_group\JurisdictionTeardownContext;
 use Drupal\markaspot_group\MembershipRoleNormalizer;
 use Drupal\markaspot_nuxt\Plugin\Validation\Constraint\ProjectPromptConstraint;
 use Drupal\markaspot_nuxt\Service\CitizenWordingResolver;
+use Drupal\markaspot_nuxt\Service\JurisdictionFontService;
 use Drupal\markaspot_nuxt\Service\ReviewBeforePublish;
 use Drupal\node\NodeInterface;
 use Drupal\language\Entity\ConfigurableLanguage;
@@ -1284,6 +1285,7 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
     protected readonly ?CitizenWordingResolver $citizenWordingResolver = NULL,
     protected readonly ?FileUsageInterface $fileUsage = NULL,
     protected readonly ?WorkspaceLifecycle $workspaceLifecycle = NULL,
+    protected readonly ?JurisdictionFontService $jurisdictionFontService = NULL,
   ) {}
 
   /**
@@ -1610,6 +1612,7 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
     // Status integrity guards stand down for this jurisdiction only: its last
     // initial/open/closed status has to go with it.
     JurisdictionTeardownContext::enter($groupId);
+    $fontFiles = [];
 
     try {
       $termStorage = $this->entityTypeManager->getStorage('taxonomy_term');
@@ -1714,6 +1717,9 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
       // one behind. Collect first, delete after the group save, otherwise a
       // failed group deletion would leave fields pointing at missing files.
       $brandingFiles = $this->collectBrandingFiles($group);
+      $fontFiles = $this->jurisdictionFontService !== NULL
+        ? $this->jurisdictionFontService->collectGroupFontFiles($group)
+        : [];
 
       // 6. Delete group entity.
       $group->delete();
@@ -1759,11 +1765,6 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
       if (method_exists($transaction, 'commitOrRelease')) {
         $transaction->commitOrRelease();
       }
-
-      $this->logger->info('Workspace torn down: group @id, @files branding files removed', [
-        '@id' => $groupId,
-        '@files' => count($brandingFiles),
-      ]);
     }
     catch (\Throwable $e) {
       // A failed entity delete may already have unwound the transaction
@@ -1787,6 +1788,19 @@ class WorkspaceProvisioningService implements WorkspaceProvisioningServiceInterf
     finally {
       JurisdictionTeardownContext::leave($groupId);
     }
+
+    // Delete unreferenced font files only after the database transaction has
+    // committed so a rollback can never destroy font bytes on disk or S3.
+    $deletedFonts = 0;
+    if ($fontFiles !== [] && $this->jurisdictionFontService !== NULL) {
+      $deletedFonts = $this->jurisdictionFontService->deleteUnreferencedGroupFontFiles($fontFiles, $groupId);
+    }
+
+    $this->logger->info('Workspace torn down: group @id, @files branding files and @fonts font files removed', [
+      '@id' => $groupId,
+      '@files' => count($brandingFiles),
+      '@fonts' => $deletedFonts,
+    ]);
   }
 
   /**

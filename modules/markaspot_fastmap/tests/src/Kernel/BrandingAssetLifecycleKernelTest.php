@@ -19,6 +19,7 @@ use Drupal\markaspot_fastmap\Service\WorkspaceProvisioningServiceInterface;
 use Drupal\markaspot_nuxt\Controller\TenantSettingsController;
 use Drupal\node\Entity\NodeType;
 use Drupal\taxonomy\Entity\Vocabulary;
+use Drupal\user\Entity\User;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\Request;
@@ -341,7 +342,25 @@ final class BrandingAssetLifecycleKernelTest extends KernelTestBase {
       [],
       ['font' => $uploaded],
     );
-    $uploadResponse = $this->controller->uploadFont($uploadRequest, (string) $gid);
+    // On a self-service FastMap stack, non-admin callers are rejected with 403.
+    $deniedResponse = $this->controller->uploadFont($uploadRequest, (string) $gid);
+    $this->assertSame(403, $deniedResponse->getStatusCode(), (string) $deniedResponse->getContent());
+
+    // Platform administrator (uid=1) may still upload; verify teardown cleans
+    // up the uploaded font files and usage rows after committing.
+    $admin = User::load(1) ?: User::create([
+      'uid' => 1,
+      'name' => 'platform_admin',
+      'mail' => 'admin@example.test',
+      'status' => 1,
+    ]);
+    if ($admin->isNew()) {
+      $admin->save();
+    }
+    $this->container->get('current_user')->setAccount($admin);
+    $adminController = TenantSettingsController::create($this->container);
+
+    $uploadResponse = $adminController->uploadFont($uploadRequest, (string) $gid);
     @unlink($tmp);
     $this->assertSame(200, $uploadResponse->getStatusCode(), (string) $uploadResponse->getContent());
 

@@ -14,6 +14,7 @@ use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\file\Entity\File;
 use Drupal\group\Entity\GroupInterface;
+use Drupal\markaspot_group\JurisdictionTeardownContext;
 use Drupal\markaspot_nuxt\Access\VersionHistoryAccessCheck;
 use Drupal\markaspot_nuxt\Field\DashboardMediaItemList;
 use Drupal\markaspot_nuxt\Field\DashboardReferenceData;
@@ -328,7 +329,16 @@ function markaspot_nuxt_group_delete(GroupInterface $group): void {
   $jur_type = \Drupal::config('markaspot_open311.settings')->get('jurisdiction_group_type') ?: 'jur';
   if (in_array($group->bundle(), ['jur', $jur_type], TRUE)
     && \Drupal::hasService('markaspot_nuxt.jurisdiction_font_service')) {
-    \Drupal::service('markaspot_nuxt.jurisdiction_font_service')->cleanupGroupFonts($group);
+    $font_service = \Drupal::service('markaspot_nuxt.jurisdiction_font_service');
+    // During workspace teardown, release only the DB file_usage records inside
+    // the transaction; WorkspaceProvisioningService deletes the font files
+    // after the transaction commits so a rollback cannot lose bytes on disk.
+    if (JurisdictionTeardownContext::isActive((int) $group->id())) {
+      $font_service->releaseGroupFontUsage($group);
+    }
+    else {
+      $font_service->cleanupGroupFonts($group);
+    }
   }
 }
 

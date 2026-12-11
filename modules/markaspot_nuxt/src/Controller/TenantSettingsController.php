@@ -11,6 +11,7 @@ use Drupal\Core\Controller\ControllerBase;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\File\FileExists;
 use Drupal\Core\File\FileSystemInterface;
+use Drupal\Core\Lock\LockBackendInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\StreamWrapper\PublicStream;
 use Drupal\Core\StreamWrapper\StreamWrapperManager;
@@ -37,6 +38,7 @@ use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 /**
@@ -395,6 +397,11 @@ final class TenantSettingsController extends ControllerBase {
   protected ?JurisdictionFontService $jurisdictionFontService;
 
   /**
+   * The lock backend (NULL in minimal unit test containers).
+   */
+  protected ?LockBackendInterface $lock;
+
+  /**
    * Constructs a TenantSettingsController.
    */
   public function __construct(
@@ -410,6 +417,7 @@ final class TenantSettingsController extends ControllerBase {
     ?CountryRepositoryInterface $country_repository,
     ?ReviewBeforePublish $review_before_publish = NULL,
     ?JurisdictionFontService $jurisdiction_font_service = NULL,
+    ?LockBackendInterface $lock = NULL,
   ) {
     $this->entityTypeManager = $entity_type_manager;
     $this->streamWrapperManager = $stream_wrapper_manager;
@@ -423,6 +431,7 @@ final class TenantSettingsController extends ControllerBase {
     $this->countryRepository = $country_repository;
     $this->reviewBeforePublish = $review_before_publish;
     $this->jurisdictionFontService = $jurisdiction_font_service;
+    $this->lock = $lock;
   }
 
   /**
@@ -447,6 +456,9 @@ final class TenantSettingsController extends ControllerBase {
         : NULL,
       $container->has('markaspot_nuxt.jurisdiction_font_service')
         ? $container->get('markaspot_nuxt.jurisdiction_font_service')
+        : NULL,
+      $container->has('lock')
+        ? $container->get('lock')
         : NULL,
     );
   }
@@ -2142,6 +2154,7 @@ final class TenantSettingsController extends ControllerBase {
         'neutral' => $theme['neutral'] ?? '',
       ],
       'fonts' => $fonts,
+      'fonts_editable' => $this->canManageCustomFonts(),
       'custom_css' => $customCss,
       'custom_css_editable' => $this->canEditCustomCss(),
     ]);
@@ -2177,8 +2190,9 @@ final class TenantSettingsController extends ControllerBase {
 
     $hasTheme = isset($data['theme']) && is_array($data['theme']);
     $hasCss = array_key_exists('custom_css', $data);
+    $isCssClear = $hasCss && $data['custom_css'] === '';
 
-    if ($hasCss && !$this->canEditCustomCss()) {
+    if ($hasCss && !$this->canEditCustomCss() && !$isCssClear) {
       return new JsonResponse(['error' => 'Custom CSS editing is disabled on self-service workspaces.'], 403);
     }
 
@@ -2210,37 +2224,59 @@ final class TenantSettingsController extends ControllerBase {
       }
     }
 
-    // Read-modify-write: load existing config, update only theme colors.
-    if ($hasTheme) {
-      $config = [];
-      if ($group->hasField('field_nuxt_config') && !$group->get('field_nuxt_config')->isEmpty()) {
-        $decoded = json_decode($group->get('field_nuxt_config')->value, TRUE);
-        if (is_array($decoded)) {
-          $config = $decoded;
-        }
+    $gid = (int) $group->id();
+    $lockName = JurisdictionFontService::CONFIG_LOCK_PREFIX . $gid;
+    $locked = FALSE;
+    if ($this->lock !== NULL) {
+      $locked = $this->lock->acquire($lockName, 15.0);
+      if (!$locked) {
+        $this->lock->wait($lockName, 5);
+        $locked = $this->lock->acquire($lockName, 15.0);
       }
-
-      if (!isset($config['theme']) || !is_array($config['theme'])) {
-        $config['theme'] = [];
+      if (!$locked) {
+        return new JsonResponse(['error' => 'Concurrent settings update in progress. Please retry.'], 409);
       }
-
-      $colorKeys = ['primary', 'secondary', 'neutral'];
-      foreach ($colorKeys as $key) {
-        if (isset($data['theme'][$key])) {
-          $config['theme'][$key] = $data['theme'][$key];
-        }
-      }
-
-      $group->set('field_nuxt_config', json_encode($config, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-    }
-
-    // Write custom CSS to the standalone field.
-    if ($hasCss && $group->hasField('field_custom_css')) {
-      $group->set('field_custom_css', $data['custom_css']);
     }
 
     try {
-      $this->saveGroupWithProtectedFields($group);
+      $targetGroup = $group;
+      if ($this->lock !== NULL && $gid > 0) {
+        $freshGroup = $this->entityTypeManager->getStorage('group')->loadUnchanged($gid);
+        if ($freshGroup instanceof GroupInterface) {
+          $targetGroup = $freshGroup;
+        }
+      }
+
+      // Read-modify-write: load existing config, update only theme colors.
+      if ($hasTheme) {
+        $config = [];
+        if ($targetGroup->hasField('field_nuxt_config') && !$targetGroup->get('field_nuxt_config')->isEmpty()) {
+          $decoded = json_decode($targetGroup->get('field_nuxt_config')->value, TRUE);
+          if (is_array($decoded)) {
+            $config = $decoded;
+          }
+        }
+
+        if (!isset($config['theme']) || !is_array($config['theme'])) {
+          $config['theme'] = [];
+        }
+
+        $colorKeys = ['primary', 'secondary', 'neutral'];
+        foreach ($colorKeys as $key) {
+          if (isset($data['theme'][$key])) {
+            $config['theme'][$key] = $data['theme'][$key];
+          }
+        }
+
+        $targetGroup->set('field_nuxt_config', json_encode($config, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+      }
+
+      // Write custom CSS to the standalone field.
+      if ($hasCss && $targetGroup->hasField('field_custom_css')) {
+        $targetGroup->set('field_custom_css', $data['custom_css']);
+      }
+
+      $this->saveGroupWithProtectedFields($targetGroup);
     }
     catch (\Exception $e) {
       $this->getLogger('markaspot_nuxt')->error(
@@ -2248,6 +2284,11 @@ final class TenantSettingsController extends ControllerBase {
         ['@id' => $group->id(), '@message' => $e->getMessage()]
       );
       return new JsonResponse(['error' => 'Failed to save branding settings.'], 500);
+    }
+    finally {
+      if ($locked && $this->lock !== NULL) {
+        $this->lock->release($lockName);
+      }
     }
 
     $this->getLogger('markaspot_nuxt')->notice(
@@ -2278,6 +2319,7 @@ final class TenantSettingsController extends ControllerBase {
     return new JsonResponse([
       'jurisdiction_id' => (int) $group->id(),
       'fonts' => $this->jurisdictionFontService->getManagementData($group),
+      'fonts_editable' => $this->canManageCustomFonts(),
     ]);
   }
 
@@ -2292,6 +2334,10 @@ final class TenantSettingsController extends ControllerBase {
     $group = $this->loadJurisdictionGroup($jurisdiction_id);
     if (!$group) {
       return new JsonResponse(['error' => 'Jurisdiction not found.'], 404);
+    }
+
+    if (!$this->canManageCustomFonts()) {
+      return new JsonResponse(['error' => 'Custom font management is disabled on self-service workspaces.'], 403);
     }
 
     $slot = $request->request->get('slot');
@@ -2332,6 +2378,9 @@ final class TenantSettingsController extends ControllerBase {
     catch (FontStorageUnavailableException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 503);
     }
+    catch (ConflictHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 409);
+    }
     catch (AccessDeniedHttpException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 403);
     }
@@ -2361,6 +2410,7 @@ final class TenantSettingsController extends ControllerBase {
     return new JsonResponse([
       'jurisdiction_id' => (int) $group->id(),
       'fonts' => $fonts,
+      'fonts_editable' => $this->canManageCustomFonts(),
     ]);
   }
 
@@ -2375,6 +2425,10 @@ final class TenantSettingsController extends ControllerBase {
     $group = $this->loadJurisdictionGroup($jurisdiction_id);
     if (!$group) {
       return new JsonResponse(['error' => 'Jurisdiction not found.'], 404);
+    }
+
+    if (!$this->canManageCustomFonts()) {
+      return new JsonResponse(['error' => 'Custom font management is disabled on self-service workspaces.'], 403);
     }
 
     $data = json_decode($request->getContent(), TRUE);
@@ -2396,6 +2450,9 @@ final class TenantSettingsController extends ControllerBase {
     catch (\InvalidArgumentException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 422);
     }
+    catch (ConflictHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 409);
+    }
     catch (AccessDeniedHttpException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 403);
     }
@@ -2414,6 +2471,7 @@ final class TenantSettingsController extends ControllerBase {
     return new JsonResponse([
       'jurisdiction_id' => (int) $group->id(),
       'fonts' => $fonts,
+      'fonts_editable' => $this->canManageCustomFonts(),
     ]);
   }
 
@@ -2453,6 +2511,9 @@ final class TenantSettingsController extends ControllerBase {
     catch (\InvalidArgumentException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 422);
     }
+    catch (ConflictHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 409);
+    }
     catch (AccessDeniedHttpException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 403);
     }
@@ -2475,6 +2536,7 @@ final class TenantSettingsController extends ControllerBase {
     return new JsonResponse([
       'jurisdiction_id' => (int) $group->id(),
       'fonts' => $fonts,
+      'fonts_editable' => $this->canManageCustomFonts(),
     ]);
   }
 
@@ -2501,6 +2563,9 @@ final class TenantSettingsController extends ControllerBase {
     catch (\InvalidArgumentException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 422);
     }
+    catch (ConflictHttpException $e) {
+      return new JsonResponse(['error' => $e->getMessage()], 409);
+    }
     catch (AccessDeniedHttpException $e) {
       return new JsonResponse(['error' => $e->getMessage()], 403);
     }
@@ -2519,6 +2584,7 @@ final class TenantSettingsController extends ControllerBase {
     return new JsonResponse([
       'jurisdiction_id' => (int) $group->id(),
       'fonts' => $fonts,
+      'fonts_editable' => $this->canManageCustomFonts(),
     ]);
   }
 
@@ -3517,8 +3583,8 @@ final class TenantSettingsController extends ControllerBase {
       return 'CSS must not contain backslash escape sequences.';
     }
 
-    if (str_contains($css, '<') || str_contains($css, '>')) {
-      return 'CSS must not contain HTML angle brackets.';
+    if (str_contains($css, '<')) {
+      return 'CSS must not contain "<" characters.';
     }
 
     $stripped = preg_replace('~/\*[^*]*\*+(?:[^/*][^*]*\*+)*/~', '', $css);
@@ -3539,7 +3605,7 @@ final class TenantSettingsController extends ControllerBase {
       '/-moz-binding\b/i' => 'CSS must not contain -moz-binding properties.',
       '/javascript\s*:/i' => 'CSS must not contain javascript: URIs.',
       '/vbscript\s*:/i' => 'CSS must not contain vbscript: URIs.',
-      '/\b(?:url|(?:-[a-z]+-)?image-set)\s*\(/i' => 'CSS must not contain url() or image-set() references.',
+      '/\b(?:url|src|image|(?:-[a-z]+-)?image-set)\s*\(/i' => 'CSS must not contain url(), src(), image(), or image-set() references.',
     ];
 
     foreach ($checks as $pattern => $error) {
@@ -3567,6 +3633,13 @@ final class TenantSettingsController extends ControllerBase {
       return TRUE;
     }
     return $this->featureScopeResolver->allowsEnterpriseFeatures();
+  }
+
+  /**
+   * Checks whether the current user can upload or rename custom WOFF2 fonts.
+   */
+  private function canManageCustomFonts(): bool {
+    return $this->canEditCustomCss();
   }
 
   /**

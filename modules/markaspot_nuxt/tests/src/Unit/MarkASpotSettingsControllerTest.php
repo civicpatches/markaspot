@@ -3266,6 +3266,45 @@ class MarkASpotSettingsControllerTest extends UnitTestCase {
   }
 
   /**
+   * Self-service stacks suppress public customCss and theme.fonts output.
+   *
+   * @covers ::getMarkASpotSettings
+   */
+  public function testSelfServiceSuppressesCustomCssAndFontsOutput(): void {
+    $rawConfig = json_encode([
+      'theme' => [
+        'primary' => 'blue',
+        'customCss' => '.leaked-raw { color: red; }',
+      ],
+    ]);
+
+    // 1. Self-hosted emits field_custom_css (and drops raw theme.customCss).
+    new Settings(['markaspot_operating_mode' => 'self_hosted']);
+    $group = $this->createMockGroup([
+      'field_nuxt_config' => $rawConfig,
+      'field_custom_css' => '.header > .title { color: navy; }',
+    ], 1);
+    $this->groupStorage->method('load')->with(1)->willReturn($group);
+
+    $selfHostedResponse = $this->controller->getMarkASpotSettings(
+      Request::create('/api/mark-a-spot-settings?jurisdiction=1', 'GET')
+    );
+    $selfHostedData = json_decode($selfHostedResponse->getContent(), TRUE);
+    $this->assertSame('.header > .title { color: navy; }', $selfHostedData['theme']['customCss'] ?? NULL);
+
+    // 2. Shared SaaS self-service suppresses both field_custom_css and raw
+    // theme.customCss.
+    new Settings(['markaspot_operating_mode' => 'saas']);
+    $saasResponse = $this->controller->getMarkASpotSettings(
+      Request::create('/api/mark-a-spot-settings?jurisdiction=1', 'GET')
+    );
+    $saasData = json_decode($saasResponse->getContent(), TRUE);
+    $this->assertArrayNotHasKey('customCss', $saasData['theme'] ?? []);
+    $this->assertArrayNotHasKey('customCss', $saasData);
+    $this->assertArrayNotHasKey('fonts', $saasData['theme'] ?? []);
+  }
+
+  /**
    * Resets the Settings singleton so operating-mode overrides do not leak.
    */
   protected function tearDown(): void {
