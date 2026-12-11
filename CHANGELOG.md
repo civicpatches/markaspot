@@ -1,5 +1,15 @@
 # Changelog
 
+## [11.9.272](https://github.com/civicpatches/markaspot/compare/11.9.271...11.9.272) (2026-12-11)
+
+### Features
+
+* **nuxt:** harden custom css and add jurisdiction-scoped woff2 font delivery ([7e8250b](https://github.com/civicpatches/markaspot/commit/7e8250ba562f52c42070446297a5ff02a84a6174))
+
+### Bug Fixes
+
+* **nuxt:** harden custom css and woff2 font locking, gating, and teardown ([1e00614](https://github.com/civicpatches/markaspot/commit/1e006144fdbb12044f7ceb7921b1805f3adeae94))
+
 ## [11.9.271](https://github.com/civicpatches/markaspot/compare/11.9.270...11.9.271) (2026-12-08)
 
 ### Bug Fixes
