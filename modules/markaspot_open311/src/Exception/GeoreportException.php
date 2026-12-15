@@ -3,11 +3,16 @@
 namespace Drupal\markaspot_open311\Exception;
 
 use Drupal\Core\Entity\EntityConstraintViolationListInterface;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 /**
- * A class to represent a 400.
+ * HTTP-aware exception for Open311 GeoReport error responses.
+ *
+ * Implements HttpExceptionInterface so Drupal's ExceptionLoggingSubscriber
+ * classifies 4xx responses (including 429 rate limits) as client warnings
+ * rather than uncaught PHP server errors, while preserving 5xx error logging.
  */
-class GeoreportException extends \Exception {
+class GeoreportException extends \Exception implements HttpExceptionInterface {
 
   /**
    * The constraint violations associated with this exception.
@@ -22,6 +27,14 @@ class GeoreportException extends \Exception {
    * @var array
    */
   protected array $headers = [];
+
+  /**
+   * {@inheritdoc}
+   */
+  public function getStatusCode(): int {
+    $code = (int) $this->getCode();
+    return ($code >= 100 && $code <= 599) ? $code : 500;
+  }
 
   /**
    * Gets the constraint violations associated with this exception.
@@ -44,7 +57,7 @@ class GeoreportException extends \Exception {
   }
 
   /**
-   * Set the exceptopn code.
+   * Sets the exception code.
    *
    * @param int|string $code
    *   The code.
@@ -58,14 +71,17 @@ class GeoreportException extends \Exception {
   }
 
   /**
-   * Get http Headers.
+   * {@inheritdoc}
    */
-  public function getHeaders() {
+  public function getHeaders(): array {
     return $this->headers;
   }
 
   /**
-   * Set http headers.
+   * Sets HTTP headers to include on the response.
+   *
+   * @param array $headers
+   *   Associative array of HTTP response headers.
    *
    * @return $this
    */

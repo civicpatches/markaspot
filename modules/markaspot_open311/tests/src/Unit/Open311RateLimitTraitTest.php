@@ -15,6 +15,7 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Component\HttpFoundation\Session\Session;
 use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 /**
  * Tests the configurable, create-specific Open311 flood control (#474).
@@ -34,6 +35,10 @@ class Open311RateLimitTraitTest extends UnitTestCase {
    *   The current user's roles.
    * @param \Drupal\Core\Flood\FloodInterface $flood
    *   The flood mock.
+   * @param int|null $sessionUid
+   *   Optional session UID to attach to the request.
+   * @param bool $demo
+   *   Whether the account is a public one-click demo account.
    *
    * @return object
    *   The anonymous trait subject exposing the protected methods.
@@ -160,7 +165,9 @@ class Open311RateLimitTraitTest extends UnitTestCase {
       $this->fail('Expected a 429 GeoreportException.');
     }
     catch (GeoreportException $e) {
+      $this->assertInstanceOf(HttpExceptionInterface::class, $e);
       $this->assertSame(429, $e->getCode());
+      $this->assertSame(429, $e->getStatusCode());
       $headers = $e->getHeaders();
       $this->assertArrayHasKey('Retry-After', $headers);
       $this->assertGreaterThanOrEqual(60, (int) $headers['Retry-After']);

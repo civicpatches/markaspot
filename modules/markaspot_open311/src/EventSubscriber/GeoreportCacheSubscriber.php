@@ -73,6 +73,12 @@ class GeoreportCacheSubscriber implements EventSubscriberInterface {
       ]);
     }
 
+    if ($response->getStatusCode() === 429) {
+      $response->headers->set('Cache-Control', 'private, no-store');
+      $response->headers->set('X-Cache-Policy', 'private, no-store');
+      return;
+    }
+
     if ($this->isCredentialedRequest($request)) {
       $response->headers->set('Cache-Control', 'private, no-store');
       $response->headers->set('X-Cache-Policy', 'private, no-store');

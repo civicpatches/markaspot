@@ -123,6 +123,22 @@ class GeoreportCacheSubscriberTest extends UnitTestCase {
   /**
    * @covers ::onResponse
    */
+  public function testRateLimitedAnonymousResponseIsPrivateNoStore(): void {
+    $request = Request::create('/georeport/v2/requests.json', 'GET');
+    $response = new Response('{"error":{"code":429}}', 429, ['Retry-After' => '60']);
+    $event = new ResponseEvent($this->kernel, $request, HttpKernelInterface::MAIN_REQUEST, $response);
+
+    $this->subscriber->onResponse($event);
+
+    $this->assertStringContainsString('private', $response->headers->get('Cache-Control'));
+    $this->assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+    $this->assertSame('private, no-store', $response->headers->get('X-Cache-Policy'));
+    $this->assertSame('60', $response->headers->get('Retry-After'));
+  }
+
+  /**
+   * @covers ::onResponse
+   */
   public function testApiKeyRequestsArePrivateNoStore(): void {
     $request = Request::create('/georeport/v2/requests.json?api_key=secret', 'GET');
     $response = new Response('content', 200);

@@ -7,6 +7,7 @@ use Drupal\Core\Path\CurrentPathStack;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpKernel\Event\ExceptionEvent;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Symfony\Component\HttpKernel\KernelEvents;
 use Symfony\Component\Serializer\SerializerInterface;
 
@@ -51,7 +52,25 @@ class GeoreportEventSubscriber implements EventSubscriberInterface {
    */
   public static function getSubscribedEvents() {
     $events[KernelEvents::EXCEPTION][] = ['onException'];
+    // Handle expected 429 rate-limit exceptions before Drupal's
+    // ExceptionLoggingSubscriber (priority 50): Open311RateLimitTrait already
+    // logged the structured markaspot_open311 warning, so stopping propagation
+    // avoids redundant client-error logs while keeping 5xx exceptions logged.
+    $events[KernelEvents::EXCEPTION][] = ['onRateLimitException', 55];
     return $events;
+  }
+
+  /**
+   * Handles Open311 429 rate-limit exceptions before core exception logging.
+   *
+   * @param \Symfony\Component\HttpKernel\Event\ExceptionEvent $event
+   *   The exception event.
+   */
+  public function onRateLimitException(ExceptionEvent $event): void {
+    $exception = $event->getThrowable();
+    if ($exception instanceof GeoreportException && $exception->getStatusCode() === 429) {
+      $this->onException($event);
+    }
   }
 
   /**
@@ -107,16 +126,18 @@ class GeoreportEventSubscriber implements EventSubscriberInterface {
         $errors['error']['description'] = $exception->getMessage();
       }
 
-      $request_format = pathinfo($current_path, PATHINFO_EXTENSION);
-      $request_format = $request_format ?? 'html';
-
-      if ($request_format == 'json' || $request_format == 'xml') {
-        $content = $this->serializer->serialize($errors, $request_format);
+      $request_format = strtolower(pathinfo($current_path, PATHINFO_EXTENSION));
+      if ($request_format !== 'json' && $request_format !== 'xml') {
+        $request_format = 'json';
       }
 
-      // Create response, set status code etc.
+      $content = $this->serializer->serialize($errors, $request_format);
+
+      // Create response, set status code and forward exception headers
+      // (e.g. Retry-After on 429 responses).
       $status_code = ($exceptionCode == 0) ? 500 : $exceptionCode;
-      $response = new Response($content, $status_code);
+      $headers = $exception instanceof HttpExceptionInterface ? $exception->getHeaders() : [];
+      $response = new Response($content, $status_code, $headers);
       $response->headers->set('Content-Type', 'application/' . $request_format);
       $event->setResponse($response);
     }
