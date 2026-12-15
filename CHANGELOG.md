@@ -1,5 +1,11 @@
 # Changelog
 
+## [11.9.273](https://github.com/civicpatches/markaspot/compare/11.9.272...11.9.273) (2026-12-15)
+
+### Bug Fixes
+
+* **open311:** classify 429 exceptions as HTTP errors and forward Retry-After ([dc22e8f](https://github.com/civicpatches/markaspot/commit/dc22e8f48e128a38c468cc5c1f4dddd0b8ef4405))
+
 ## [11.9.272](https://github.com/civicpatches/markaspot/compare/11.9.271...11.9.272) (2026-12-11)
 
 ### Features
