@@ -1,0 +1,101 @@
+<?php
+
+/**
+ * @file
+ * Install, schema, and uninstall hooks for Mark-a-Spot Areas.
+ */
+
+declare(strict_types=1);
+
+/**
+ * Implements hook_schema().
+ *
+ * Defines the immutable decision audit table (markaspot_areas_decision).
+ * Stores no coordinates, free text, or reporter contact fields; still treated
+ * as derived report location metadata and purged on anonymization, deletion,
+ * and PII scrubbing.
+ */
+function markaspot_areas_schema(): array {
+  $schema['markaspot_areas_decision'] = [
+    'description' => 'Audit log of automatic area-based organisation assignment decisions per report revision.',
+    'fields' => [
+      'id' => [
+        'type' => 'serial',
+        'unsigned' => TRUE,
+        'not null' => TRUE,
+        'description' => 'Primary key.',
+      ],
+      'nid' => [
+        'type' => 'int',
+        'unsigned' => TRUE,
+        'not null' => TRUE,
+        'description' => 'Service request node ID.',
+      ],
+      'vid' => [
+        'type' => 'int',
+        'unsigned' => TRUE,
+        'not null' => TRUE,
+        'description' => 'Service request revision ID on which the assignment was persisted.',
+      ],
+      'root_jurisdiction_id' => [
+        'type' => 'int',
+        'unsigned' => TRUE,
+        'not null' => TRUE,
+        'description' => 'Root jurisdiction group ID owning the evaluated area set.',
+      ],
+      'area_set_revision_id' => [
+        'type' => 'int',
+        'unsigned' => TRUE,
+        'not null' => FALSE,
+        'description' => 'Evaluated markaspot_area_set revision ID.',
+      ],
+      'outcome' => [
+        'type' => 'varchar',
+        'length' => 32,
+        'not null' => TRUE,
+        'description' => 'Resolution outcome: assigned, fallback, not_applicable, or error.',
+      ],
+      'matched_rule_uuids' => [
+        'type' => 'text',
+        'size' => 'normal',
+        'not null' => TRUE,
+        'description' => 'JSON array of matched rule UUIDs.',
+      ],
+      'winning_rule_uuid' => [
+        'type' => 'varchar',
+        'length' => 64,
+        'not null' => FALSE,
+        'description' => 'UUID of the rule that determined the assigned organisation, if any.',
+      ],
+      'assigned_org_gid' => [
+        'type' => 'int',
+        'unsigned' => TRUE,
+        'not null' => FALSE,
+        'description' => 'Assigned organisation group ID, if any.',
+      ],
+      'reason_code' => [
+        'type' => 'varchar',
+        'length' => 64,
+        'not null' => TRUE,
+        'description' => 'Machine-readable reason code (e.g. area_match, boundary_tie_fallback).',
+      ],
+      'created' => [
+        'type' => 'int',
+        'unsigned' => TRUE,
+        'not null' => TRUE,
+        'description' => 'UNIX timestamp when the decision was recorded.',
+      ],
+    ],
+    'primary key' => ['id'],
+    'unique keys' => [
+      'nid_vid' => ['nid', 'vid'],
+    ],
+    'indexes' => [
+      'nid' => ['nid'],
+      'root_jurisdiction_id' => ['root_jurisdiction_id'],
+      'area_set_revision_id' => ['area_set_revision_id'],
+    ],
+  ];
+
+  return $schema;
+}

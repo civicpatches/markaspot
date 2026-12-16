@@ -1,0 +1,43 @@
+markaspot_areas.overview:
+  path: '/admin/config/markaspot/areas'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaOverviewController::overview'
+    _title: 'Geographic Areas'
+  requirements:
+    _markaspot_areas_access: 'overview'
+
+markaspot_areas.manage:
+  path: '/admin/config/markaspot/areas/{root_jurisdiction}'
+  defaults:
+    _form: '\Drupal\markaspot_areas\Form\AreaSetManageForm'
+    _title: 'Manage Areas & Rules'
+  requirements:
+    root_jurisdiction: '\d+'
+    _markaspot_areas_access: 'admin'
+
+markaspot_areas.import:
+  path: '/admin/config/markaspot/areas/{root_jurisdiction}/import'
+  defaults:
+    _form: '\Drupal\markaspot_areas\Form\AreaImportForm'
+    _title: 'Import GeoJSON'
+  requirements:
+    root_jurisdiction: '\d+'
+    _markaspot_areas_access: 'edit'
+
+markaspot_areas.simulate:
+  path: '/admin/config/markaspot/areas/{root_jurisdiction}/simulate'
+  defaults:
+    _form: '\Drupal\markaspot_areas\Form\AreaSimulateForm'
+    _title: 'Simulate Routing'
+  requirements:
+    root_jurisdiction: '\d+'
+    _markaspot_areas_access: 'view'
+
+markaspot_areas.revisions:
+  path: '/admin/config/markaspot/areas/{root_jurisdiction}/revisions'
+  defaults:
+    _form: '\Drupal\markaspot_areas\Form\AreaRevisionsForm'
+    _title: 'Revisions & Restore'
+  requirements:
+    root_jurisdiction: '\d+'
+    _markaspot_areas_access: 'admin'

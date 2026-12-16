@@ -3820,6 +3820,15 @@ function markaspot_group_node_presave(NodeInterface $node): void {
   }
 
   _markaspot_group_rederive_org_on_category_change($node);
+
+  // Capture raw submitted organisation IDs in original field order before
+  // presave filtering so markaspot_areas can fail closed on unauthorized values
+  // and preserve caller-specified primary ordering on authorized multi-org
+  // submissions (only for new intake saves).
+  $raw_org_ids_before_filter = $node->isNew()
+    ? _markaspot_group_field_target_ids_ordered($node, 'field_organisation')
+    : [];
+
   _markaspot_group_filter_organisation_field_by_jurisdiction($node, TRUE);
 
   // Get ALL new organisation group IDs from the multi-value field.
@@ -3841,6 +3850,14 @@ function markaspot_group_node_presave(NodeInterface $node): void {
   // For new nodes, we can't sync yet - need to wait until after save.
   // The relationships will be created in hook_node_insert.
   if ($node->isNew()) {
+    // Phase 1 of optional geographic area routing: validate and pin active
+    // revision before the first DB write so errors abort cleanly before
+    // relationships or notifications can run.
+    if (\Drupal::hasService('markaspot_areas.intake')) {
+      \Drupal::service('markaspot_areas.intake')->onNodePresave($node, $raw_org_ids_before_filter);
+      $new_group_ids = _markaspot_group_field_target_ids($node, 'field_organisation');
+    }
+
     // Store the group IDs for later processing in hook_node_insert.
     $node->_markaspot_group_pending_sync = $new_group_ids;
     return;
@@ -4285,6 +4302,20 @@ function _markaspot_group_field_target_ids(NodeInterface $node, string $field_na
 }
 
 /**
+ * Gets unique integer target IDs from an entity reference field in field order.
+ */
+function _markaspot_group_field_target_ids_ordered(NodeInterface $node, string $field_name): array {
+  if (!$node->hasField($field_name) || $node->get($field_name)->isEmpty()) {
+    return [];
+  }
+
+  return array_values(array_unique(array_filter(
+    array_map('intval', array_column($node->get($field_name)->getValue(), 'target_id')),
+    static fn(int $id): bool => $id > 0,
+  )));
+}
+
+/**
  * Checks whether service requests are restricted to one organisation.
  */
 function _markaspot_group_single_organisation_assignment_enabled(): bool {
@@ -4588,8 +4619,12 @@ function markaspot_group_node_insert(NodeInterface $node): void {
   // 1. Auto-assign to sub-jurisdictions based on geographic boundaries.
   // Returns the child jur group ID (int) or FALSE if no sub-jur matched.
   // Run this BEFORE org derivation so we know which jurisdiction to check
-  // for jurisdiction-specific org assignments.
-  $child_jur_id = _markaspot_group_assign_sub_jurisdictions($node);
+  // for jurisdiction-specific org assignments. Skip boundary matching when
+  // markaspot_areas Phase 1 determined the coordinates are synthetic defaults.
+  $child_jur_id = !empty($node->_markaspot_areas_skip_synthetic_sub_jur)
+    ? FALSE
+    : _markaspot_group_assign_sub_jurisdictions($node);
+  unset($node->_markaspot_areas_skip_synthetic_sub_jur);
 
   // 2. Set field_jurisdiction based on configured strategy before any
   // organisation-derived assignment can trust submitted field_organisation.
@@ -4625,15 +4660,35 @@ function markaspot_group_node_insert(NodeInterface $node): void {
     _markaspot_group_assign_root_jurisdiction($node);
   }
 
-  // 4. Derive organisation from category if not already set.
+  // 4. Derive organisation from active geographic area rules (Phase 2) or
+  //    fall back to category derivation if no area rule applies.
   //    Replaces ECA rule process_apply_group which read
   //    [node:field_category:entity:field_category_gid].
   //    Now jurisdiction-aware: use the resolved field_jurisdiction so root
   //    and child requests both check org field_service_categories before
   //    falling back to the category's field_category_gid.
   $org_derived = FALSE;
+  $org_group_id = NULL;
+  $area_decision = NULL;
+  $area_assigned = FALSE;
   $filtered_org_ids = [];
-  if ($node->hasField('field_organisation') && $node->get('field_organisation')->isEmpty()) {
+  if (isset($node->_markaspot_areas_pending_decision) && \Drupal::hasService('markaspot_areas.intake')) {
+    $area_decision = \Drupal::service('markaspot_areas.intake')
+      ->verifyPinnedDecisionOnInsert($node, $node->_markaspot_areas_pending_decision);
+    if ($area_decision !== NULL
+      && $area_decision->hasAssignedOrganisation()
+      && $area_decision->orgGid !== NULL
+      && $node->hasField('field_organisation')
+      && $node->get('field_organisation')->isEmpty()) {
+      $org_group_id = $area_decision->orgGid;
+      $node->set('field_organisation', ['target_id' => $org_group_id]);
+      $node->_markaspot_group_pending_sync = [$org_group_id];
+      $org_derived = TRUE;
+      $area_assigned = TRUE;
+    }
+  }
+
+  if (!$org_derived && $node->hasField('field_organisation') && $node->get('field_organisation')->isEmpty()) {
     $org_jurisdiction_id = _markaspot_group_node_jurisdiction_id($node) ?? ($child_jur_id ?: NULL);
     $org_group_id = _markaspot_group_derive_org_from_category($node, $org_jurisdiction_id);
     if ($org_group_id) {
@@ -4647,6 +4702,12 @@ function markaspot_group_node_insert(NodeInterface $node): void {
     _markaspot_group_filter_organisation_field_by_jurisdiction($node, TRUE);
     $filtered_org_ids = _markaspot_group_field_target_ids($node, 'field_organisation');
     $node->_markaspot_group_pending_sync = $filtered_org_ids;
+    if ($area_assigned && !in_array((int) $org_group_id, $filtered_org_ids, TRUE)) {
+      throw new EntityStorageException(sprintf(
+        'Geographic area target organisation %d was rejected by jurisdiction filter.',
+        (int) $org_group_id,
+      ));
+    }
     if ($org_derived && !in_array((int) $org_group_id, $filtered_org_ids, TRUE)) {
       $org_derived = FALSE;
     }
@@ -4688,19 +4749,85 @@ function markaspot_group_node_insert(NodeInterface $node): void {
     _markaspot_group_reconcile_service_request_relationships($node);
   }
 
+  // Record the immutable geographic area decision against the final persisted
+  // node revision ID (no-op when no area set evaluated this request or when
+  // another presave hook already owned field_organisation).
+  if ($area_decision !== NULL && \Drupal::hasService('markaspot_areas.intake')) {
+    \Drupal::service('markaspot_areas.intake')->recordDecisionOnInsert($node, $area_decision, $area_assigned);
+  }
+
   // A category-derived organisation reaches storage only with the save in
   // step 6. The relationship created in step 5 loads the request from storage
   // in its insert hook, finds no organisation in field_organisation and stays
   // silent, so citizen reports routed by category never notified their
-  // organisation. Notify here, after the save; the once-guard keeps a writer
-  // that was already notified from receiving a second mail, and an active
-  // legacy notification ECA still sends instead.
-  if ($org_derived && !_markaspot_group_has_active_org_notification_eca()) {
-    _markaspot_group_notify_organisation($node, $filtered_org_ids);
-  }
+  // organisation. Notify here, after the save; for area-assigned reports inside
+  // an active database transaction, defer all intake notifications until root
+  // commit so a rolled-back transaction or savepoint never emits emails.
+  $should_notify_org = $org_derived && !_markaspot_group_has_active_org_notification_eca();
+  if ($area_assigned && \Drupal::database()->inTransaction()) {
+    $notify_nid = (int) $node->id();
+    $notify_vid = (int) $node->getRevisionId();
+    $notify_orgs = $should_notify_org ? $filtered_org_ids : [];
+    $pending_team_id = !empty($node->_markaspot_group_pending_assigned_team_notification)
+      ? (int) $node->_markaspot_group_pending_assigned_team_notification
+      : 0;
+    unset($node->_markaspot_group_pending_assigned_team_notification);
 
-  _markaspot_group_notify_pending_assigned_team($node);
-  _markaspot_group_notify_assignee_once($node, TRUE);
+    \Drupal::database()->transactionManager()->addPostTransactionCallback(
+      static function (bool $success) use ($notify_nid, $notify_vid, $notify_orgs, $pending_team_id): void {
+        if (!$success) {
+          return;
+        }
+        // Verify directly against committed SQL tables (bypassing both
+        // memoryCache and persistent cache.entity) so a rolled-back nested
+        // savepoint inside a committed outer transaction never emits a
+        // phantom notification email.
+        $database = \Drupal::database();
+        $committed_vid = $database->select('node', 'n')
+          ->fields('n', ['vid'])
+          ->condition('n.nid', $notify_nid)
+          ->execute()
+          ?->fetchField();
+        if ($committed_vid === FALSE || (int) $committed_vid < $notify_vid) {
+          return;
+        }
+
+        $storage = \Drupal::entityTypeManager()->getStorage('node');
+        $storage->resetCache([$notify_nid]);
+        $committed = $storage->loadUnchanged($notify_nid);
+        if (!$committed instanceof NodeInterface) {
+          return;
+        }
+
+        if ($notify_orgs !== []) {
+          $committed_orgs = array_map('intval', $database->select('node__field_organisation', 'o')
+            ->fields('o', ['field_organisation_target_id'])
+            ->condition('o.entity_id', $notify_nid)
+            ->condition('o.deleted', 0)
+            ->execute()
+            ->fetchCol());
+          $still_assigned = array_values(array_intersect($notify_orgs, $committed_orgs));
+          if ($still_assigned !== []) {
+            _markaspot_group_notify_organisation($committed, $still_assigned);
+          }
+        }
+
+        if ($pending_team_id > 0) {
+          $committed->_markaspot_group_pending_assigned_team_notification = $pending_team_id;
+          _markaspot_group_notify_pending_assigned_team($committed);
+        }
+
+        _markaspot_group_notify_assignee_once($committed, TRUE);
+      }
+    );
+  }
+  else {
+    if ($should_notify_org) {
+      _markaspot_group_notify_organisation($node, $filtered_org_ids);
+    }
+    _markaspot_group_notify_pending_assigned_team($node);
+    _markaspot_group_notify_assignee_once($node, TRUE);
+  }
 }
 
 /**
@@ -7510,12 +7637,11 @@ function _markaspot_group_assign_root_jurisdiction(NodeInterface $node): void {
 }
 
 /**
- * Assigns a service request to sub-jurisdictions based on boundaries.
+ * Auto-assigns a service_request node to matching sub-jurisdictions.
  *
- * Loads all jurisdiction groups with a field_boundary, checks if the node's
- * coordinates fall within each boundary polygon, and creates group
- * relationships for matches. Skips top-level jurisdictions (assigned by
- * _markaspot_group_assign_root_jurisdiction).
+ * Checks jurisdiction groups with field_boundary polygons and assigns the
+ * node to any sub-jurisdiction (those with field_parent_jurisdiction set)
+ * whose boundary contains the node's coordinates.
  *
  * @param \Drupal\node\NodeInterface $node
  *   The service_request node.
@@ -7558,8 +7684,13 @@ function _markaspot_group_assign_sub_jurisdictions(NodeInterface $node): int|fal
     return FALSE;
   }
 
+  $etm = \Drupal::entityTypeManager();
+  if ($etm->getStorage('field_storage_config')->load('group.field_boundary') === NULL) {
+    return FALSE;
+  }
+
   // Load only boundary candidates inside the verified root tree.
-  $group_storage = \Drupal::entityTypeManager()->getStorage('group');
+  $group_storage = $etm->getStorage('group');
   $group_id_key = $group_storage->getEntityType()->getKey('id');
   $group_query = $group_storage->getQuery()
     ->accessCheck(FALSE)
@@ -7574,10 +7705,7 @@ function _markaspot_group_assign_sub_jurisdictions(NodeInterface $node): int|fal
 
   $groups = $group_storage->loadMultiple($group_ids);
   $plugin_id = 'group_node:service_request';
-  $relationship_storage = \Drupal::entityTypeManager()->getStorage('group_relationship');
-  // Collect all matched child jurisdiction IDs (nested boundaries can match
-  // multiple levels, e.g. both "Bournemouth Town Council" and "Queens Park
-  // Ward" when the point lies inside the ward polygon).
+  $relationship_storage = $etm->getStorage('group_relationship');
   $matched_child_jur_ids = [];
 
   foreach ($groups as $group) {
@@ -7647,29 +7775,151 @@ function _markaspot_group_assign_sub_jurisdictions(NodeInterface $node): int|fal
     return FALSE;
   }
 
-  // When multiple child jurisdictions match (nested boundaries), find the
-  // most specific one: the deepest in the hierarchy. A child whose ID is
-  // referenced as parent by another match is NOT the deepest.
-  if (count($matched_child_jur_ids) === 1) {
-    return $matched_child_jur_ids[0];
+  $picked = _markaspot_group_pick_deepest_sub_jurisdictions($matched_child_jur_ids);
+  return $picked['deepest_id'];
+}
+
+/**
+ * Evaluates matching sub-jurisdiction boundaries for a node without writes.
+ *
+ * Used by Phase 1 presave checks (optional markaspot_areas) without creating
+ * any group relationships prior to the first save.
+ *
+ * @param \Drupal\node\NodeInterface $node
+ *   The service_request node.
+ *
+ * @return array{
+ *   root_id: ?int,
+ *   matched_ids: int[],
+ *   deepest_id: int|false,
+ *   ambiguous_leaves: bool,
+ *   has_coordinates: bool
+ * }
+ *   Pure boundary resolution summary.
+ */
+function _markaspot_group_resolve_sub_jurisdictions(NodeInterface $node, ?int $verified_root_id = NULL): array {
+  $empty = [
+    'root_id' => NULL,
+    'matched_ids' => [],
+    'deepest_id' => FALSE,
+    'ambiguous_leaves' => FALSE,
+    'has_coordinates' => FALSE,
+  ];
+
+  if (!$node->hasField('field_geolocation') || $node->get('field_geolocation')->isEmpty()) {
+    return $empty;
   }
 
-  $matched_groups = $group_storage->loadMultiple($matched_child_jur_ids);
+  $geolocation = $node->get('field_geolocation')->first();
+  $lat = (float) $geolocation->get('lat')->getValue();
+  $lng = (float) $geolocation->get('lng')->getValue();
+
+  if ($lat === 0.0 && $lng === 0.0) {
+    return $empty;
+  }
+
+  $empty['has_coordinates'] = TRUE;
+
+  $scope_root_id = ($verified_root_id !== NULL && $verified_root_id > 0)
+    ? $verified_root_id
+    : _markaspot_group_boundary_scope_root($node);
+  if ($scope_root_id === NULL) {
+    return $empty;
+  }
+
+  /** @var \Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface $hierarchy_resolver */
+  $hierarchy_resolver = \Drupal::service('markaspot_group.organisation_hierarchy_resolver');
+  $candidate_ids = $hierarchy_resolver->getDescendantIds($scope_root_id);
+  $etm = \Drupal::entityTypeManager();
+  if ($candidate_ids === [] || $etm->getStorage('field_storage_config')->load('group.field_boundary') === NULL) {
+    return [
+      'root_id' => $scope_root_id,
+      'matched_ids' => [],
+      'deepest_id' => FALSE,
+      'ambiguous_leaves' => FALSE,
+      'has_coordinates' => TRUE,
+    ];
+  }
+
+  $group_storage = $etm->getStorage('group');
+  $group_id_key = $group_storage->getEntityType()->getKey('id');
+  $group_ids = $group_storage->getQuery()
+    ->accessCheck(FALSE)
+    ->condition('type', _markaspot_group_jurisdiction_group_type())
+    ->exists('field_boundary')
+    ->condition($group_id_key, $candidate_ids, 'IN')
+    ->execute();
+
+  if (empty($group_ids)) {
+    return [
+      'root_id' => $scope_root_id,
+      'matched_ids' => [],
+      'deepest_id' => FALSE,
+      'ambiguous_leaves' => FALSE,
+      'has_coordinates' => TRUE,
+    ];
+  }
+
+  $matched_child_jur_ids = [];
+  foreach ($group_storage->loadMultiple($group_ids) as $group) {
+    if ($group->get('field_boundary')->isEmpty()
+      || !$group->hasField('field_parent_jurisdiction')
+      || $group->get('field_parent_jurisdiction')->isEmpty()) {
+      continue;
+    }
+
+    $boundary = GeoJsonBoundary::fromJson($group->get('field_boundary')->value);
+    if ($boundary && $boundary->contains($lng, $lat)) {
+      $matched_child_jur_ids[] = (int) $group->id();
+    }
+  }
+
+  $picked = _markaspot_group_pick_deepest_sub_jurisdictions($matched_child_jur_ids);
+  return [
+    'root_id' => $scope_root_id,
+    'matched_ids' => $matched_child_jur_ids,
+    'deepest_id' => $picked['deepest_id'],
+    'ambiguous_leaves' => $picked['ambiguous_leaves'],
+    'has_coordinates' => TRUE,
+  ];
+}
+
+/**
+ * Picks the deepest leaf sub-jurisdiction(s) from a list of matched child IDs.
+ *
+ * @param int[] $matched_child_jur_ids
+ *   Matched child jurisdiction group IDs.
+ *
+ * @return array{deepest_id: int|false, ambiguous_leaves: bool}
+ *   Deepest child ID (or FALSE if empty) and ambiguity flag for sibling leaves.
+ */
+function _markaspot_group_pick_deepest_sub_jurisdictions(array $matched_child_jur_ids): array {
+  if ($matched_child_jur_ids === []) {
+    return ['deepest_id' => FALSE, 'ambiguous_leaves' => FALSE];
+  }
+  if (count($matched_child_jur_ids) === 1) {
+    return ['deepest_id' => $matched_child_jur_ids[0], 'ambiguous_leaves' => FALSE];
+  }
+
+  $group_storage = \Drupal::entityTypeManager()->getStorage('group');
   $parent_ids_in_set = [];
-  foreach ($matched_groups as $g) {
+  foreach ($group_storage->loadMultiple($matched_child_jur_ids) as $g) {
     if ($g->hasField('field_parent_jurisdiction') && !$g->get('field_parent_jurisdiction')->isEmpty()) {
       $parent_ids_in_set[(int) $g->get('field_parent_jurisdiction')->target_id] = TRUE;
     }
   }
-  // The deepest is the one that is NOT a parent of any other match.
+
+  $leaves = [];
   foreach ($matched_child_jur_ids as $id) {
     if (!isset($parent_ids_in_set[$id])) {
-      return $id;
+      $leaves[] = $id;
     }
   }
 
-  // Fallback: return first match if all are parents (shouldn't happen).
-  return $matched_child_jur_ids[0];
+  return [
+    'deepest_id' => $leaves !== [] ? $leaves[0] : $matched_child_jur_ids[0],
+    'ambiguous_leaves' => count($leaves) > 1,
+  ];
 }
 
 /**

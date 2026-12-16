@@ -1,0 +1,111 @@
+services:
+  markaspot_areas.crs_transformer:
+    class: Drupal\markaspot_areas\Geometry\CrsTransformer
+
+  markaspot_areas.topology_engine:
+    class: Drupal\markaspot_areas\Geometry\TopologyEngine
+
+  markaspot_areas.geojson_normalizer:
+    class: Drupal\markaspot_areas\Geometry\GeoJsonNormalizer
+    arguments:
+      - '@markaspot_areas.crs_transformer'
+      - '@markaspot_areas.topology_engine'
+
+  markaspot_areas.access_policy:
+    class: Drupal\markaspot_areas\Service\AreaAccessPolicy
+    arguments:
+      - '@entity_type.manager'
+      - '@markaspot_group.organisation_hierarchy_resolver'
+      - '@config.factory'
+      - '@current_user'
+      - '@account_switcher'
+
+  markaspot_areas.target_validator:
+    class: Drupal\markaspot_areas\Service\AreaTargetValidator
+    arguments:
+      - '@entity_type.manager'
+      - '@markaspot_group.organisation_hierarchy_resolver'
+      - '@config.factory'
+      - '@current_user'
+      - '@account_switcher'
+      - '@markaspot_areas.access_policy'
+
+  markaspot_areas.runtime_loader:
+    class: Drupal\markaspot_areas\Service\AreaRuntimeDocumentLoader
+    public: false
+    arguments:
+      - '@entity_type.manager'
+      - '@database'
+      - '@cache.default'
+      - '@cache_tags.invalidator'
+
+  markaspot_areas.set_manager:
+    class: Drupal\markaspot_areas\Service\AreaSetManager
+    arguments:
+      - '@entity_type.manager'
+      - '@database'
+      - '@markaspot_areas.runtime_loader'
+      - '@datetime.time'
+      - '@markaspot_areas.access_policy'
+      - '@markaspot_areas.target_validator'
+      - '@markaspot_areas.topology_engine'
+      - '@current_user'
+      - '@account_switcher'
+
+  markaspot_areas.import:
+    class: Drupal\markaspot_areas\Service\AreaImportService
+    arguments:
+      - '@markaspot_areas.geojson_normalizer'
+      - '@markaspot_areas.access_policy'
+      - '@markaspot_areas.set_manager'
+      - '@uuid'
+
+  markaspot_areas.resolver:
+    class: Drupal\markaspot_areas\Service\AreaResolver
+    arguments:
+      - '@markaspot_areas.set_manager'
+      - '@markaspot_areas.runtime_loader'
+      - '@markaspot_areas.target_validator'
+      - '@markaspot_areas.access_policy'
+      - '@markaspot_areas.crs_transformer'
+      - '@markaspot_areas.topology_engine'
+
+  markaspot_areas.decision_recorder:
+    class: Drupal\markaspot_areas\Service\AreaDecisionRecorder
+    arguments:
+      - '@database'
+      - '@markaspot_areas.access_policy'
+      - '@datetime.time'
+      - '@entity_type.manager'
+
+  markaspot_areas.node_context_builder:
+    class: Drupal\markaspot_areas\Service\AreaNodeContextBuilder
+    arguments:
+      - '@entity_type.manager'
+      - '@markaspot_group.organisation_hierarchy_resolver'
+      - '@config.factory'
+      - '@markaspot_areas.access_policy'
+      - '@?markaspot_facility.manager'
+
+  markaspot_areas.intake:
+    class: Drupal\markaspot_areas\Service\AreaIntakeHandler
+    arguments:
+      - '@markaspot_areas.node_context_builder'
+      - '@markaspot_areas.set_manager'
+      - '@markaspot_areas.resolver'
+      - '@markaspot_areas.decision_recorder'
+      - '@markaspot_areas.target_validator'
+      - '@database'
+      - '@current_user'
+      - '@entity_type.manager'
+      - '@markaspot_group.organisation_hierarchy_resolver'
+      - '@config.factory'
+      - '@logger.factory'
+      - '@?markaspot_dashboard.split_context'
+
+  markaspot_areas.route_access_check:
+    class: Drupal\markaspot_areas\Access\AreaRouteAccessCheck
+    arguments:
+      - '@markaspot_areas.access_policy'
+    tags:
+      - { name: access_check, applies_to: _markaspot_areas_access }

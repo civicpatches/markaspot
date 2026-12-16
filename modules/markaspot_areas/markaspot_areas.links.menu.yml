@@ -1,0 +1,6 @@
+markaspot_areas.overview:
+  title: 'Areas'
+  description: 'Manage geographic routing areas, rules, simulations, and revisions per root jurisdiction.'
+  route_name: markaspot_areas.overview
+  parent: system.admin_config_services
+  weight: 25

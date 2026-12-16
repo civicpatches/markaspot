@@ -6,8 +6,11 @@ use Psr\Log\NullLogger;
 use Drupal\markaspot_vision\Service\ScreeningMarker;
 use Drupal\markaspot_ai\Utility\BlurPolicy;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Drupal\Core\Access\AccessibleInterface;
+use Drupal\Core\Access\AccessResultInterface;
 use Drupal\Core\Database\Connection;
 use Drupal\Core\File\FileExists;
+use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupMembership;
 use Drupal\image\ImageStyleInterface;
@@ -2298,7 +2301,8 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
     // Use a static cache for this node's details to avoid recalculation on repeated calls.
     // Include langcode in cache key to properly cache translated content.
     static $serviceRequestCache = [];
-    $cacheKey = $node->id() . '_' . $langcode . '_' . $extendedRole . '_' . md5(serialize($parameters));
+    $cacheUid = $extendedRole === 'anonymous' ? '0' : (string) $this->currentUser->id();
+    $cacheKey = $node->id() . '_' . $langcode . '_' . $extendedRole . '_' . $cacheUid . '_' . md5(serialize($parameters));
 
     if (isset($serviceRequestCache[$cacheKey])) {
       return $serviceRequestCache[$cacheKey];
@@ -2442,8 +2446,20 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
     // visible to all users when configured via response_visibility.
     $visibilityConfig = $this->configFactory->get('markaspot_open311.settings')->get('response_visibility') ?? [];
 
-    $showOrganisation = $extendedRole === 'manager'
-      || !empty($visibilityConfig['public_organisation']);
+    $orgFieldForbidden = FALSE;
+    if ($node->hasField('field_organisation')) {
+      $orgField = $node->get('field_organisation');
+      if ($orgField instanceof AccessibleInterface) {
+        $orgFieldAccessAccount = $extendedRole === 'anonymous'
+          ? new AnonymousUserSession()
+          : $this->currentUser;
+        $orgFieldAccess = $orgField->access('view', $orgFieldAccessAccount, TRUE);
+        $orgFieldForbidden = $orgFieldAccess instanceof AccessResultInterface
+          && $orgFieldAccess->isForbidden();
+      }
+    }
+    $showOrganisation = !$orgFieldForbidden
+      && ($extendedRole === 'manager' || !empty($visibilityConfig['public_organisation']));
     $includeOrganisationJurisdiction = $extendedRole === 'manager'
       || !empty($visibilityConfig['public_jurisdiction']);
     if ($showOrganisation && $node->hasField('field_organisation') && !$node->get('field_organisation')->isEmpty()) {

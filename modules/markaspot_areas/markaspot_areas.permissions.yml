@@ -1,0 +1,17 @@
+view markaspot areas:
+  title: 'View Mark-a-Spot geographic areas'
+  description: 'View and simulate geographic routing areas within an administered root jurisdiction.'
+
+edit markaspot areas:
+  title: 'Edit Mark-a-Spot geographic areas'
+  description: 'Import GeoJSON and edit geographic routing drafts within an administered root jurisdiction.'
+
+publish markaspot areas:
+  title: 'Publish Mark-a-Spot geographic areas'
+  description: 'Publish geographic routing drafts and restore historical revisions as drafts within an administered root jurisdiction.'
+  restrict access: true
+
+view markaspot areas decisions:
+  title: 'View Mark-a-Spot area routing decisions'
+  description: 'Inspect recorded area routing decisions on reports the user can access within an administered root jurisdiction.'
+  restrict access: true

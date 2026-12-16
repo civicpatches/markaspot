@@ -68,6 +68,9 @@ const SCRUB_PURGE_TABLES = [
   // Unverified workspace signups: mail address, live verification token and
   // the accepted text versions.
   'markaspot_fastmap_pending',
+  // Derived area routing decisions: rule IDs combined with historical areas
+  // can narrow down the report location after anonymization.
+  'markaspot_areas_decision',
 ];
 
 // Where markaspot_vision keeps unblurred photo originals for staff.

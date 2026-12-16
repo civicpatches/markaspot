@@ -89,6 +89,13 @@ class FacilityManager {
   private \SplObjectStorage $resolvedFacilityOwners;
 
   /**
+   * Tracks organisation IDs stamped by exclusive facility derivation.
+   *
+   * @var \SplObjectStorage<\Drupal\node\NodeInterface, int>
+   */
+  private \SplObjectStorage $assignedOrganisations;
+
+  /**
    * Constructs the facility manager.
    */
   public function __construct(
@@ -106,6 +113,7 @@ class FacilityManager {
     $this->hierarchyResolver = $hierarchy_resolver;
     $this->addressLocks = new \SplObjectStorage();
     $this->resolvedFacilityOwners = new \SplObjectStorage();
+    $this->assignedOrganisations = new \SplObjectStorage();
   }
 
   /**
@@ -293,6 +301,8 @@ class FacilityManager {
    * Applies facility-derived geodata and address to a service request node.
    */
   public function applyToServiceRequest(NodeInterface $node): void {
+    $this->assignedOrganisations->detach($node);
+
     if (
           $node->bundle() !== 'service_request'
           || !$node->hasField('field_facility')
@@ -655,6 +665,23 @@ class FacilityManager {
     }
 
     $node->set('field_organisation', [['target_id' => $organisation_id]]);
+    $this->assignedOrganisations[$node] = $organisation_id;
+  }
+
+  /**
+   * Returns the organisation ID stamped on $node by exclusive facility routing.
+   *
+   * @param \Drupal\node\NodeInterface $node
+   *   The service_request node in its current save lifecycle.
+   *
+   * @return int|null
+   *   The stamped organisation group ID, or NULL if facility did not assign one.
+   */
+  public function getAssignedOrganisationId(NodeInterface $node): ?int {
+    if (!$this->assignedOrganisations->contains($node)) {
+      return NULL;
+    }
+    return (int) $this->assignedOrganisations[$node];
   }
 
   /**

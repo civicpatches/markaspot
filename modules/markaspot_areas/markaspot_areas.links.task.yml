@@ -1,0 +1,23 @@
+markaspot_areas.manage_tab:
+  route_name: markaspot_areas.manage
+  title: 'Areas & Rules'
+  base_route: markaspot_areas.manage
+  weight: 0
+
+markaspot_areas.import_tab:
+  route_name: markaspot_areas.import
+  title: 'Import GeoJSON'
+  base_route: markaspot_areas.manage
+  weight: 10
+
+markaspot_areas.simulate_tab:
+  route_name: markaspot_areas.simulate
+  title: 'Simulate'
+  base_route: markaspot_areas.manage
+  weight: 20
+
+markaspot_areas.revisions_tab:
+  route_name: markaspot_areas.revisions
+  title: 'Revisions'
+  base_route: markaspot_areas.manage
+  weight: 30

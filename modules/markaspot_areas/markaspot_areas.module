@@ -1,0 +1,272 @@
+<?php
+
+/**
+ * @file
+ * Hooks for the Mark-a-Spot Areas module.
+ *
+ * Implements derived-data erasure hooks (anonymization, archive backfill,
+ * node/revision deletion). Intake routing is integrated cleanly through the
+ * two-phase markaspot_group presave/insert pipeline without adding a separate
+ * node_insert save loop.
+ */
+
+declare(strict_types=1);
+
+use Drupal\Core\Access\AccessResult;
+use Drupal\Core\Access\AccessResultInterface;
+use Drupal\Core\Database\Query\SelectInterface;
+use Drupal\Core\Entity\EntityInterface;
+use Drupal\Core\Field\FieldDefinitionInterface;
+use Drupal\Core\Field\FieldItemList;
+use Drupal\Core\Field\FieldItemListInterface;
+use Drupal\Core\Session\AccountInterface;
+use Drupal\geolocation\Plugin\Field\FieldType\GeolocationItem;
+use Drupal\markaspot_areas\Field\TrackedGeolocationFieldItemList;
+use Drupal\markaspot_areas\Field\TrackedGeolocationItem;
+use Drupal\node\NodeInterface;
+
+/**
+ * Implements hook_field_info_alter().
+ *
+ * Tracks whether geolocation values came solely from field default_value so
+ * omitted coordinates, metadata-only mutations, and partial single-axis writes
+ * are reliably distinguished from explicit coordinate pairs across Drupal,
+ * JSON:API, and Open311.
+ */
+function markaspot_areas_field_info_alter(array &$info): void {
+  if (isset($info['geolocation'])) {
+    if (ltrim((string) ($info['geolocation']['list_class'] ?? FieldItemList::class), '\\') === FieldItemList::class) {
+      $info['geolocation']['list_class'] = TrackedGeolocationFieldItemList::class;
+    }
+    if (ltrim((string) ($info['geolocation']['class'] ?? ''), '\\') === GeolocationItem::class) {
+      $info['geolocation']['class'] = TrackedGeolocationItem::class;
+    }
+  }
+}
+
+/**
+ * Implements hook_module_implements_alter().
+ *
+ * Guarantees markaspot_facility presave runs before markaspot_group presave so
+ * exclusive facility coordinates and organisation provenance are stamped before
+ * geographic area routing evaluates a new service request.
+ */
+function markaspot_areas_module_implements_alter(array &$implementations, string $hook): void {
+  if ($hook === 'node_presave'
+    && isset($implementations['markaspot_facility'], $implementations['markaspot_group'])) {
+    $ordered = [];
+    foreach ($implementations as $module => $group) {
+      if ($module === 'markaspot_facility') {
+        continue;
+      }
+      if ($module === 'markaspot_group') {
+        $ordered['markaspot_facility'] = $implementations['markaspot_facility'];
+      }
+      $ordered[$module] = $group;
+    }
+    $implementations = $ordered;
+  }
+}
+
+/**
+ * Implements hook_entity_field_access().
+ *
+ * Prevents public or unauthorized responses (JSON:API, Open311, entity views)
+ * from disclosing internal routing recipients stored on field_organisation for
+ * reports belonging to a root jurisdiction with geographic area routing.
+ */
+function markaspot_areas_entity_field_access(
+  string $operation,
+  FieldDefinitionInterface $field_definition,
+  AccountInterface $account,
+  ?FieldItemListInterface $items = NULL,
+): AccessResultInterface {
+  if (($operation !== 'view' && $operation !== 'edit')
+    || $field_definition->getTargetEntityTypeId() !== 'node'
+    || $field_definition->getName() !== 'field_organisation') {
+    return AccessResult::neutral();
+  }
+
+  /** @var \Drupal\markaspot_areas\Service\AreaAccessPolicy $policy */
+  $policy = \Drupal::service('markaspot_areas.access_policy');
+  /** @var \Drupal\markaspot_areas\Service\AreaSetManager $setManager */
+  $setManager = \Drupal::service('markaspot_areas.set_manager');
+
+  $entity = $items?->getEntity();
+  if ($entity instanceof NodeInterface) {
+    if ($entity->bundle() !== 'service_request') {
+      return AccessResult::neutral();
+    }
+    $rootId = $policy->resolveSingleNodeRootJurisdiction($entity);
+    $hasDecision = (int) $entity->id() > 0
+      && \Drupal::service('markaspot_areas.decision_recorder')->hasDecisionForNode((int) $entity->id());
+    $areasGoverned = $hasDecision
+      || ($rootId !== NULL && $setManager->hasAnyActiveAreaSetForRoots([$rootId]));
+    if (!$areasGoverned) {
+      return AccessResult::neutral()
+        ->addCacheTags(['markaspot_area_set_list'])
+        ->addCacheableDependency($entity);
+    }
+
+    // For brand-new unsaved intake nodes, no persisted recipient exists yet;
+    // authenticated new-intake manual assignment is evaluated against the
+    // verified effective jurisdiction (including child districts) in
+    // AreaNodeContextBuilder::classifyOrganisationOrigin(). Keep anonymous
+    // field_organisation writes forbidden while preserving stored-entity
+    // view/edit confidentiality below.
+    if ($operation === 'edit' && $entity->isNew()) {
+      if ($account->isAnonymous()) {
+        return AccessResult::forbidden('Anonymous users cannot assign geographic routing recipients.')
+          ->cachePerPermissions()
+          ->addCacheContexts(['user'])
+          ->addCacheTags(['markaspot_area_set_list'])
+          ->addCacheableDependency($entity);
+      }
+      return AccessResult::neutral()
+        ->cachePerPermissions()
+        ->addCacheContexts(['user'])
+        ->addCacheTags(['markaspot_area_set_list'])
+        ->addCacheableDependency($entity);
+    }
+
+    if ($policy->canViewOrganisationForNode($account, $entity)) {
+      return AccessResult::neutral()
+        ->cachePerPermissions()
+        ->addCacheContexts(['user'])
+        ->addCacheTags(['markaspot_area_set_list'])
+        ->addCacheableDependency($entity);
+    }
+
+    $result = AccessResult::forbidden('Geographic routing recipients are restricted to authorized jurisdiction staff.')
+      ->cachePerPermissions()
+      ->addCacheContexts(['user'])
+      ->addCacheTags(['markaspot_area_set_list'])
+      ->addCacheableDependency($entity);
+    if ($rootId !== NULL) {
+      $result->addCacheTags(['markaspot_areas:root:' . $rootId]);
+    }
+    return $result;
+  }
+
+  // Definition-level check (e.g. JSON:API schema/filter probe without entity):
+  // forbid anonymous callers whenever any root has an active area set.
+  if ($account->isAnonymous() && $setManager->hasAnyActiveAreaSet()) {
+    return AccessResult::forbidden('Geographic routing recipients are not publicly queryable.')
+      ->cachePerPermissions()
+      ->addCacheContexts(['user'])
+      ->addCacheTags(['markaspot_area_set_list']);
+  }
+
+  return AccessResult::neutral()
+    ->cachePerPermissions()
+    ->addCacheTags(['markaspot_area_set_list']);
+}
+
+/**
+ * Implements hook_jsonapi_entity_field_filter_access().
+ *
+ * Blocks public or non-staff JSON:API filtering on field_organisation while
+ * geographic area routing is active on any root jurisdiction.
+ */
+function markaspot_areas_jsonapi_entity_field_filter_access(
+  FieldDefinitionInterface $field_definition,
+  AccountInterface $account,
+): AccessResultInterface {
+  if ($field_definition->getTargetEntityTypeId() !== 'node'
+    || $field_definition->getTargetBundle() !== 'service_request'
+    || $field_definition->getName() !== 'field_organisation') {
+    return AccessResult::neutral();
+  }
+
+  /** @var \Drupal\markaspot_areas\Service\AreaSetManager $setManager */
+  $setManager = \Drupal::service('markaspot_areas.set_manager');
+  $activeRootIds = $setManager->getActiveRootJurisdictionIds();
+  if ($activeRootIds === []) {
+    return AccessResult::neutral()->addCacheTags(['markaspot_area_set_list']);
+  }
+
+  /** @var \Drupal\markaspot_areas\Service\AreaAccessPolicy $policy */
+  $policy = \Drupal::service('markaspot_areas.access_policy');
+  if ($policy->canFilterOrganisationField($account, $activeRootIds)) {
+    return AccessResult::neutral()
+      ->cachePerPermissions()
+      ->addCacheContexts(['user'])
+      ->addCacheTags(['markaspot_area_set_list']);
+  }
+
+  return AccessResult::forbidden('Geographic routing recipients are restricted to authorized jurisdiction staff.')
+    ->cachePerPermissions()
+    ->addCacheContexts(['user'])
+    ->addCacheTags(['markaspot_area_set_list']);
+}
+
+/**
+ * Implements hook_markaspot_report_anonymized().
+ *
+ * Purges derived area routing decision rows for anonymized reports.
+ */
+function markaspot_areas_markaspot_report_anonymized(EntityInterface $entity): void {
+  if ($entity->getEntityTypeId() !== 'node' || $entity->bundle() !== 'service_request') {
+    return;
+  }
+
+  $nid = (int) $entity->id();
+  if ($nid > 0) {
+    \Drupal::service('markaspot_areas.decision_recorder')->purgeForNode($nid);
+  }
+}
+
+/**
+ * Implements hook_markaspot_archive_pending_erasure().
+ *
+ * Reports archived service requests that still hold decision audit rows so
+ * archive backfill invokes hook_markaspot_report_anonymized() on them.
+ */
+function markaspot_areas_markaspot_archive_pending_erasure(SelectInterface $archived_nids, int $after_nid, ?int $limit): array {
+  return \Drupal::service('markaspot_areas.decision_recorder')
+    ->findPendingErasureNids($archived_nids, $after_nid, $limit);
+}
+
+/**
+ * Implements hook_node_delete().
+ *
+ * Removes decision audit rows when a service request is deleted.
+ */
+function markaspot_areas_node_delete(NodeInterface $node): void {
+  if ($node->bundle() !== 'service_request') {
+    return;
+  }
+
+  $nid = (int) $node->id();
+  if ($nid > 0) {
+    \Drupal::service('markaspot_areas.decision_recorder')->purgeForNode($nid);
+  }
+}
+
+/**
+ * Implements hook_node_revision_delete().
+ *
+ * Removes decision audit rows belonging to a deleted service request revision.
+ */
+function markaspot_areas_node_revision_delete(NodeInterface $node): void {
+  if ($node->bundle() !== 'service_request') {
+    return;
+  }
+
+  $vid = (int) $node->getRevisionId();
+  if ($vid > 0) {
+    \Drupal::service('markaspot_areas.decision_recorder')->purgeForRevision($vid);
+  }
+}
+
+/**
+ * Implements hook_menu_links_discovered_alter().
+ *
+ * Places Areas under Configuration -> Mark-a-Spot when markaspot_ui is enabled,
+ * while retaining a valid core parent when markaspot_ui is absent.
+ */
+function markaspot_areas_menu_links_discovered_alter(array &$links): void {
+  if (isset($links['markaspot_areas.overview'], $links['markaspot_ui.settings'])) {
+    $links['markaspot_areas.overview']['parent'] = 'markaspot_ui.settings';
+  }
+}
