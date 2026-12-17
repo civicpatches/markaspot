@@ -1,5 +1,11 @@
 # Changelog
 
+## [11.9.274](https://github.com/civicpatches/markaspot/compare/11.9.273...11.9.274) (2026-12-17)
+
+### Bug Fixes
+
+* keep group-visible drafts in sorted JSON:API lists on core 11.4.15 ([14c5a11](https://github.com/civicpatches/markaspot/commit/14c5a119be2cd8b82a935d28ac8ba22790b49741))
+
 ## [11.9.273](https://github.com/civicpatches/markaspot/compare/11.9.272...11.9.273) (2026-12-15)
 
 ### Bug Fixes
