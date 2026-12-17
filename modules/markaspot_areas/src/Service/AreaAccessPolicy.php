@@ -126,6 +126,50 @@ final class AreaAccessPolicy {
   }
 
   /**
+   * Checks whether an account may inspect routing decisions for a root tenant.
+   *
+   * Requires both PERM_VIEW_DECISIONS and an explicit admin group role on the
+   * verified root jurisdiction.
+   *
+   * @param \Drupal\Core\Session\AccountInterface $account
+   *   Account to check.
+   * @param int $rootJurisdictionId
+   *   Root jurisdiction group ID.
+   *
+   * @return bool
+   *   TRUE when authorized.
+   */
+  public function canViewDecisionsForRoot(AccountInterface $account, int $rootJurisdictionId): bool {
+    return $this->hasRootPermission($account, $rootJurisdictionId, self::PERM_VIEW_DECISIONS);
+  }
+
+  /**
+   * Checks whether an account holds decision-view access on at least one root.
+   *
+   * @param \Drupal\Core\Session\AccountInterface $account
+   *   Account to check.
+   *
+   * @return bool
+   *   TRUE when authorized on at least one verified root jurisdiction.
+   */
+  public function hasAnyDecisionRootAccess(AccountInterface $account): bool {
+    if ($account->isAnonymous() || !$account->hasPermission(self::PERM_VIEW_DECISIONS)) {
+      return FALSE;
+    }
+
+    foreach (GroupMembership::loadByUser($account) as $membership) {
+      $group = $membership->getGroup();
+      if ($group instanceof GroupInterface
+        && $this->isRootJurisdictionGroup($group)
+        && $this->canViewDecisionsForRoot($account, (int) $group->id())) {
+        return TRUE;
+      }
+    }
+
+    return FALSE;
+  }
+
+  /**
    * Checks whether an account may inspect the recorded decision on a report.
    *
    * Enforces:

@@ -15,6 +15,11 @@ namespace Drupal\markaspot_areas\Geometry;
 final class GeoJsonNormalizer {
 
   /**
+   * Version identifier bound into signed import preview tokens.
+   */
+  public const NORMALIZER_VERSION = '1';
+
+  /**
    * Tolerance in meters for detecting T-vertices on source UTM edges (1 mm).
    */
   private const SOURCE_EDGE_TOLERANCE_METERS = 0.001;

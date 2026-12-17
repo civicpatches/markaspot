@@ -601,6 +601,14 @@ class MarkASpotSettingsController extends ControllerBase {
       $settings['features']['mailTextEditor'] = FALSE;
     }
 
+    // Geographic routing areas: evaluated strictly against the resolved root
+    // jurisdiction (including when a child jurisdiction is requested).
+    $verifiedRootGroup = $rootGroup instanceof GroupInterface ? $rootGroup : NULL;
+    $settings['features']['areas'] = $this->featureScopeResolver->isAreasEnabledForRoot($verifiedRootGroup);
+    if ($verifiedRootGroup !== NULL) {
+      $cache_metadata->addCacheTags(['group:' . $verifiedRootGroup->id()]);
+    }
+
     // Tier-gate: per-user case assignment (markaspot-ui#490). Computed from
     // the workspace root tier, never tenant-togglable: pro/heart and untiered
     // self-hosted installs get it, free/starter SaaS workspaces do not. The

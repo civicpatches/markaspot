@@ -147,6 +147,10 @@ final class AreaTargetValidator {
         $errors[$tid] = 'category_wrong_vocabulary';
         continue;
       }
+      if (!$term->isPublished()) {
+        $errors[$tid] = 'category_unpublished';
+        continue;
+      }
       if ($term->hasField('field_jurisdiction') && !$term->get('field_jurisdiction')->isEmpty()) {
         $termJurIds = array_map(
           'intval',
@@ -280,6 +284,7 @@ final class AreaTargetValidator {
       $ids = $storage->getQuery()
         ->accessCheck(TRUE)
         ->condition('vid', 'service_category')
+        ->condition('status', 1)
         ->sort('weight', 'ASC')
         ->sort('name', 'ASC')
         ->execute();

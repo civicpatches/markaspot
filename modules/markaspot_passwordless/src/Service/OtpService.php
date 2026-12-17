@@ -2,6 +2,7 @@
 
 namespace Drupal\markaspot_passwordless\Service;
 
+use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_group\Service\WorkspaceVisibilityInterface;
 
 use Drupal\Core\Config\ConfigFactoryInterface;
@@ -16,6 +17,7 @@ use Drupal\Core\Mail\MailManagerInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\Session\AccountProxyInterface;
 use Drupal\group\Entity\GroupMembership;
+use Drupal\group\Entity\GroupRelationshipInterface;
 use Drupal\markaspot_group\MembershipRoleNormalizer;
 use Drupal\markaspot_group\Trait\JurisdictionIdResolverTrait;
 use Drupal\user\Entity\User;
@@ -56,6 +58,20 @@ class OtpService {
     'view ai sentiment' => 'view ai sentiment',
     'access dashboard kpis' => 'access dashboard kpis',
     'use service request management form' => 'use service request management form',
+    'view markaspot areas' => 'view markaspot areas',
+    'edit markaspot areas' => 'edit markaspot areas',
+    'publish markaspot areas' => 'publish markaspot areas',
+    'view markaspot areas decisions' => 'view markaspot areas decisions',
+  ];
+
+  /**
+   * Permission keys emitted only while the markaspot_areas module is enabled.
+   */
+  private const AREAS_PERMISSION_KEYS = [
+    'view markaspot areas',
+    'edit markaspot areas',
+    'publish markaspot areas',
+    'view markaspot areas decisions',
   ];
 
   /**
@@ -137,6 +153,8 @@ class OtpService {
    *   The entity repository service.
    * @param \Drupal\markaspot_group\Service\WorkspaceVisibilityInterface|null $workspaceVisibility
    *   The workspace report visibility policy.
+   * @param \Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface|null $strictHierarchyResolver
+   *   Optional strict closed-mode jurisdiction hierarchy resolver.
    */
   public function __construct(
     Connection $database,
@@ -149,6 +167,7 @@ class OtpService {
     ModuleHandlerInterface $module_handler,
     protected ?EntityRepositoryInterface $entityRepository = NULL,
     protected ?WorkspaceVisibilityInterface $workspaceVisibility = NULL,
+    protected ?JurisdictionHierarchyResolverInterface $strictHierarchyResolver = NULL,
   ) {
     $this->database = $database;
     $this->mailManager = $mail_manager;
@@ -432,20 +451,25 @@ class OtpService {
       $user = $this->authenticateUser($email);
 
       if ($user) {
+        $user_payload = [
+          'uid' => $user->id(),
+          'uuid' => $user->uuid(),
+          'name' => $user->getAccountName(),
+          'email' => $user->getEmail(),
+          'roles' => $user->getRoles(),
+          'permissions' => $this->getFrontendPermissions($user),
+          'report_view_jurisdictions' => $this->workspaceVisibility?->getReportViewJurisdictionIds($user) ?? [],
+          'groups' => $this->getUserGroups($user),
+          'preferred_langcode' => $user->getPreferredLangcode(FALSE),
+        ] + $this->getTosAcceptancePayload($user);
+        if ($this->moduleHandler->moduleExists('markaspot_areas')) {
+          $user_payload['explicit_root_admin_group_ids'] = $this->getExplicitRootAdminGroupIds($user);
+        }
+
         return [
           'success' => TRUE,
           'message' => 'Authentication successful',
-          'user' => [
-            'uid' => $user->id(),
-            'uuid' => $user->uuid(),
-            'name' => $user->getAccountName(),
-            'email' => $user->getEmail(),
-            'roles' => $user->getRoles(),
-            'permissions' => $this->getFrontendPermissions($user),
-            'report_view_jurisdictions' => $this->workspaceVisibility?->getReportViewJurisdictionIds($user) ?? [],
-            'groups' => $this->getUserGroups($user),
-            'preferred_langcode' => $user->getPreferredLangcode(FALSE),
-          ] + $this->getTosAcceptancePayload($user),
+          'user' => $user_payload,
         ];
       }
 
@@ -730,14 +754,84 @@ class OtpService {
   }
 
   /**
+   * Returns root jurisdiction IDs with an explicit admin group role.
+   *
+   * Reads only roles stored directly on membership entities (never synchronized
+   * roles returned by getRoles()).
+   *
+   * @param \Drupal\Core\Session\AccountInterface $user
+   *   The authenticated user.
+   *
+   * @return int[]
+   *   Sorted unique root jurisdiction group IDs.
+   */
+  protected function getExplicitRootAdminGroupIds(AccountInterface $user): array {
+    if ($this->strictHierarchyResolver === NULL || !$this->moduleHandler->moduleExists('group')) {
+      return [];
+    }
+
+    $ids = [];
+    try {
+      foreach ($this->loadUserGroupMemberships($user) as $membership) {
+        if (!$membership instanceof GroupRelationshipInterface || !$membership->hasField('group_roles')) {
+          continue;
+        }
+        $group = $membership->getGroup();
+        if (!$this->isJurisdictionGroup($group)) {
+          continue;
+        }
+        if ($group->hasField('field_parent_jurisdiction') && !$group->get('field_parent_jurisdiction')->isEmpty()) {
+          continue;
+        }
+        $gid = (int) $group->id();
+        if ($gid <= 0) {
+          continue;
+        }
+        if ($this->strictHierarchyResolver !== NULL
+          && $this->strictHierarchyResolver->getRootJurisdictionId($gid) !== $gid) {
+          continue;
+        }
+        $jur_type = $group->bundle();
+        $allowed_roles = array_unique([
+          $jur_type . '-tenant_admin',
+          $jur_type . '-admin',
+          'jur-tenant_admin',
+          'jur-admin',
+        ]);
+        $assigned_role_ids = array_column($membership->get('group_roles')->getValue(), 'target_id');
+        if (array_intersect($assigned_role_ids, $allowed_roles) !== []) {
+          $ids[$gid] = $gid;
+        }
+      }
+    }
+    catch (\Exception $e) {
+      $this->logger->error('Failed to resolve explicit root admin groups: @message', [
+        '@message' => $e->getMessage(),
+      ]);
+      return [];
+    }
+
+    sort($ids);
+    return array_values($ids);
+  }
+
+  /**
    * Returns the small permission key set the Nuxt dashboard understands.
    */
   protected function getFrontendPermissions(AccountInterface $account): array {
     $permissions = [];
+    $areas_enabled = NULL;
     foreach (static::FRONTEND_PERMISSION_MAP as $frontend_permission => $drupal_permission) {
-      if ($account->hasPermission($drupal_permission)) {
-        $permissions[] = $frontend_permission;
+      if (!$account->hasPermission($drupal_permission)) {
+        continue;
       }
+      if (in_array($frontend_permission, static::AREAS_PERMISSION_KEYS, TRUE)) {
+        $areas_enabled ??= $this->moduleHandler->moduleExists('markaspot_areas');
+        if (!$areas_enabled) {
+          continue;
+        }
+      }
+      $permissions[] = $frontend_permission;
     }
     return $permissions;
   }

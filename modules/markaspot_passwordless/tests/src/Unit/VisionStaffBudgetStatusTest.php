@@ -9,6 +9,7 @@ use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Entity\EntityRepositoryInterface;
 use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Extension\ModuleHandlerInterface;
 use Drupal\Core\Flood\FloodInterface;
 use Drupal\Core\KeyValueStore\KeyValueExpirableFactoryInterface;
 use Drupal\Core\Session\AccountProxyInterface;
@@ -175,6 +176,7 @@ class VisionStaffBudgetStatusTest extends UnitTestCase {
       'markaspot_nuxt.frontend_url' => FrontendUrlService::class,
       'cache.default' => CacheBackendInterface::class,
       'cache_tags.invalidator.checksum' => CacheTagsChecksumInterface::class,
+      'module_handler' => ModuleHandlerInterface::class,
     ] as $id => $class) {
       $container->set($id, $this->createMock($class));
     }

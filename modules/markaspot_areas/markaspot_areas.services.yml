@@ -51,6 +51,8 @@ services:
       - '@markaspot_areas.topology_engine'
       - '@current_user'
       - '@account_switcher'
+      - null
+      - '@markaspot_areas.decision_recorder'
 
   markaspot_areas.import:
     class: Drupal\markaspot_areas\Service\AreaImportService
@@ -109,3 +111,8 @@ services:
       - '@markaspot_areas.access_policy'
     tags:
       - { name: access_check, applies_to: _markaspot_areas_access }
+
+  markaspot_areas.api_response_subscriber:
+    class: Drupal\markaspot_areas\EventSubscriber\AreaApiResponseSubscriber
+    tags:
+      - { name: event_subscriber }

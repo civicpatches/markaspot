@@ -24,6 +24,7 @@ use Drupal\markaspot_areas\Model\AreaDefinition;
 use Drupal\markaspot_areas\Model\AreaRule;
 use Drupal\markaspot_areas\Model\AreaScope;
 use Drupal\markaspot_areas\Model\AreaSetDocument;
+use Drupal\node\NodeInterface;
 
 /**
  * Manages versioned AreaSet entities with atomic DB concurrency control.
@@ -71,6 +72,8 @@ final class AreaSetManager {
    *   Account switcher for accessCheck(TRUE) administrative queries.
    * @param \Drupal\markaspot_areas\Geometry\GeoLimits|null $limits
    *   Optional limits.
+   * @param \Drupal\markaspot_areas\Service\AreaDecisionRecorder|null $decisionRecorder
+   *   Optional decision recorder for authoritative target ORG verification.
    */
   public function __construct(
     private readonly EntityTypeManagerInterface $entityTypeManager,
@@ -83,6 +86,7 @@ final class AreaSetManager {
     private readonly AccountProxyInterface $currentUser,
     private readonly AccountSwitcherInterface $accountSwitcher,
     private readonly ?GeoLimits $limits = NULL,
+    private readonly ?AreaDecisionRecorder $decisionRecorder = NULL,
   ) {}
 
   /**
@@ -266,6 +270,229 @@ final class AreaSetManager {
       ->execute()
       ?->fetchAll(\PDO::FETCH_ASSOC) ?? [];
 
+    return $this->formatRevisionRows($rows, $activeRevId, $draftRevId);
+  }
+
+  /**
+   * Lists revision metadata for a root jurisdiction with SQL pagination.
+   *
+   * @param int $rootJurisdictionId
+   *   Root jurisdiction ID.
+   * @param \Drupal\Core\Session\AccountInterface $account
+   *   Requesting account.
+   * @param int $limit
+   *   Maximum rows to return (clamped to 1..200).
+   * @param int $offset
+   *   Zero-based row offset (clamped to >= 0).
+   *
+   * @return array{total: int, items: array<int, array<string, mixed>>}
+   *   Total revision count and requested page of metadata records.
+   */
+  public function listRevisionsPaginated(
+    int $rootJurisdictionId,
+    AccountInterface $account,
+    int $limit = 50,
+    int $offset = 0,
+  ): array {
+    $areaSet = $this->loadAreaSet($rootJurisdictionId, $account);
+    if ($areaSet === NULL) {
+      return ['total' => 0, 'items' => []];
+    }
+
+    $clampedLimit = max(1, min(200, $limit));
+    $clampedOffset = max(0, $offset);
+    $entityId = (int) $areaSet->id();
+
+    $total = (int) ($this->database->select('markaspot_area_set_revision', 'r')
+      ->condition('r.id', $entityId)
+      ->countQuery()
+      ->execute()
+      ?->fetchField() ?? 0);
+
+    if ($total === 0 || $clampedOffset >= $total) {
+      return ['total' => $total, 'items' => []];
+    }
+
+    $rows = $this->database->select('markaspot_area_set_revision', 'r')
+      ->fields('r', [
+        'revision_id',
+        'revision_state',
+        'base_revision_id',
+        'revision_user',
+        'revision_created',
+        'revision_log_message',
+        'payload_hash',
+      ])
+      ->condition('r.id', $entityId)
+      ->orderBy('r.revision_id', 'DESC')
+      ->range($clampedOffset, $clampedLimit)
+      ->execute()
+      ?->fetchAll(\PDO::FETCH_ASSOC) ?? [];
+
+    return [
+      'total' => $total,
+      'items' => $this->formatRevisionRows($rows, $areaSet->getActiveRevisionId(), $areaSet->getDraftRevisionId()),
+    ];
+  }
+
+  /**
+   * Resolves the verified historical target ORG UUID for a recorded decision.
+   *
+   * Derives the revision, winning rule, and assigned organisation GID strictly
+   * from the persisted decision authorized via AreaDecisionRecorder (never from
+   * caller-supplied selectors) without exposing any area set contents.
+   *
+   * @param \Drupal\node\NodeInterface $node
+   *   Service request node (or loaded revision).
+   * @param \Drupal\Core\Session\AccountInterface $account
+   *   Requesting account.
+   *
+   * @return string|null
+   *   Verified historical target organisation UUID, or NULL when unavailable.
+   */
+  public function getVerifiedDecisionTargetOrgUuid(NodeInterface $node, AccountInterface $account): ?string {
+    if ($this->decisionRecorder === NULL) {
+      return NULL;
+    }
+
+    $decision = $this->decisionRecorder->loadDecisionForAccount($node, $account);
+    if ($decision === NULL) {
+      return NULL;
+    }
+
+    $rootId = (int) ($decision['root_jurisdiction_id'] ?? 0);
+    $revisionId = $decision['area_set_revision_id'] ?? NULL;
+    $winningRuleUuid = $decision['winning_rule_uuid'] ?? NULL;
+    $assignedOrgGid = $decision['assigned_org_gid'] ?? NULL;
+
+    if ($rootId <= 0
+      || !is_int($revisionId) || $revisionId <= 0
+      || !is_string($winningRuleUuid) || $winningRuleUuid === ''
+      || !is_int($assignedOrgGid) || $assignedOrgGid <= 0) {
+      return NULL;
+    }
+
+    try {
+      $document = $this->loadRevisionDocumentInternal($rootId, $revisionId);
+    }
+    catch (\Throwable) {
+      return NULL;
+    }
+
+    foreach ($document->rules as $rule) {
+      if ($rule->uuid === $winningRuleUuid) {
+        return ($rule->targetOrgGid === $assignedOrgGid && $rule->targetOrgUuid !== '')
+          ? $rule->targetOrgUuid
+          : NULL;
+      }
+    }
+
+    return NULL;
+  }
+
+  /**
+   * Returns the effective geometry and structural limits for this manager.
+   *
+   * @return \Drupal\markaspot_areas\Geometry\GeoLimits
+   *   Configured or default limits.
+   */
+  public function getLimits(): GeoLimits {
+    return $this->limits ?? new GeoLimits();
+  }
+
+  /**
+   * Collects structural and serialized size limit violations on a document.
+   *
+   * Shared by saveDraft()/restore() and AreaImportService::validateImport() so
+   * a valid import preview cannot fail persistence due to merged feature,
+   * point, or payload size limits.
+   *
+   * @param \Drupal\markaspot_areas\Model\AreaSetDocument $document
+   *   Candidate document to check.
+   *
+   * @return array<int, array{code: string, message: string, context?: array<string, mixed>}>
+   *   List of structural limit errors (empty when within all limits).
+   */
+  public function collectStructuralLimitErrors(AreaSetDocument $document): array {
+    $limits = $this->getLimits();
+    $errors = [];
+
+    if (count($document->areas) > $limits->maxFeatures) {
+      $errors[] = [
+        'code' => 'too_many_features',
+        'message' => sprintf('Maximum of %d areas exceeded.', $limits->maxFeatures),
+      ];
+    }
+    if (count($document->rules) > $limits->maxRules) {
+      $errors[] = [
+        'code' => 'too_many_rules',
+        'message' => sprintf('Maximum of %d rules exceeded.', $limits->maxRules),
+      ];
+    }
+
+    $totalPoints = 0;
+    foreach ($document->areas as $area) {
+      if (count($area->geometry->polygons) > $limits->maxPolygonsPerFeature && count($errors) < self::MAX_VALIDATION_ERRORS) {
+        $errors[] = [
+          'code' => 'too_many_polygons',
+          'message' => sprintf('Maximum of %d polygons per feature exceeded.', $limits->maxPolygonsPerFeature),
+          'context' => ['area_uuid' => $area->uuid],
+        ];
+      }
+      foreach ($area->geometry->polygons as $poly) {
+        if (count($poly) > $limits->maxRingsPerPolygon && count($errors) < self::MAX_VALIDATION_ERRORS) {
+          $errors[] = [
+            'code' => 'too_many_rings',
+            'message' => sprintf('Maximum of %d rings per polygon exceeded.', $limits->maxRingsPerPolygon),
+            'context' => ['area_uuid' => $area->uuid],
+          ];
+          break;
+        }
+      }
+      if ($area->geometry->pointCount > $limits->maxPointsPerFeature && count($errors) < self::MAX_VALIDATION_ERRORS) {
+        $errors[] = [
+          'code' => 'too_many_points',
+          'message' => sprintf('Maximum of %d points per feature exceeded.', $limits->maxPointsPerFeature),
+          'context' => ['area_uuid' => $area->uuid],
+        ];
+      }
+      $totalPoints += $area->geometry->pointCount;
+    }
+
+    if ($totalPoints > $limits->maxTotalPoints && count($errors) < self::MAX_VALIDATION_ERRORS) {
+      $errors[] = [
+        'code' => 'too_many_total_points',
+        'message' => sprintf('Maximum of %d total points exceeded.', $limits->maxTotalPoints),
+      ];
+    }
+
+    if ($errors === []) {
+      $serializedBytes = strlen($document->toJson());
+      if ($serializedBytes > $limits->maxBytes) {
+        $errors[] = [
+          'code' => 'payload_too_large',
+          'message' => sprintf('Serialized area set size (%d bytes) exceeds maximum of %d bytes.', $serializedBytes, $limits->maxBytes),
+        ];
+      }
+    }
+
+    return $errors;
+  }
+
+  /**
+   * Formats raw revision metadata rows into normalized arrays.
+   *
+   * @param array<int, array<string, mixed>> $rows
+   *   Database rows from markaspot_area_set_revision.
+   * @param int|null $activeRevId
+   *   Current active revision ID.
+   * @param int|null $draftRevId
+   *   Current draft revision ID.
+   *
+   * @return array<int, array<string, mixed>>
+   *   Formatted revision records.
+   */
+  private function formatRevisionRows(array $rows, ?int $activeRevId, ?int $draftRevId): array {
     $list = [];
     foreach ($rows as $row) {
       $revId = (int) $row['revision_id'];
@@ -281,7 +508,6 @@ final class AreaSetManager {
         'is_draft' => $draftRevId === $revId,
       ];
     }
-
     return $list;
   }
 
@@ -1140,59 +1366,9 @@ final class AreaSetManager {
    * Enforces all structural limits prior to draft persistence.
    */
   private function assertDocumentStructuralLimits(AreaSetDocument $document): void {
-    $limits = $this->limits ?? new GeoLimits();
-    if (count($document->areas) > $limits->maxFeatures) {
-      $msg = sprintf('Maximum of %d areas exceeded.', $limits->maxFeatures);
-      throw new AreaValidationException($msg, [['code' => 'too_many_features', 'message' => $msg]]);
-    }
-    if (count($document->rules) > $limits->maxRules) {
-      $msg = sprintf('Maximum of %d rules exceeded.', $limits->maxRules);
-      throw new AreaValidationException($msg, [['code' => 'too_many_rules', 'message' => $msg]]);
-    }
-    $totalPoints = 0;
-    foreach ($document->areas as $area) {
-      if (count($area->geometry->polygons) > $limits->maxPolygonsPerFeature) {
-        $msg = sprintf('Maximum of %d polygons per feature exceeded.', $limits->maxPolygonsPerFeature);
-        throw new AreaValidationException($msg, [
-          [
-            'code' => 'too_many_polygons',
-            'message' => $msg,
-            'context' => ['area_uuid' => $area->uuid],
-          ],
-        ]);
-      }
-      foreach ($area->geometry->polygons as $poly) {
-        if (count($poly) > $limits->maxRingsPerPolygon) {
-          $msg = sprintf('Maximum of %d rings per polygon exceeded.', $limits->maxRingsPerPolygon);
-          throw new AreaValidationException($msg, [
-            [
-              'code' => 'too_many_rings',
-              'message' => $msg,
-              'context' => ['area_uuid' => $area->uuid],
-            ],
-          ]);
-        }
-      }
-      if ($area->geometry->pointCount > $limits->maxPointsPerFeature) {
-        $msg = sprintf('Maximum of %d points per feature exceeded.', $limits->maxPointsPerFeature);
-        throw new AreaValidationException($msg, [
-          [
-            'code' => 'too_many_points',
-            'message' => $msg,
-            'context' => ['area_uuid' => $area->uuid],
-          ],
-        ]);
-      }
-      $totalPoints += $area->geometry->pointCount;
-    }
-    if ($totalPoints > $limits->maxTotalPoints) {
-      $msg = sprintf('Maximum of %d total points exceeded.', $limits->maxTotalPoints);
-      throw new AreaValidationException($msg, [['code' => 'too_many_total_points', 'message' => $msg]]);
-    }
-    $serializedBytes = strlen($document->toJson());
-    if ($serializedBytes > $limits->maxBytes) {
-      $msg = sprintf('Serialized area set size (%d bytes) exceeds maximum of %d bytes.', $serializedBytes, $limits->maxBytes);
-      throw new AreaValidationException($msg, [['code' => 'payload_too_large', 'message' => $msg]]);
+    $errors = $this->collectStructuralLimitErrors($document);
+    if ($errors !== []) {
+      throw new AreaValidationException($errors[0]['message'], [$errors[0]]);
     }
   }
 

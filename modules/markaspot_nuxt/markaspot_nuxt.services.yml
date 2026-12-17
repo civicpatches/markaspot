@@ -56,7 +56,7 @@ services:
     class: Drupal\markaspot_nuxt\Service\FeatureFlagChecker
   markaspot_nuxt.feature_scope_resolver:
     class: Drupal\markaspot_nuxt\Service\FeatureScopeResolver
-    arguments: ['@entity_type.manager', '@config.factory', '@markaspot_group.hierarchy_resolver', '@module_handler']
+    arguments: ['@entity_type.manager', '@config.factory', '@markaspot_group.hierarchy_resolver', '@module_handler', '@markaspot_group.organisation_hierarchy_resolver']
   # Root-only flag reviewBeforePublish: holds new reports unpublished and
   # keeps them out of automatic publication until staff publish them. The one
   # exception, a failed read of the hold store, is described on the class.

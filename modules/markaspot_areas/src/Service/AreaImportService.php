@@ -7,7 +7,6 @@ namespace Drupal\markaspot_areas\Service;
 use Drupal\Component\Uuid\UuidInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_areas\Geometry\GeoJsonNormalizer;
-use Drupal\markaspot_areas\Geometry\GeoLimits;
 use Drupal\markaspot_areas\Geometry\GeometryException;
 use Drupal\markaspot_areas\Model\AreaDefinition;
 use Drupal\markaspot_areas\Model\AreaScope;
@@ -28,6 +27,68 @@ use Drupal\markaspot_areas\Model\ImportValidationResult;
  *   explicitly requested via ImportMapping::$removeMissing.
  */
 final class AreaImportService {
+
+  /**
+   * Maximum area label length in Unicode characters.
+   */
+  public const MAX_LABEL_CHARS = 255;
+
+  /**
+   * Maximum area label length in UTF-8 bytes.
+   */
+  public const MAX_LABEL_BYTES = 1024;
+
+  /**
+   * Validates an area label for UTF-8, control characters, and length.
+   *
+   * @param string $raw
+   *   Raw candidate label string.
+   *
+   * @return string|null
+   *   Machine-readable error code, or NULL when valid.
+   */
+  public static function validateLabel(string $raw): ?string {
+    if (!mb_check_encoding($raw, 'UTF-8')) {
+      return 'invalid_label_encoding';
+    }
+    if (preg_match('/[\x00-\x1F\x7F]/', $raw) === 1) {
+      return 'invalid_label_control_chars';
+    }
+    $trimmed = trim($raw);
+    if ($trimmed === '') {
+      return 'empty_label';
+    }
+    if (mb_strlen($trimmed, 'UTF-8') > self::MAX_LABEL_CHARS || strlen($trimmed) > self::MAX_LABEL_BYTES) {
+      return 'label_too_long';
+    }
+    return NULL;
+  }
+
+  /**
+   * Validates an imported area source_key for UTF-8, control chars, and length.
+   *
+   * @param string $raw
+   *   Raw candidate source_key string.
+   *
+   * @return string|null
+   *   Machine-readable error code, or NULL when valid.
+   */
+  public static function validateSourceKey(string $raw): ?string {
+    if (!mb_check_encoding($raw, 'UTF-8')) {
+      return 'invalid_source_key_encoding';
+    }
+    if (preg_match('/[\x00-\x1F\x7F]/', $raw) === 1) {
+      return 'invalid_source_key_control_chars';
+    }
+    $trimmed = trim($raw);
+    if ($trimmed === '') {
+      return 'empty_source_key';
+    }
+    if (strlen($trimmed) > AreaDefinition::MAX_SOURCE_KEY_LENGTH) {
+      return 'source_key_too_long';
+    }
+    return NULL;
+  }
 
   /**
    * Constructs an AreaImportService.
@@ -126,7 +187,8 @@ final class AreaImportService {
       $idx = $item['index'];
       $props = $item['properties'];
       $rawKey = $props[$sourceKeyProp] ?? NULL;
-      if ((!is_string($rawKey) && !is_int($rawKey) && !is_float($rawKey)) || trim((string) $rawKey) === '') {
+      if ((!is_string($rawKey) && !is_int($rawKey) && !is_float($rawKey))
+        || (is_float($rawKey) && !is_finite($rawKey))) {
         $errors[] = [
           'code' => 'missing_source_key',
           'message' => sprintf('Feature %d is missing required source key property "%s".', $idx, $sourceKeyProp),
@@ -135,15 +197,23 @@ final class AreaImportService {
         continue;
       }
 
-      $sourceKey = trim((string) $rawKey);
-      if (strlen($sourceKey) > AreaDefinition::MAX_SOURCE_KEY_LENGTH) {
+      $rawKeyStr = (string) $rawKey;
+      $keyError = self::validateSourceKey($rawKeyStr);
+      if ($keyError !== NULL) {
+        $mappedCode = $keyError === 'empty_source_key' ? 'missing_source_key' : $keyError;
         $errors[] = [
-          'code' => 'source_key_too_long',
-          'message' => sprintf('Feature %d source key exceeds maximum length of %d bytes.', $idx, AreaDefinition::MAX_SOURCE_KEY_LENGTH),
+          'code' => $mappedCode,
+          'message' => match ($keyError) {
+            'empty_source_key' => sprintf('Feature %d is missing required source key property "%s".', $idx, $sourceKeyProp),
+            'source_key_too_long' => sprintf('Feature %d source key exceeds maximum length of %d bytes.', $idx, AreaDefinition::MAX_SOURCE_KEY_LENGTH),
+            default => sprintf('Feature %d source key contains invalid UTF-8 or control characters.', $idx),
+          },
           'feature_index' => $idx,
         ];
         continue;
       }
+
+      $sourceKey = trim($rawKeyStr);
       if (isset($seenKeys[$sourceKey])) {
         $errors[] = [
           'code' => 'duplicate_source_key',
@@ -157,12 +227,26 @@ final class AreaImportService {
       $label = $sourceKey;
       if ($mapping->labelProperty !== NULL && trim($mapping->labelProperty) !== '') {
         $rawLabel = $props[trim($mapping->labelProperty)] ?? NULL;
-        if ((is_string($rawLabel) || is_int($rawLabel) || is_float($rawLabel)) && trim((string) $rawLabel) !== '') {
-          $label = trim((string) $rawLabel);
+        if ((is_string($rawLabel) || is_int($rawLabel) || is_float($rawLabel))
+          && (!is_float($rawLabel) || is_finite($rawLabel))) {
+          $rawLabelStr = (string) $rawLabel;
+          $labelError = self::validateLabel($rawLabelStr);
+          if ($labelError === NULL) {
+            $label = trim($rawLabelStr);
+          }
+          elseif ($labelError !== 'empty_label') {
+            $errors[] = [
+              'code' => $labelError,
+              'message' => match ($labelError) {
+                'label_too_long' => sprintf('Feature %d label exceeds maximum length of %d characters.', $idx, self::MAX_LABEL_CHARS),
+                default => sprintf('Feature %d label contains invalid UTF-8 or control characters.', $idx),
+              },
+              'feature_index' => $idx,
+            ];
+            continue;
+          }
         }
       }
-      // Guard label length to prevent bloated or untrusted UI payloads.
-      $label = mb_substr($label, 0, 255);
 
       $existing = $baseDoc->getAreaBySourceKey($sourceKey);
       if ($existing === NULL) {
@@ -217,15 +301,16 @@ final class AreaImportService {
     );
 
     if ($result->isValid()) {
-      $limits = new GeoLimits();
       $candidate = $this->applyValidatedImport($baseDoc, $result, $mapping);
-      $candidateBytes = strlen($candidate->toJson());
-      if ($candidateBytes > $limits->maxBytes) {
-        $errors[] = [
-          'code' => 'cumulative_payload_too_large',
-          'message' => sprintf('Merged area set size (%d bytes) exceeds maximum of %d bytes.', $candidateBytes, $limits->maxBytes),
-          'feature_index' => NULL,
-        ];
+      $structuralErrors = $this->setManager->collectStructuralLimitErrors($candidate);
+      if ($structuralErrors !== []) {
+        foreach ($structuralErrors as $structuralError) {
+          $errors[] = [
+            'code' => $structuralError['code'],
+            'message' => $structuralError['message'],
+            'feature_index' => NULL,
+          ];
+        }
         return new ImportValidationResult(
           $parsed['crs'],
           $newAreas,

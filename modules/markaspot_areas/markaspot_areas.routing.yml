@@ -41,3 +41,166 @@ markaspot_areas.revisions:
   requirements:
     root_jurisdiction: '\d+'
     _markaspot_areas_access: 'admin'
+
+markaspot_areas.api.get:
+  path: '/api/areas/{root_jurisdiction}'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::get'
+  methods: [GET]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _markaspot_areas_access: 'admin'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.save_draft:
+  path: '/api/areas/{root_jurisdiction}/draft'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::saveDraft'
+  methods: [PUT]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _csrf_request_header_token: 'TRUE'
+    _markaspot_areas_access: 'edit'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.validate:
+  path: '/api/areas/{root_jurisdiction}/validate'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::validate'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _csrf_request_header_token: 'TRUE'
+    _markaspot_areas_access: 'admin'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.publish:
+  path: '/api/areas/{root_jurisdiction}/publish'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::publish'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _csrf_request_header_token: 'TRUE'
+    _markaspot_areas_access: 'publish'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.simulate:
+  path: '/api/areas/{root_jurisdiction}/simulate'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::simulate'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _csrf_request_header_token: 'TRUE'
+    _markaspot_areas_access: 'view'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.revisions:
+  path: '/api/areas/{root_jurisdiction}/revisions'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::listRevisions'
+  methods: [GET]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _markaspot_areas_access: 'admin'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.revision:
+  path: '/api/areas/{root_jurisdiction}/revisions/{revision_id}'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::getRevision'
+  methods: [GET]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _markaspot_areas_access: 'admin'
+    root_jurisdiction: '[1-9]\d{0,9}'
+    revision_id: '[1-9]\d{0,11}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.restore:
+  path: '/api/areas/{root_jurisdiction}/revisions/{revision_id}/restore'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::restoreRevision'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _csrf_request_header_token: 'TRUE'
+    _markaspot_areas_access: 'publish'
+    root_jurisdiction: '[1-9]\d{0,9}'
+    revision_id: '[1-9]\d{0,11}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.import_validate:
+  path: '/api/areas/{root_jurisdiction}/import/validate'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::importValidate'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _csrf_request_header_token: 'TRUE'
+    _markaspot_areas_access: 'edit'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.import_apply:
+  path: '/api/areas/{root_jurisdiction}/import/apply'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::importApply'
+  methods: [POST]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _csrf_request_header_token: 'TRUE'
+    _markaspot_areas_access: 'edit'
+    root_jurisdiction: '[1-9]\d{0,9}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'
+
+markaspot_areas.api.decision:
+  path: '/api/areas/decisions/{report_uuid}'
+  defaults:
+    _controller: '\Drupal\markaspot_areas\Controller\AreaApiController::getDecision'
+  methods: [GET]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _format: 'json'
+    _markaspot_areas_access: 'decision'
+    report_uuid: '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+  options:
+    _auth: ['cookie']
+    no_cache: 'TRUE'

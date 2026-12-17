@@ -45,6 +45,7 @@ class FeatureScopeResolver {
     // a child workspace inherits the root's opt-in (same as 'dashboard').
     'organisations' => 'tenant',
     'facilities' => 'tenant',
+    'areas' => 'tenant',
     'dashboardRequestCreate' => 'tenant',
     'photoReporting' => 'jurisdiction',
     'classicReporting' => 'jurisdiction',
@@ -118,6 +119,7 @@ class FeatureScopeResolver {
     // Conservative constant; the effective default is operating-mode aware
     // via featureDefault(): opt-in on SaaS, enabled on self-hosted.
     'facilities' => FALSE,
+    'areas' => FALSE,
     'dashboardRequestCreate' => TRUE,
     'onboardingTour' => FALSE,
     'passwordless' => FALSE,
@@ -191,6 +193,7 @@ class FeatureScopeResolver {
     private readonly ConfigFactoryInterface $configFactory,
     private readonly JurisdictionHierarchyResolverInterface $hierarchyResolver,
     private readonly ?ModuleHandlerInterface $moduleHandler = NULL,
+    private readonly ?JurisdictionHierarchyResolverInterface $strictHierarchyResolver = NULL,
   ) {}
 
   /**
@@ -387,6 +390,7 @@ class FeatureScopeResolver {
   public const SELF_SERVICE_EXCLUDED = [
     'organisations',
     'facilities',
+    'areas',
   ];
 
   /**
@@ -398,6 +402,7 @@ class FeatureScopeResolver {
    */
   public const OPERATOR_MANAGED = [
     'dashboard',
+    'areas',
   ];
 
   /**
@@ -454,6 +459,99 @@ class FeatureScopeResolver {
    */
   public function allowsEnterpriseFeatures(): bool {
     return !$this->isSelfServicePlatform() || $this->isEnterpriseShowcase();
+  }
+
+  /**
+   * Authoritatively evaluates whether geographic routing areas are enabled.
+   *
+   * Fails closed on missing module, shared self-service stacks (unless run as
+   * an enterprise showcase), missing strict hierarchy resolver, non-root or
+   * unpublished groups, disabled organisations, or malformed untranslated
+   * field_nuxt_config JSON.
+   */
+  public function isAreasEnabledForRoot(?GroupInterface $rootGroup): bool {
+    if ($this->moduleHandler?->moduleExists('markaspot_areas') !== TRUE) {
+      return FALSE;
+    }
+    if (!$this->allowsEnterpriseFeatures()) {
+      return FALSE;
+    }
+    if ($this->strictHierarchyResolver === NULL || !$rootGroup instanceof GroupInterface) {
+      return FALSE;
+    }
+
+    $source = $rootGroup;
+    if (!$rootGroup->isDefaultTranslation()) {
+      $untranslated = $rootGroup->getUntranslated();
+      if (!$untranslated instanceof GroupInterface) {
+        return FALSE;
+      }
+      $source = $untranslated;
+    }
+
+    $configured_type = $this->configFactory->get('markaspot_open311.settings')->get('jurisdiction_group_type');
+    $jur_type = is_string($configured_type) && $configured_type !== '' ? $configured_type : 'jur';
+    if ($source->bundle() !== $jur_type || !$source->isPublished()) {
+      return FALSE;
+    }
+
+    $root_id = (int) $source->id();
+    if ($root_id <= 0 || $this->strictHierarchyResolver->getRootJurisdictionId($root_id) !== $root_id) {
+      return FALSE;
+    }
+
+    if ($this->isEnabledEffective('organisations', $source) !== TRUE) {
+      return FALSE;
+    }
+
+    if (!$source->hasField('field_nuxt_config') || $source->get('field_nuxt_config')->isEmpty()) {
+      return TRUE;
+    }
+
+    $field = $source->get('field_nuxt_config');
+    $items = method_exists($field, 'getValue') ? $field->getValue() : [];
+    $raw = $items[0]['value'] ?? ($field->value ?? NULL);
+    if ($raw === NULL || $raw === '') {
+      return TRUE;
+    }
+    if (!is_string($raw)) {
+      return FALSE;
+    }
+
+    try {
+      // Decode objects as stdClass so JSON [] is rejected rather than merged
+      // with JSON {} into an empty PHP array.
+      $decoded = json_decode($raw, FALSE, 512, JSON_THROW_ON_ERROR);
+    }
+    catch (\JsonException) {
+      return FALSE;
+    }
+
+    if (!$decoded instanceof \stdClass) {
+      return FALSE;
+    }
+    if (!property_exists($decoded, 'features')) {
+      return TRUE;
+    }
+    if (!$decoded->features instanceof \stdClass) {
+      return FALSE;
+    }
+    if (!property_exists($decoded->features, 'areas')) {
+      return TRUE;
+    }
+
+    $areas = $decoded->features->areas;
+    if (is_bool($areas)) {
+      return $areas;
+    }
+    if ($areas instanceof \stdClass) {
+      $vars = get_object_vars($areas);
+      if (count($vars) === 1 && array_key_exists('enabled', $vars) && is_bool($vars['enabled'])) {
+        return $vars['enabled'];
+      }
+    }
+
+    return FALSE;
   }
 
   /**
@@ -675,7 +773,7 @@ class FeatureScopeResolver {
    * Writes a resolved boolean while preserving nested response shapes.
    */
   private function writeFeatureValue(array &$features, string $key, bool $value): void {
-    if ($key === 'facilities') {
+    if ($key === 'facilities' || $key === 'areas') {
       $features[$key] = $value;
       return;
     }

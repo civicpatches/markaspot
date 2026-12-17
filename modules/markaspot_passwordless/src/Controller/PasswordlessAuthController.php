@@ -26,9 +26,11 @@ use Drupal\Core\Session\SessionConfigurationInterface;
 use Drupal\Core\State\StateInterface;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\group\Entity\GroupMembership;
+use Drupal\group\Entity\GroupRelationshipInterface;
 use Drupal\jsonapi\Context\FieldResolver;
 use Drupal\jsonapi\ResourceType\ResourceTypeRepositoryInterface;
 use Drupal\markaspot_group\MembershipRoleNormalizer;
+use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_group\Trait\JurisdictionIdResolverTrait;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
 use Drupal\markaspot_nuxt\Service\FrontendUrlService;
@@ -78,6 +80,20 @@ class PasswordlessAuthController extends ControllerBase {
     'view ai sentiment' => 'view ai sentiment',
     'access dashboard kpis' => 'access dashboard kpis',
     'use service request management form' => 'use service request management form',
+    'view markaspot areas' => 'view markaspot areas',
+    'edit markaspot areas' => 'edit markaspot areas',
+    'publish markaspot areas' => 'publish markaspot areas',
+    'view markaspot areas decisions' => 'view markaspot areas decisions',
+  ];
+
+  /**
+   * Permission keys emitted only while the markaspot_areas module is enabled.
+   */
+  protected const AREAS_PERMISSION_KEYS = [
+    'view markaspot areas',
+    'edit markaspot areas',
+    'publish markaspot areas',
+    'view markaspot areas decisions',
   ];
 
   /**
@@ -170,6 +186,8 @@ class PasswordlessAuthController extends ControllerBase {
    *   The current account's optional JSON:API field resolver.
    * @param \Drupal\markaspot_fastmap\Service\WorkspaceOpening|null $workspaceOpening
    *   The optional FastMap automatic opening service.
+   * @param \Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface|null $strictHierarchyResolver
+   *   Optional strict closed-mode jurisdiction hierarchy resolver.
    */
   public function __construct(
     OtpService $otp_service,
@@ -191,6 +209,7 @@ class PasswordlessAuthController extends ControllerBase {
     protected ?ResourceTypeRepositoryInterface $jsonApiResourceTypes = NULL,
     protected ?FieldResolver $jsonApiFieldResolver = NULL,
     protected ?WorkspaceOpening $workspaceOpening = NULL,
+    protected ?JurisdictionHierarchyResolverInterface $strictHierarchyResolver = NULL,
   ) {
     $this->otpService = $otp_service;
     $this->currentUser = $current_user;
@@ -240,6 +259,8 @@ class PasswordlessAuthController extends ControllerBase {
         ? $container->get('jsonapi.field_resolver') : NULL,
       $container->has('markaspot_fastmap.workspace_opening')
         ? $container->get('markaspot_fastmap.workspace_opening') : NULL,
+      $container->has('markaspot_group.organisation_hierarchy_resolver')
+        ? $container->get('markaspot_group.organisation_hierarchy_resolver') : NULL,
     );
   }
 
@@ -1026,7 +1047,7 @@ class PasswordlessAuthController extends ControllerBase {
       ? (string) $user->getPreferredLangcode(FALSE)
       : '';
 
-    return [
+    $payload = [
       'uid' => $account->id(),
       'uuid' => $user && method_exists($user, 'uuid') ? (string) $user->uuid() : '',
       'name' => $account->getAccountName(),
@@ -1039,6 +1060,76 @@ class PasswordlessAuthController extends ControllerBase {
       // The shared staff account of a template demo (markaspot_fastmap).
       'is_demo_account' => $this->demoStaffAccount?->isDemoAccount($account) ?? FALSE,
     ] + $this->getTosAcceptancePayload($user);
+
+    if ($this->moduleHandler()->moduleExists('markaspot_areas')) {
+      $payload['explicit_root_admin_group_ids'] = $this->getExplicitRootAdminGroupIds($user);
+    }
+
+    return $payload;
+  }
+
+  /**
+   * Returns root jurisdiction IDs with an explicit admin group role.
+   *
+   * Reads only roles stored directly on membership entities (never synchronized
+   * roles returned by getRoles()).
+   *
+   * @param object|null $user
+   *   The loaded user entity when available.
+   *
+   * @return int[]
+   *   Sorted unique root jurisdiction group IDs.
+   */
+  protected function getExplicitRootAdminGroupIds($user): array {
+    if (!$user instanceof AccountInterface
+      || $this->strictHierarchyResolver === NULL
+      || !$this->moduleHandler()->moduleExists('group')) {
+      return [];
+    }
+
+    $ids = [];
+    try {
+      foreach ($this->loadUserGroupMemberships($user) as $membership) {
+        if (!$membership instanceof GroupRelationshipInterface || !$membership->hasField('group_roles')) {
+          continue;
+        }
+        $group = $membership->getGroup();
+        if (!$this->isJurisdictionGroup($group)) {
+          continue;
+        }
+        if ($group->hasField('field_parent_jurisdiction') && !$group->get('field_parent_jurisdiction')->isEmpty()) {
+          continue;
+        }
+        $gid = (int) $group->id();
+        if ($gid <= 0) {
+          continue;
+        }
+        if ($this->strictHierarchyResolver !== NULL
+          && $this->strictHierarchyResolver->getRootJurisdictionId($gid) !== $gid) {
+          continue;
+        }
+        $jur_type = $group->bundle();
+        $allowed_roles = array_unique([
+          $jur_type . '-tenant_admin',
+          $jur_type . '-admin',
+          'jur-tenant_admin',
+          'jur-admin',
+        ]);
+        $assigned_role_ids = array_column($membership->get('group_roles')->getValue(), 'target_id');
+        if (array_intersect($assigned_role_ids, $allowed_roles) !== []) {
+          $ids[$gid] = $gid;
+        }
+      }
+    }
+    catch (\Exception $e) {
+      $this->getLogger('markaspot_passwordless')->error('Failed to resolve explicit root admin groups: @message', [
+        '@message' => $e->getMessage(),
+      ]);
+      return [];
+    }
+
+    sort($ids);
+    return array_values($ids);
   }
 
   /**
@@ -1046,10 +1137,18 @@ class PasswordlessAuthController extends ControllerBase {
    */
   protected function getFrontendPermissions(AccountInterface $account): array {
     $permissions = [];
+    $areas_enabled = NULL;
     foreach (static::FRONTEND_PERMISSION_MAP as $frontend_permission => $drupal_permission) {
-      if ($account->hasPermission($drupal_permission)) {
-        $permissions[] = $frontend_permission;
+      if (!$account->hasPermission($drupal_permission)) {
+        continue;
       }
+      if (in_array($frontend_permission, static::AREAS_PERMISSION_KEYS, TRUE)) {
+        $areas_enabled ??= $this->moduleHandler()->moduleExists('markaspot_areas');
+        if (!$areas_enabled) {
+          continue;
+        }
+      }
+      $permissions[] = $frontend_permission;
     }
     return $permissions;
   }
