@@ -6,9 +6,11 @@ namespace Drupal\markaspot_nuxt\JsonApi;
 
 use Drupal\Core\Http\Exception\CacheableBadRequestHttpException;
 use Drupal\Component\Assertion\Inspector;
+use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Entity\Query\Sql\Query;
 use Drupal\Core\Entity\EntityInterface;
 use Drupal\Core\Cache\CacheableMetadata;
+use Drupal\jsonapi\Access\TemporaryQueryGuard;
 use Drupal\jsonapi\Controller\EntityResource;
 use Drupal\jsonapi\JsonApiResource\Data;
 use Drupal\jsonapi\JsonApiResource\IncludedData;
@@ -80,6 +82,11 @@ final class CachedCountEntityResource extends EntityResource {
    * @var int
    */
   private const MAX_COUNT_CAP = 10000;
+
+  /**
+   * Whether Core's query guard secures sorted queries, once detected.
+   */
+  private static ?bool $coreSecuresSortedQueries = NULL;
 
   /**
    * Clears the primary-object binding on every create exit, including errors.
@@ -276,33 +283,13 @@ final class CachedCountEntityResource extends EntityResource {
       'taxonomy_term--service_category',
       'taxonomy_term--internal_status',
     ], TRUE)) {
-      $filter = $params[Filter::KEY_NAME] ?? NULL;
-      unset($params[Filter::KEY_NAME]);
-      $query = parent::getCollectionQuery($resource_type, $params, $query_cacheability);
-      if ($filter instanceof Filter) {
-        $query->condition($filter->queryCondition($query));
-        ManagedContentQueryGuard::setFieldManager($this->fieldManager);
-        // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (Core decorator retains the parent's constructor contract)
-        ManagedContentQueryGuard::setModuleHandler(\Drupal::moduleHandler());
-        ManagedContentQueryGuard::applyAccessControls($filter, $query, $query_cacheability);
-      }
-      return $query;
+      return $this->getGuardedCollectionQuery($resource_type, $params, $query_cacheability, ManagedContentQueryGuard::class);
     }
 
     if ($resource_type->getTypeName() === 'group--org') {
       // Keep Core's bundle, paging and accessCheck(TRUE), with Group's query
       // grants as the root access guard. References keep Core's safeguards.
-      $filter = $params[Filter::KEY_NAME] ?? NULL;
-      unset($params[Filter::KEY_NAME]);
-      $query = parent::getCollectionQuery($resource_type, $params, $query_cacheability);
-      if ($filter instanceof Filter) {
-        $query->condition($filter->queryCondition($query));
-        GroupRootQueryGuard::setFieldManager($this->fieldManager);
-        // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (Core decorator retains the parent's constructor contract)
-        GroupRootQueryGuard::setModuleHandler(\Drupal::moduleHandler());
-        GroupRootQueryGuard::applyAccessControls($filter, $query, $query_cacheability);
-      }
-      return $query;
+      return $this->getGuardedCollectionQuery($resource_type, $params, $query_cacheability, GroupRootQueryGuard::class);
     }
 
     if ($resource_type->getTypeName() !== 'node--service_request') {
@@ -343,17 +330,9 @@ final class CachedCountEntityResource extends EntityResource {
     }
 
     // Build the normal access-checked, bundle-scoped query, then apply the
-    // filter with Group-aware subsets instead of Core's published/own subset.
-    $filter = $params[Filter::KEY_NAME] ?? NULL;
-    unset($params[Filter::KEY_NAME]);
-    $inner = parent::getCollectionQuery($resource_type, $params, $query_cacheability);
-    if ($filter instanceof Filter) {
-      $inner->condition($filter->queryCondition($inner));
-      OrganisationQueryGuard::setFieldManager($this->fieldManager);
-      // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (Core decorator retains the parent's constructor contract)
-      OrganisationQueryGuard::setModuleHandler(\Drupal::moduleHandler());
-      OrganisationQueryGuard::applyAccessControls($filter, $inner, $query_cacheability);
-    }
+    // filter and sort with Group-aware subsets instead of Core's
+    // published/own subset.
+    $inner = $this->getGuardedCollectionQuery($resource_type, $params, $query_cacheability, OrganisationQueryGuard::class);
 
     // The inner query must be a Sql\Query for CandidateEntityQuery::fromQuery()
     // to work. On alternative storage backends (e.g. search_api) the inner
@@ -386,6 +365,79 @@ final class CachedCountEntityResource extends EntityResource {
       ? \Drupal::service('markaspot_request_index.reader')
       : NULL;
     return new DeferredAccessQueryWrapper($inner, $field_manager, $index_reader instanceof RequestIndexReader ? $index_reader : NULL);
+  }
+
+  /**
+   * Builds a collection query whose filter and sort go through a profile guard.
+   *
+   * Core applies its published/own subset to filtered queries and, since
+   * Drupal 11.4.15 (SA-CORE-2026-020), also to queries sorted by a field
+   * other than the ID or UUID. That subset does not know Group permissions,
+   * so staff would lose the drafts they may view in every sorted dashboard
+   * list. Core therefore gets neither the filter nor the sort. The guard
+   * applies both with its Group-aware subset, keeping Core's rule that
+   * inaccessible entities must not take up positions in a sorted list.
+   *
+   * @param \Drupal\jsonapi\ResourceType\ResourceType $resource_type
+   *   The JSON:API resource type.
+   * @param array $params
+   *   The parsed collection parameters.
+   * @param \Drupal\Core\Cache\CacheableMetadata $query_cacheability
+   *   Collects the cacheability of the access conditions.
+   * @param class-string<\Drupal\jsonapi\Access\TemporaryQueryGuard> $guard
+   *   The profile guard for the resource type's root entities.
+   *
+   * @return \Drupal\Core\Entity\Query\QueryInterface
+   *   The access-checked, bundle-scoped and paged entity query.
+   */
+  private function getGuardedCollectionQuery(ResourceType $resource_type, array $params, CacheableMetadata $query_cacheability, string $guard): QueryInterface {
+    $filter = $params[Filter::KEY_NAME] ?? NULL;
+    unset($params[Filter::KEY_NAME]);
+    $core_secures_sort = self::coreSecuresSortedQueries();
+    $sort = NULL;
+    if ($core_secures_sort) {
+      $sort = $params[Sort::KEY_NAME] ?? NULL;
+      unset($params[Sort::KEY_NAME]);
+    }
+    $query = parent::getCollectionQuery($resource_type, $params, $query_cacheability);
+    $guard::setFieldManager($this->fieldManager);
+    // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (Core decorator retains the parent's constructor contract)
+    $guard::setModuleHandler(\Drupal::moduleHandler());
+
+    if (!$core_secures_sort) {
+      // Before 11.4.15 Core's guard neither adds the filter nor looks at sorts.
+      if ($filter instanceof Filter) {
+        $query->condition($filter->queryCondition($query));
+        $guard::applyAccessControls($filter, $query, $query_cacheability);
+      }
+      return $query;
+    }
+
+    // Same sort handling as Core's EntityResource::getCollectionQuery().
+    $sort_fields = [];
+    if ($sort instanceof Sort) {
+      foreach ($sort->fields() as $field) {
+        $path = $this->fieldResolver->resolveInternalEntityQueryPath($resource_type, $field[Sort::PATH_KEY]);
+        $query->sort($path, $field[Sort::DIRECTION_KEY] ?? 'ASC', $field[Sort::LANGUAGE_KEY] ?? NULL);
+        $sort_fields[] = $path;
+      }
+    }
+    // Adds the secured filter and, for sorted queries without a filter, the
+    // guard's access subset.
+    // @phpstan-ignore arguments.count, argument.type (Drupal 11.4.15 signature; older cores return above)
+    $guard::applyAccessControls($filter instanceof Filter ? $filter : NULL, $query, $query_cacheability, $sort_fields);
+    return $query;
+  }
+
+  /**
+   * Whether Core's query guard applies the filter and secures sorted queries.
+   *
+   * Drupal 11.4.15 moved the filter condition into
+   * TemporaryQueryGuard::applyAccessControls() and gave it a $sort_fields
+   * parameter. Earlier releases expect the caller to add the filter.
+   */
+  private static function coreSecuresSortedQueries(): bool {
+    return self::$coreSecuresSortedQueries ??= (new \ReflectionMethod(TemporaryQueryGuard::class, 'applyAccessControls'))->getNumberOfParameters() >= 4;
   }
 
   /**
@@ -428,14 +480,17 @@ final class CachedCountEntityResource extends EntityResource {
       'url.query_args:countCap',
     ]);
 
+    // Sorts do not change the count. Without them a capped count may stop at
+    // the cap, and an unfiltered count gets no sorted-list subset, whose
+    // Group part would make the count uncacheable (max-age 0).
+    unset($params[Sort::KEY_NAME]);
+
     // A capped count fetches at most countCap + 1 IDs of the access-checked
-    // collection query instead of counting every visible row. Sorts do not
-    // change the count; without them the wrapper may stop at the cap.
+    // collection query instead of counting every visible row.
     // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (intentional, this decorates an internal Core service)
     $count_cap = self::requestedCountCap(\Drupal::request());
     $inner = NULL;
     if ($count_cap !== NULL) {
-      unset($params[Sort::KEY_NAME]);
       $rows = $this->getCollectionQuery($resource_type, $params, $query_cacheability);
       if ($rows instanceof DeferredAccessQueryWrapper) {
         $inner = $rows->capCount($count_cap);
@@ -457,7 +512,7 @@ final class CachedCountEntityResource extends EntityResource {
       return $inner;
     }
 
-    // Unfiltered collections do not pass through the filter subset guard.
+    // Unfiltered counts carry no sort and therefore no guard subset.
     // Vary private counts by effective permissions, not only uid/role names:
     // changing a Group role must not leave its old draft total readable.
     $permission_contexts = ['user.permissions', 'user.group_permissions'];

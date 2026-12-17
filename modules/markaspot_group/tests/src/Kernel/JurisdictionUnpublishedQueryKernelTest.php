@@ -16,6 +16,7 @@ use Drupal\jsonapi\Access\TemporaryQueryGuard;
 use Drupal\jsonapi\Query\EntityCondition;
 use Drupal\jsonapi\Query\EntityConditionGroup;
 use Drupal\jsonapi\Query\Filter;
+use Drupal\jsonapi\Query\Sort;
 use Drupal\jsonapi\ResourceType\ResourceType;
 use Drupal\KernelTests\KernelTestBase;
 use Drupal\markaspot_nuxt\JsonApi\CachedCountEntityResource;
@@ -230,6 +231,74 @@ final class JurisdictionUnpublishedQueryKernelTest extends KernelTestBase {
     $query = $reflection->getMethod('getCollectionQuery')->invoke($resource, $type, $params, new CacheableMetadata());
     $this->assertSame([(int) $this->draft->id()], array_map('intval', array_values($query->execute())));
     $count = $reflection->getMethod('getCollectionCountQuery')->invoke($resource, $type, $params, new CacheableMetadata());
+    $this->assertSame(1, (int) $count->execute());
+  }
+
+  /**
+   * Sorted, unfiltered dashboard lists keep authorised jurisdiction drafts.
+   *
+   * Drupal 11.4.15 restricts sorted collections without a filter to Core's
+   * published/own subset. The profile guard must apply its Group-aware subset
+   * instead, without letting foreign drafts take up positions.
+   */
+  public function testJsonApiSortedCollectionKeepsAuthorisedDrafts(): void {
+    $this->container->get('entity_type.manager')->getDefinition('node')->setHandlerClass('query_access', NULL);
+    TemporaryQueryGuard::setModuleHandler($this->container->get('module_handler'));
+    $own_public = $this->createRequest($this->jurisdiction, TRUE);
+    $reflection = new \ReflectionClass(CachedCountEntityResource::class);
+    $resource = $reflection->newInstanceWithoutConstructor();
+    $reflection->getProperty('entityTypeManager')->setValue($resource, $this->container->get('entity_type.manager'));
+    $reflection->getProperty('fieldManager')->setValue($resource, $this->container->get('entity_field.manager'));
+    $reflection->getProperty('fieldResolver')->setValue($resource, $this->container->get('jsonapi.field_resolver'));
+    $type = $this->container->get('jsonapi.resource_type.repository')->get('node', 'service_request');
+    $params = [
+      Sort::KEY_NAME => new Sort([
+        [Sort::PATH_KEY => 'created', Sort::DIRECTION_KEY => 'DESC'],
+      ]),
+    ];
+    $query = $reflection->getMethod('getCollectionQuery')->invoke($resource, $type, $params, new CacheableMetadata());
+    $this->assertSame(
+      [(int) $own_public->id(), (int) $this->draft->id()],
+      array_map('intval', array_values($query->execute())),
+    );
+    $count = $reflection->getMethod('getCollectionCountQuery')->invoke($resource, $type, $params, new CacheableMetadata());
+    $this->assertSame(2, (int) $count->execute());
+  }
+
+  /**
+   * On cores that secure sorted lists, the Group-aware subset bounds them.
+   *
+   * Since 11.4.15 the guard's subset, not only SQL access, must bound a
+   * sorted, unfiltered list. Its cacheability shows that it was applied. The
+   * count must not inherit it: sorts never change a count, and an uncacheable
+   * count would turn skipCount into the -1 sentinel on every dashboard list.
+   */
+  public function testSortedCollectionUsesGroupSubsetOnSecuringCores(): void {
+    if ((new \ReflectionMethod(TemporaryQueryGuard::class, 'applyAccessControls'))->getNumberOfParameters() < 4) {
+      $this->markTestSkipped('Core does not restrict sorted collections (before 11.4.15).');
+    }
+    $this->container->get('entity_type.manager')->getDefinition('node')->setHandlerClass('query_access', NULL);
+    TemporaryQueryGuard::setModuleHandler($this->container->get('module_handler'));
+    $reflection = new \ReflectionClass(CachedCountEntityResource::class);
+    $resource = $reflection->newInstanceWithoutConstructor();
+    $reflection->getProperty('entityTypeManager')->setValue($resource, $this->container->get('entity_type.manager'));
+    $reflection->getProperty('fieldManager')->setValue($resource, $this->container->get('entity_field.manager'));
+    $reflection->getProperty('fieldResolver')->setValue($resource, $this->container->get('jsonapi.field_resolver'));
+    $type = $this->container->get('jsonapi.resource_type.repository')->get('node', 'service_request');
+    $params = [
+      Sort::KEY_NAME => new Sort([
+        [Sort::PATH_KEY => 'created', Sort::DIRECTION_KEY => 'DESC'],
+      ]),
+    ];
+    $cache = new CacheableMetadata();
+    $reflection->getMethod('getCollectionQuery')->invoke($resource, $type, $params, $cache);
+    $this->assertSame(0, $cache->getCacheMaxAge());
+    $this->assertContains('user.node_grants:view', $cache->getCacheContexts());
+
+    $count_cache = new CacheableMetadata();
+    $count = $reflection->getMethod('getCollectionCountQuery')->invoke($resource, $type, $params, $count_cache);
+    $this->assertInstanceOf(CountCacheQueryWrapper::class, $count);
+    $this->assertNotSame(0, $count_cache->getCacheMaxAge());
     $this->assertSame(1, (int) $count->execute());
   }
 
