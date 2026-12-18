@@ -2,6 +2,8 @@
 
 namespace Drupal\Tests\markaspot_open311\Unit;
 
+use Drupal\Core\Access\AccessibleInterface;
+use Drupal\Core\Access\AccessResult;
 use Drupal\Core\Config\ImmutableConfig;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
@@ -561,6 +563,119 @@ class GeoreportProcessorServiceMultiOrgTest extends UnitTestCase {
     $this->assertSame($result['organisations'][0], $result['organisation']);
     $this->assertEquals('10', $result['organisation']['id']);
     $this->assertEquals('First Org', $result['organisation']['label']);
+  }
+
+  /**
+   * Wraps a node whose field_organisation returns AccessResult::forbidden().
+   *
+   * @param \Drupal\group\Entity\GroupInterface $org
+   *   The referenced organisation entity.
+   * @param int $accessCalls
+   *   Counter incremented whenever field access() is invoked.
+   * @param int|null $nodeId
+   *   Optional fixed node ID to test static cache separation.
+   *
+   * @return \Drupal\node\NodeInterface
+   *   The mocked node.
+   */
+  protected function createNodeWithForbiddenOrganisation(GroupInterface $org, int &$accessCalls, ?int $nodeId = NULL): NodeInterface {
+    $node = $this->createMockNode([$org]);
+    $forbiddenField = new class($org, $accessCalls) implements AccessibleInterface {
+
+      /**
+       * Constructs a field item list stub returning forbidden on view access.
+       */
+      public function __construct(
+        private GroupInterface $org,
+        private int &$accessCalls,
+      ) {}
+
+      /**
+       * {@inheritdoc}
+       */
+      public function access($operation, $account = NULL, $return_as_object = FALSE) {
+        $this->accessCalls++;
+        $result = AccessResult::forbidden();
+        return $return_as_object ? $result : $result->isAllowed();
+      }
+
+      /**
+       * Checks whether the field is empty.
+       */
+      public function isEmpty(): bool {
+        return FALSE;
+      }
+
+      /**
+       * Returns all referenced entities.
+       */
+      public function referencedEntities(): array {
+        return [$this->org];
+      }
+
+    };
+
+    $wrappedNode = $this->createMock(NodeInterface::class);
+    $wrappedNode->method('getRevisionUserId')->willReturn(42);
+    $wrappedNode->method('id')->willReturn($nodeId ?? self::$nextNodeId++);
+    $wrappedNode->method('getTitle')->willReturn('Test Request');
+    $wrappedNode->method('hasTranslation')->willReturn(FALSE);
+    $wrappedNode->method('hasField')->willReturnCallback(fn(string $name): bool => $node->hasField($name));
+    $wrappedNode->method('get')->willReturnCallback(
+      fn(string $name) => $name === 'field_organisation' ? $forbiddenField : $node->get($name)
+    );
+    return $wrappedNode;
+  }
+
+  /**
+   * Tests forbidden field_organisation access is ignored without areas module.
+   *
+   * @covers ::mapNodeToServiceRequest
+   */
+  public function testForbiddenOrganisationFieldIsIgnoredWhenAreasModuleDisabled(): void {
+    $this->moduleHandler->method('moduleExists')
+      ->willReturn(FALSE);
+
+    $org = $this->createMockOrgEntity(10, 'uuid-org-10', 'Department A');
+    $accessCalls = 0;
+    $node = $this->createNodeWithForbiddenOrganisation($org, $accessCalls);
+
+    $result = $this->processor->mapNodeToServiceRequest($node, 'manager', []);
+
+    $this->assertSame(0, $accessCalls);
+    $this->assertArrayHasKey('organisation', $result);
+    $this->assertArrayHasKey('organisations', $result);
+  }
+
+  /**
+   * Tests forbidden field_organisation access hides org when areas is enabled.
+   *
+   * Also confirms a cached disabled-mode entry for the same node ID cannot leak
+   * into an enabled-mode call inside the same PHP process.
+   *
+   * @covers ::mapNodeToServiceRequest
+   */
+  public function testForbiddenOrganisationFieldIsHiddenWhenAreasModuleEnabled(): void {
+    $areasEnabled = FALSE;
+    $this->moduleHandler->method('moduleExists')
+      ->willReturnCallback(static function (string $module) use (&$areasEnabled): bool {
+        return $module === 'markaspot_areas' && $areasEnabled;
+      });
+
+    $org = $this->createMockOrgEntity(10, 'uuid-org-10', 'Department A');
+    $sharedNodeId = self::$nextNodeId++;
+    $accessCalls = 0;
+    $node = $this->createNodeWithForbiddenOrganisation($org, $accessCalls, $sharedNodeId);
+
+    $disabledResult = $this->processor->mapNodeToServiceRequest($node, 'manager', []);
+    $this->assertSame(0, $accessCalls);
+    $this->assertArrayHasKey('organisation', $disabledResult);
+
+    $areasEnabled = TRUE;
+    $enabledResult = $this->processor->mapNodeToServiceRequest($node, 'manager', []);
+    $this->assertSame(1, $accessCalls);
+    $this->assertArrayNotHasKey('organisation', $enabledResult);
+    $this->assertArrayNotHasKey('organisations', $enabledResult);
   }
 
 }

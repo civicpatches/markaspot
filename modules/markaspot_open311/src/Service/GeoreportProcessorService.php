@@ -2300,9 +2300,17 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
 
     // Use a static cache for this node's details to avoid recalculation on repeated calls.
     // Include langcode in cache key to properly cache translated content.
+    // Scope the key by caller UID only while markaspot_areas is enabled so
+    // tenants without the module keep identical GeoReport behavior.
     static $serviceRequestCache = [];
-    $cacheUid = $extendedRole === 'anonymous' ? '0' : (string) $this->currentUser->id();
-    $cacheKey = $node->id() . '_' . $langcode . '_' . $extendedRole . '_' . $cacheUid . '_' . md5(serialize($parameters));
+    $areasEnabled = $this->moduleHandler->moduleExists('markaspot_areas');
+    if ($areasEnabled) {
+      $cacheUid = $extendedRole === 'anonymous' ? '0' : (string) $this->currentUser->id();
+      $cacheKey = $node->id() . '_' . $langcode . '_' . $extendedRole . '_areas_' . $cacheUid . '_' . md5(serialize($parameters));
+    }
+    else {
+      $cacheKey = $node->id() . '_' . $langcode . '_' . $extendedRole . '_' . md5(serialize($parameters));
+    }
 
     if (isset($serviceRequestCache[$cacheKey])) {
       return $serviceRequestCache[$cacheKey];
@@ -2447,7 +2455,7 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
     $visibilityConfig = $this->configFactory->get('markaspot_open311.settings')->get('response_visibility') ?? [];
 
     $orgFieldForbidden = FALSE;
-    if ($node->hasField('field_organisation')) {
+    if ($areasEnabled && $node->hasField('field_organisation')) {
       $orgField = $node->get('field_organisation');
       if ($orgField instanceof AccessibleInterface) {
         $orgFieldAccessAccount = $extendedRole === 'anonymous'

@@ -3825,7 +3825,8 @@ function markaspot_group_node_presave(NodeInterface $node): void {
   // presave filtering so markaspot_areas can fail closed on unauthorized values
   // and preserve caller-specified primary ordering on authorized multi-org
   // submissions (only for new intake saves).
-  $raw_org_ids_before_filter = $node->isNew()
+  $areas_intake_enabled = \Drupal::hasService('markaspot_areas.intake');
+  $raw_org_ids_before_filter = $node->isNew() && $areas_intake_enabled
     ? _markaspot_group_field_target_ids_ordered($node, 'field_organisation')
     : [];
 
@@ -3853,7 +3854,7 @@ function markaspot_group_node_presave(NodeInterface $node): void {
     // Phase 1 of optional geographic area routing: validate and pin active
     // revision before the first DB write so errors abort cleanly before
     // relationships or notifications can run.
-    if (\Drupal::hasService('markaspot_areas.intake')) {
+    if ($areas_intake_enabled) {
       \Drupal::service('markaspot_areas.intake')->onNodePresave($node, $raw_org_ids_before_filter);
       $new_group_ids = _markaspot_group_field_target_ids($node, 'field_organisation');
     }
