@@ -359,4 +359,197 @@ class TopologyEngineTest extends UnitTestCase {
     }
   }
 
+  /**
+   * Tests dense adjacent quadrants stay well within the comparison budget.
+   *
+   * @covers ::hasOverlappingInteriors
+   */
+  public function testDenseAdjacentQuadrantsStayWithinBudget(): void {
+    // Tilt the shared North-South divider diagonally with a slight wave so the
+    // 800-vertex quadrants resemble real municipal boundaries rather than 400
+    // vertical segments stacked on one identical X coordinate.
+    $dividerX = static fn(int $y): int => intdiv($y, 5) + ((abs(intdiv($y, 50)) % 2 === 1) ? 3 : 0);
+    $dividerY = static fn(int $x): int => intdiv($x, 10) + ((abs(intdiv($x, 50)) % 2 === 1) ? 3 : 0);
+
+    $makeQuad = function (bool $east, bool $north, int $steps) use ($dividerX, $dividerY): NormalizedGeometry {
+      $xOuter = $east ? 10000 : -10000;
+      $yOuter = $north ? 10000 : -10000;
+      $ring = [];
+      for ($i = 0; $i < $steps; $i++) {
+        $x = intdiv($xOuter * $i, $steps);
+        $ring[] = [$x, $dividerY($x)];
+      }
+      for ($i = 0; $i < $steps; $i++) {
+        $y = $dividerY($xOuter) + intdiv(($yOuter - $dividerY($xOuter)) * $i, $steps);
+        $ring[] = [$xOuter + intdiv($y, 5), $y];
+      }
+      $xTopOuter = $xOuter + intdiv($yOuter, 5);
+      for ($i = 0; $i < $steps; $i++) {
+        $x = $xTopOuter + intdiv(($dividerX($yOuter) - $xTopOuter) * $i, $steps);
+        $ring[] = [$x, $yOuter];
+      }
+      for ($i = 0; $i < $steps; $i++) {
+        $y = $yOuter + intdiv((0 - $yOuter) * $i, $steps);
+        $ring[] = [$dividerX($y), $y];
+      }
+      $ring[] = $ring[0];
+      return $this->buildGeometry([[$ring]]);
+    };
+
+    // 4 quadrants * 800 vertices each (3,200 total) sharing wavy dividers.
+    $quads = [
+      $makeQuad(FALSE, FALSE, 200),
+      $makeQuad(TRUE, FALSE, 200),
+      $makeQuad(FALSE, TRUE, 200),
+      $makeQuad(TRUE, TRUE, 200),
+    ];
+
+    $comparisons = 0;
+    for ($i = 0; $i < 4; $i++) {
+      for ($j = $i + 1; $j < 4; $j++) {
+        $this->assertFalse(
+          $this->engine->hasOverlappingInteriors($quads[$i], $quads[$j], $comparisons),
+          sprintf('Quadrants %d and %d must not overlap.', $i, $j),
+        );
+      }
+    }
+    $this->assertLessThan(50000, $comparisons);
+  }
+
+  /**
+   * Tests open-chain overlap detection on concavities, holes, and chords.
+   *
+   * @covers ::hasOverlappingInteriors
+   */
+  public function testOpenChainConcavityHoleAndChordCases(): void {
+    $cShape = $this->buildGeometry([[
+      [[0, 0], [100, 0], [100, 20], [20, 20], [20, 80], [100, 80], [100, 100], [0, 100], [0, 0]],
+    ]]);
+    $concavityPlug = $this->buildGeometry([[
+      [[20, 20], [100, 20], [100, 80], [20, 80], [20, 20]],
+    ]]);
+    $concavityChord = $this->buildGeometry([[
+      [[20, 20], [100, 20], [100, 80], [20, 20]],
+    ]]);
+    $insideArm = $this->buildGeometry([[
+      [[0, 0], [100, 0], [20, 20], [0, 0]],
+    ]]);
+    $withHole = $this->buildGeometry([[
+      [[0, 0], [200, 0], [200, 200], [0, 200], [0, 0]],
+      [[40, 40], [40, 160], [160, 160], [160, 40], [40, 40]],
+    ]]);
+    $splitHolePlug = $this->buildGeometry([[
+      [[40, 40], [100, 40], [160, 40], [160, 100], [160, 160], [100, 160], [40, 160], [40, 100], [40, 40]],
+    ]]);
+    $touchingVertexIn = $this->buildGeometry([[
+      [[50, 0], [80, 10], [20, 10], [50, 0]],
+    ]]);
+    $touchingVertexOut = $this->buildGeometry([[
+      [[50, 0], [80, -10], [20, -10], [50, 0]],
+    ]]);
+
+    $c = 0;
+    $this->assertFalse($this->engine->hasOverlappingInteriors($cShape, $concavityPlug, $c));
+    $this->assertFalse($this->engine->hasOverlappingInteriors($cShape, $concavityChord, $c));
+    $this->assertTrue($this->engine->hasOverlappingInteriors($cShape, $insideArm, $c));
+    $this->assertFalse($this->engine->hasOverlappingInteriors($withHole, $splitHolePlug, $c));
+    $this->assertTrue($this->engine->hasOverlappingInteriors($cShape, $touchingVertexIn, $c));
+    $this->assertFalse($this->engine->hasOverlappingInteriors($cShape, $touchingVertexOut, $c));
+  }
+
+  /**
+   * Tests cyclic ring rotation invariance of overlap and comparison counts.
+   *
+   * @covers ::hasOverlappingInteriors
+   */
+  public function testRingRotationPreservesOverlapAndComparisonCount(): void {
+    $rotate = static function (array $ring, int $shift): array {
+      $open = array_slice($ring, 0, -1);
+      $count = count($open);
+      $rotated = array_merge(array_slice($open, $shift % $count), array_slice($open, 0, $shift % $count));
+      $rotated[] = $rotated[0];
+      return $rotated;
+    };
+
+    // 1. Triangle inside a square hole touching its upper boundary at [5, 9].
+    $holed = $this->buildGeometry([[
+      [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]],
+      [[1, 1], [1, 9], [9, 9], [9, 1], [1, 1]],
+    ]]);
+    $holeTriangle = [[5, 9], [3, 3], [7, 3], [5, 9]];
+    $baseComparisons = NULL;
+    for ($s = 0; $s < 3; $s++) {
+      $tri = $this->buildGeometry([[$rotate($holeTriangle, $s)]]);
+      $c = 0;
+      $this->assertFalse($this->engine->hasOverlappingInteriors($holed, $tri, $c));
+      $baseComparisons ??= $c;
+      $this->assertSame($baseComparisons, $c, sprintf('Hole triangle rotation %d changed comparison count.', $s));
+    }
+
+    // 2. Open chain wrapping across ring[0] that leaves target outer bbox.
+    $cShape = $this->buildGeometry([[
+      [[0, 0], [100, 0], [100, 20], [20, 20], [20, 80], [100, 80], [100, 100], [0, 100], [0, 0]],
+    ]]);
+    $tongue = [[50, 20], [80, 40], [150, 40], [150, 60], [80, 60], [50, 20]];
+    $baseComparisons = NULL;
+    for ($s = 0; $s < 5; $s++) {
+      $poly = $this->buildGeometry([[$rotate($tongue, $s)]]);
+      $c = 0;
+      $this->assertFalse($this->engine->hasOverlappingInteriors($cShape, $poly, $c));
+      $baseComparisons ??= $c;
+      $this->assertSame($baseComparisons, $c, sprintf('Tongue rotation %d changed comparison count.', $s));
+    }
+
+    // 3. Disjoint holes with overlapping bboxes require canonical midpoint.
+    $twoHoles = $this->buildGeometry([[
+      [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]],
+      [[10, 10], [10, 80], [20, 80], [20, 20], [80, 20], [80, 10], [10, 10]],
+      [[40, 40], [40, 90], [90, 90], [90, 40], [40, 40]],
+    ]]);
+    $innerTri = [[50, 50], [85, 85], [50, 85], [50, 50]];
+    $baseComparisons = NULL;
+    for ($s = 0; $s < 3; $s++) {
+      $poly = $this->buildGeometry([[$rotate($innerTri, $s)]]);
+      $c = 0;
+      $this->assertFalse($this->engine->hasOverlappingInteriors($twoHoles, $poly, $c));
+      $baseComparisons ??= $c;
+      $this->assertSame($baseComparisons, $c, sprintf('Two-hole triangle rotation %d changed comparison count.', $s));
+    }
+
+    // 4. Shared covered edges plus open chain remain invariant and accurate.
+    $plug = [[20, 20], [100, 20], [100, 80], [20, 80], [20, 20]];
+    $baseComparisons = NULL;
+    for ($s = 0; $s < 4; $s++) {
+      $poly = $this->buildGeometry([[$rotate($plug, $s)]]);
+      $c = 0;
+      $this->assertFalse($this->engine->hasOverlappingInteriors($cShape, $poly, $c));
+      $baseComparisons ??= $c;
+      $this->assertSame($baseComparisons, $c, sprintf('Concavity plug rotation %d changed comparison count.', $s));
+    }
+
+    // 5. Overlapping triangle touching at one vertex stays TRUE for rotations.
+    $insideTri = [[50, 0], [80, 10], [20, 10], [50, 0]];
+    for ($s = 0; $s < 3; $s++) {
+      $poly = $this->buildGeometry([[$rotate($insideTri, $s)]]);
+      $c = 0;
+      $this->assertTrue($this->engine->hasOverlappingInteriors($cShape, $poly, $c));
+    }
+
+    // 6. Overlapping multi-chain diamond evaluates chains in canonical order.
+    $holedDiamondTarget = $this->buildGeometry([[
+      [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]],
+      [[3, 3], [3, 7], [7, 7], [7, 3], [3, 3]],
+    ]]);
+    $diamond = [[3, 4], [4, 5], [3, 6], [2, 5], [3, 4]];
+    $baseComparisons = NULL;
+    for ($s = 0; $s < 4; $s++) {
+      $poly = $this->buildGeometry([[$rotate($diamond, $s)]]);
+      $c = 0;
+      $this->assertTrue($this->engine->hasOverlappingInteriors($holedDiamondTarget, $poly, $c));
+      $baseComparisons ??= $c;
+      $this->assertSame($baseComparisons, $c, sprintf('Diamond rotation %d changed comparison count.', $s));
+    }
+    $this->assertSame(24, $baseComparisons);
+  }
+
 }

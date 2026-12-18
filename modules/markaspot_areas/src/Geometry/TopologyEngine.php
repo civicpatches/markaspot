@@ -446,9 +446,14 @@ final class TopologyEngine {
     $edgesA = $this->buildPolygonSortedEdges($polyA);
     $edgesB = $this->buildPolygonSortedEdges($polyB);
 
-    // Split points collected per edge ID (for sub-segment midpoint tests).
+    // Split points, covered opposite-direction collinear intervals, and shared
+    // boundary touch vertices collected per polygon during the edge sweep.
     $splitsA = [];
     $splitsB = [];
+    $coveredA = [];
+    $coveredB = [];
+    $touchesA = [];
+    $touchesB = [];
 
     $activeA = [];
     $activeB = [];
@@ -471,7 +476,7 @@ final class TopologyEngine {
           if ($eA['maxY'] < $eB['minY'] || $eB['maxY'] < $eA['minY']) {
             continue;
           }
-          if ($this->processEdgePairForOverlap($eA, $eB, $splitsA, $splitsB)) {
+          if ($this->processEdgePairForOverlap($eA, $eB, $splitsA, $splitsB, $coveredA, $coveredB, $touchesA, $touchesB)) {
             return TRUE;
           }
         }
@@ -490,7 +495,7 @@ final class TopologyEngine {
           if ($eA['maxY'] < $eB['minY'] || $eB['maxY'] < $eA['minY']) {
             continue;
           }
-          if ($this->processEdgePairForOverlap($eA, $eB, $splitsA, $splitsB)) {
+          if ($this->processEdgePairForOverlap($eA, $eB, $splitsA, $splitsB, $coveredA, $coveredB, $touchesA, $touchesB)) {
             return TRUE;
           }
         }
@@ -499,15 +504,15 @@ final class TopologyEngine {
       }
     }
 
-    // 4. Test vertices and sub-segment midpoints of A against Int(B).
+    // 4. Test one representative midpoint per maximal open chain of A \ dB.
     $ringBboxesB = array_map(fn(array $r): array => $this->computeRingBbox($r), $polyB);
-    if ($this->anyEdgePenetratesPolygonInterior($edgesA, $splitsA, $polyB, $ringBboxesB, $comparisons, $featureIndex)) {
+    if ($this->anyEdgePenetratesPolygonInterior($polyA, $splitsA, $coveredA, $touchesA, $polyB, $ringBboxesB, $comparisons, $featureIndex)) {
       return TRUE;
     }
 
-    // 5. Symmetrically test vertices and sub-segment midpoints of B against A.
+    // 5. Symmetrically test one representative midpoint per chain of B \ dA.
     $ringBboxesA = array_map(fn(array $r): array => $this->computeRingBbox($r), $polyA);
-    if ($this->anyEdgePenetratesPolygonInterior($edgesB, $splitsB, $polyA, $ringBboxesA, $comparisons, $featureIndex)) {
+    if ($this->anyEdgePenetratesPolygonInterior($polyB, $splitsB, $coveredB, $touchesB, $polyA, $ringBboxesA, $comparisons, $featureIndex)) {
       return TRUE;
     }
 
@@ -525,6 +530,14 @@ final class TopologyEngine {
    *   Interior split points collected on polygon A edges.
    * @param array<int, array<int, array{0: int, 1: int}>> $splitsB
    *   Interior split points collected on polygon B edges.
+   * @param array<int, array<int, array{0: int, 1: int}>> $coveredA
+   *   Covered 1D axis intervals on polygon A edges (opposite collinear).
+   * @param array<int, array<int, array{0: int, 1: int}>> $coveredB
+   *   Covered 1D axis intervals on polygon B edges (opposite collinear).
+   * @param array<string, true> $touchesA
+   *   Grid vertices "x:y" where polygon A touches polygon B's boundary.
+   * @param array<string, true> $touchesB
+   *   Grid vertices "x:y" where polygon B touches polygon A's boundary.
    *
    * @return bool
    *   TRUE immediately if the edge pair proves non-empty interior intersection.
@@ -534,6 +547,10 @@ final class TopologyEngine {
     array $eB,
     array &$splitsA,
     array &$splitsB,
+    array &$coveredA,
+    array &$coveredB,
+    array &$touchesA,
+    array &$touchesB,
   ): bool {
 
     // 1. Proper interior crossing immediately guarantees interior overlap.
@@ -568,52 +585,87 @@ final class TopologyEngine {
         $eB['bx'] - $eB['ax'],
         $eB['by'] - $eB['ay']
       );
-      if ($dot > 0) {
+      if ($dot >= 0) {
         return TRUE;
       }
 
-      if (ExactIntMath::pointStrictlyOnSegment($eA['ax'], $eA['ay'], $eA['bx'], $eA['by'], $eB['ax'], $eB['ay'])) {
-        $splitsA[$eA['id']][] = [$eB['ax'], $eB['ay']];
+      if ($eA['bx'] !== $eA['ax']) {
+        $ovLo = max($eA['minX'], $eB['minX']);
+        $ovHi = min($eA['maxX'], $eB['maxX']);
       }
-      if (ExactIntMath::pointStrictlyOnSegment($eA['ax'], $eA['ay'], $eA['bx'], $eA['by'], $eB['bx'], $eB['by'])) {
-        $splitsA[$eA['id']][] = [$eB['bx'], $eB['by']];
+      else {
+        $ovLo = max($eA['minY'], $eB['minY']);
+        $ovHi = min($eA['maxY'], $eB['maxY']);
       }
-      if (ExactIntMath::pointStrictlyOnSegment($eB['ax'], $eB['ay'], $eB['bx'], $eB['by'], $eA['ax'], $eA['ay'])) {
-        $splitsB[$eB['id']][] = [$eA['ax'], $eA['ay']];
-      }
-      if (ExactIntMath::pointStrictlyOnSegment($eB['ax'], $eB['ay'], $eB['bx'], $eB['by'], $eA['bx'], $eA['by'])) {
-        $splitsB[$eB['id']][] = [$eA['bx'], $eA['by']];
-      }
-      return FALSE;
+      $coveredA[$eA['id']][] = [$ovLo, $ovHi];
+      $coveredB[$eB['id']][] = [$ovLo, $ovHi];
     }
 
-    // 3. T-junction touches: endpoint of one edge strictly on the other.
+    // 3. T-junction touches and collinear interior overlap endpoints.
     if (ExactIntMath::pointStrictlyOnSegment($eA['ax'], $eA['ay'], $eA['bx'], $eA['by'], $eB['ax'], $eB['ay'])) {
       $splitsA[$eA['id']][] = [$eB['ax'], $eB['ay']];
+      $key = $eB['ax'] . ':' . $eB['ay'];
+      $touchesA[$key] = TRUE;
+      $touchesB[$key] = TRUE;
     }
     if (ExactIntMath::pointStrictlyOnSegment($eA['ax'], $eA['ay'], $eA['bx'], $eA['by'], $eB['bx'], $eB['by'])) {
       $splitsA[$eA['id']][] = [$eB['bx'], $eB['by']];
+      $key = $eB['bx'] . ':' . $eB['by'];
+      $touchesA[$key] = TRUE;
+      $touchesB[$key] = TRUE;
     }
     if (ExactIntMath::pointStrictlyOnSegment($eB['ax'], $eB['ay'], $eB['bx'], $eB['by'], $eA['ax'], $eA['ay'])) {
       $splitsB[$eB['id']][] = [$eA['ax'], $eA['ay']];
+      $key = $eA['ax'] . ':' . $eA['ay'];
+      $touchesA[$key] = TRUE;
+      $touchesB[$key] = TRUE;
     }
     if (ExactIntMath::pointStrictlyOnSegment($eB['ax'], $eB['ay'], $eB['bx'], $eB['by'], $eA['bx'], $eA['by'])) {
       $splitsB[$eB['id']][] = [$eA['bx'], $eA['by']];
+      $key = $eA['bx'] . ':' . $eA['by'];
+      $touchesA[$key] = TRUE;
+      $touchesB[$key] = TRUE;
+    }
+
+    // 4. Shared endpoint touches (covers point touches and overlap endpoints).
+    if (($eA['ax'] === $eB['ax'] && $eA['ay'] === $eB['ay'])
+      || ($eA['ax'] === $eB['bx'] && $eA['ay'] === $eB['by'])) {
+      $key = $eA['ax'] . ':' . $eA['ay'];
+      $touchesA[$key] = TRUE;
+      $touchesB[$key] = TRUE;
+    }
+    if (($eA['bx'] === $eB['ax'] && $eA['by'] === $eB['ay'])
+      || ($eA['bx'] === $eB['bx'] && $eA['by'] === $eB['by'])) {
+      $key = $eA['bx'] . ':' . $eA['by'];
+      $touchesA[$key] = TRUE;
+      $touchesB[$key] = TRUE;
     }
 
     return FALSE;
   }
 
   /**
-   * Tests whether any vertex or split sub-segment midpoint lies inside target.
+   * Tests whether any maximal open chain of source \ d(target) lies in target.
    *
-   * Uses scale=2 integer coordinates for midpoints ((x0 + x1), (y0 + y1)) to
-   * preserve exactness with zero floating-point rounding.
+   * After the edge sweep confirms zero proper crossings and zero same-direction
+   * collinear overlaps, each ring of sourcePoly splits into maximal connected
+   * open chains separated by covered collinear sub-segments and boundary-touch
+   * vertices, merging a chain that wraps across ring[0]. Each open chain is
+   * strictly disjoint from d(target), so it lies either wholly in Int(target)
+   * or wholly in Ext(target). If any point of a chain lies on or outside
+   * target's outer bounding box, the whole chain lies in Ext(target) with zero
+   * point-in-polygon checks; otherwise its lexicographically smallest exact
+   * scale=2 midpoint represents the chain, and all chain representatives are
+   * classified in canonical lexicographic order for full rotation determinism.
    *
-   * @param array<int, array<string, int>> $edges
-   *   Directed edges of the source polygon.
+   * @param array<int, array<int, array{0: int, 1: int}>> $sourcePoly
+   *   Source polygon rings (same order as buildPolygonSortedEdges).
    * @param array<int, array<int, array{0: int, 1: int}>> $splits
    *   Interior split points keyed by edge ID.
+   * @param array<int, array<int, array{0: int, 1: int}>> $covered
+   *   Covered 1D axis intervals keyed by edge ID.
+   * @param array<string, true> $touches
+   *   Grid vertices "x:y" touching targetPoly's boundary.
    * @param array<int, array<int, array{0: int, 1: int}>> $targetPoly
    *   Target polygon rings.
    * @param array<int, array{0: int, 1: int, 2: int, 3: int}> $targetRingBboxes
@@ -624,66 +676,195 @@ final class TopologyEngine {
    *   Optional feature index.
    *
    * @return bool
-   *   TRUE when any vertex or sub-segment midpoint is strictly INSIDE target.
+   *   TRUE when any open chain lies strictly inside targetPoly.
    */
   private function anyEdgePenetratesPolygonInterior(
-    array $edges,
+    array $sourcePoly,
     array $splits,
+    array $covered,
+    array $touches,
     array $targetPoly,
     array $targetRingBboxes,
     int &$comparisons,
     ?int $featureIndex,
   ): bool {
     $outerBbox = $targetRingBboxes[0];
-    foreach ($edges as $edge) {
-      // Check edge start vertex.
-      if ($edge['ax'] > $outerBbox[0] && $edge['ax'] < $outerBbox[2]
-        && $edge['ay'] > $outerBbox[1] && $edge['ay'] < $outerBbox[3]) {
-        if ($this->classifyPointInPolygon($edge['ax'], $edge['ay'], $targetPoly, 1, $targetRingBboxes, $comparisons, $featureIndex) === PointClassification::Inside) {
-          return TRUE;
-        }
-      }
+    $minX2 = $outerBbox[0] * 2;
+    $minY2 = $outerBbox[1] * 2;
+    $maxX2 = $outerBbox[2] * 2;
+    $maxY2 = $outerBbox[3] * 2;
+    $edgeId = 0;
+    $candidates = [];
 
-      // Build ordered sub-segments along this edge.
-      $points = [
-        [$edge['ax'], $edge['ay']],
-        [$edge['bx'], $edge['by']],
-      ];
-      if (!empty($splits[$edge['id']])) {
-        foreach ($splits[$edge['id']] as $sp) {
-          $points[] = $sp;
-        }
-        $dx = $edge['bx'] - $edge['ax'];
-        $dy = $edge['by'] - $edge['ay'];
-        usort($points, static function (array $p, array $q) use ($dx, $dy): int {
-          if ($dx !== 0) {
-            return $dx > 0 ? ($p[0] <=> $q[0]) : ($q[0] <=> $p[0]);
+    foreach ($sourcePoly as $ring) {
+      $chainMid = NULL;
+      $chainOutside = FALSE;
+      $seenBreak = FALSE;
+      $firstChainMid = NULL;
+      $firstChainOutside = FALSE;
+      $edgeCount = count($ring) - 1;
+
+      for ($i = 0; $i < $edgeCount; $i++, $edgeId++) {
+        $ax = $ring[$i][0];
+        $ay = $ring[$i][1];
+        $bx = $ring[$i + 1][0];
+        $by = $ring[$i + 1][1];
+
+        $points = [[$ax, $ay], [$bx, $by]];
+        if (!empty($splits[$edgeId])) {
+          foreach ($splits[$edgeId] as $sp) {
+            $points[] = $sp;
           }
-          return $dy > 0 ? ($p[1] <=> $q[1]) : ($q[1] <=> $p[1]);
-        });
+          $dx = $bx - $ax;
+          $dy = $by - $ay;
+          usort($points, static function (array $p, array $q) use ($dx, $dy): int {
+            if ($dx !== 0) {
+              return $dx > 0 ? ($p[0] <=> $q[0]) : ($q[0] <=> $p[0]);
+            }
+            return $dy > 0 ? ($p[1] <=> $q[1]) : ($q[1] <=> $p[1]);
+          });
+        }
+
+        $intervals = $covered[$edgeId] ?? [];
+        if (count($intervals) > 1) {
+          usort($intervals, static fn(array $a, array $b): int => ($a[0] <=> $b[0]) ?: ($a[1] <=> $b[1]));
+          $merged = [$intervals[0]];
+          for ($m = 1, $mCount = count($intervals); $m < $mCount; $m++) {
+            $lastIdx = count($merged) - 1;
+            if ($intervals[$m][0] <= $merged[$lastIdx][1]) {
+              if ($intervals[$m][1] > $merged[$lastIdx][1]) {
+                $merged[$lastIdx][1] = $intervals[$m][1];
+              }
+            }
+            else {
+              $merged[] = $intervals[$m];
+            }
+          }
+          $intervals = $merged;
+        }
+        $axisIdx = ($bx !== $ax) ? 0 : 1;
+
+        $pCount = count($points);
+        for ($k = 0; $k < $pCount - 1; $k++) {
+          $p = $points[$k];
+          $q = $points[$k + 1];
+          if ($p[0] === $q[0] && $p[1] === $q[1]) {
+            continue;
+          }
+
+          $segLo = min($p[$axisIdx], $q[$axisIdx]);
+          $segHi = max($p[$axisIdx], $q[$axisIdx]);
+          if ($intervals !== [] && $this->isIntervalCovered($intervals, $segLo, $segHi)) {
+            if (!$seenBreak) {
+              $firstChainMid = $chainMid;
+              $firstChainOutside = $chainOutside;
+              $seenBreak = TRUE;
+            }
+            elseif ($chainMid !== NULL && !$chainOutside) {
+              $candidates[] = $chainMid;
+            }
+            $chainMid = NULL;
+            $chainOutside = FALSE;
+            continue;
+          }
+
+          if (isset($touches[$p[0] . ':' . $p[1]])) {
+            if (!$seenBreak) {
+              $firstChainMid = $chainMid;
+              $firstChainOutside = $chainOutside;
+              $seenBreak = TRUE;
+            }
+            elseif ($chainMid !== NULL && !$chainOutside) {
+              $candidates[] = $chainMid;
+            }
+            $chainMid = NULL;
+            $chainOutside = FALSE;
+          }
+
+          if (!$chainOutside) {
+            $mx2 = $p[0] + $q[0];
+            $my2 = $p[1] + $q[1];
+            if ($mx2 <= $minX2 || $mx2 >= $maxX2 || $my2 <= $minY2 || $my2 >= $maxY2) {
+              $chainOutside = TRUE;
+              $chainMid = NULL;
+            }
+            else {
+              $chainMid = $this->pickMinMidpoint($chainMid, [$mx2, $my2]);
+            }
+          }
+        }
       }
 
-      $pCount = count($points);
-      for ($k = 0; $k < $pCount - 1; $k++) {
-        $p = $points[$k];
-        $q = $points[$k + 1];
-        if ($p[0] === $q[0] && $p[1] === $q[1]) {
-          continue;
-        }
-        // Exact midpoint in 2x coordinate space: (p + q) vs 2 * targetPoly.
-        $mx2 = $p[0] + $q[0];
-        $my2 = $p[1] + $q[1];
-        if ($mx2 <= $outerBbox[0] * 2 || $mx2 >= $outerBbox[2] * 2
-          || $my2 <= $outerBbox[1] * 2 || $my2 >= $outerBbox[3] * 2) {
-          continue;
-        }
-        if ($this->classifyPointInPolygon($mx2, $my2, $targetPoly, 2, $targetRingBboxes, $comparisons, $featureIndex) === PointClassification::Inside) {
-          return TRUE;
-        }
+      $finalOutside = $firstChainOutside || $chainOutside;
+      $finalMid = $firstChainMid;
+      if ($chainMid !== NULL) {
+        $finalMid = $this->pickMinMidpoint($finalMid, $chainMid);
+      }
+      if ($finalMid !== NULL && !$finalOutside) {
+        $candidates[] = $finalMid;
+      }
+    }
+
+    if (count($candidates) > 1) {
+      usort($candidates, static fn(array $a, array $b): int => ($a[0] <=> $b[0]) ?: ($a[1] <=> $b[1]));
+    }
+    foreach ($candidates as $mid) {
+      if ($this->classifyPointInPolygon($mid[0], $mid[1], $targetPoly, 2, $targetRingBboxes, $comparisons, $featureIndex) === PointClassification::Inside) {
+        return TRUE;
       }
     }
 
     return FALSE;
+  }
+
+  /**
+   * Returns the lexicographically smaller 2x-scaled midpoint.
+   *
+   * @param array{0: int, 1: int}|null $current
+   *   Existing representative midpoint, or NULL if none recorded yet.
+   * @param array{0: int, 1: int} $candidate
+   *   Candidate representative midpoint.
+   *
+   * @return array{0: int, 1: int}
+   *   The lexicographically smaller midpoint.
+   */
+  private function pickMinMidpoint(?array $current, array $candidate): array {
+    if ($current === NULL
+      || $candidate[0] < $current[0]
+      || ($candidate[0] === $current[0] && $candidate[1] < $current[1])) {
+      return $candidate;
+    }
+    return $current;
+  }
+
+  /**
+   * Checks whether [lo, hi] is contained in any merged sorted interval [a, b].
+   *
+   * @param array<int, array{0: int, 1: int}> $intervals
+   *   Disjoint intervals sorted ascending by start coordinate.
+   * @param int $lo
+   *   Sub-segment lower axis coordinate.
+   * @param int $hi
+   *   Sub-segment upper axis coordinate.
+   *
+   * @return bool
+   *   TRUE if some interval covers [lo, hi].
+   */
+  private function isIntervalCovered(array $intervals, int $lo, int $hi): bool {
+    $left = 0;
+    $right = count($intervals) - 1;
+    $candidate = -1;
+    while ($left <= $right) {
+      $mid = intdiv($left + $right, 2);
+      if ($intervals[$mid][0] <= $lo) {
+        $candidate = $mid;
+        $left = $mid + 1;
+      }
+      else {
+        $right = $mid - 1;
+      }
+    }
+    return $candidate >= 0 && $intervals[$candidate][1] >= $hi;
   }
 
   /**
@@ -835,7 +1016,14 @@ final class TopologyEngine {
       ];
     }
 
-    usort($edges, static fn(array $a, array $b): int => ($a['minX'] <=> $b['minX']) ?: ($a['maxX'] <=> $b['maxX']));
+    usort($edges, static fn(array $a, array $b): int => ($a['minX'] <=> $b['minX'])
+      ?: ($a['maxX'] <=> $b['maxX'])
+      ?: ($a['minY'] <=> $b['minY'])
+      ?: ($a['maxY'] <=> $b['maxY'])
+      ?: ($a['ax'] <=> $b['ax'])
+      ?: ($a['ay'] <=> $b['ay'])
+      ?: ($a['bx'] <=> $b['bx'])
+      ?: ($a['by'] <=> $b['by']));
     return $edges;
   }
 
@@ -872,7 +1060,14 @@ final class TopologyEngine {
       }
     }
 
-    usort($edges, static fn(array $a, array $b): int => ($a['minX'] <=> $b['minX']) ?: ($a['maxX'] <=> $b['maxX']));
+    usort($edges, static fn(array $a, array $b): int => ($a['minX'] <=> $b['minX'])
+      ?: ($a['maxX'] <=> $b['maxX'])
+      ?: ($a['minY'] <=> $b['minY'])
+      ?: ($a['maxY'] <=> $b['maxY'])
+      ?: ($a['ax'] <=> $b['ax'])
+      ?: ($a['ay'] <=> $b['ay'])
+      ?: ($a['bx'] <=> $b['bx'])
+      ?: ($a['by'] <=> $b['by']));
     return $edges;
   }
 
