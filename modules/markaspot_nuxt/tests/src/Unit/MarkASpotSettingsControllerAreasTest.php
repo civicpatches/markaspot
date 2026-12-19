@@ -173,6 +173,9 @@ final class MarkASpotSettingsControllerAreasTest extends UnitTestCase {
     $container->set('language_manager', $languageManager);
     $container->set('cache_contexts_manager', $cacheContextsManager);
     $container->set('string_translation', $this->getStringTranslationStub());
+    // markaspot_group.module is loaded once another test in the suite includes
+    // it, and its assignment helpers then read this service statically.
+    $container->set('markaspot_group.hierarchy_resolver', $legacy);
     \Drupal::setContainer($container);
 
     $controller = new MarkASpotSettingsController(
