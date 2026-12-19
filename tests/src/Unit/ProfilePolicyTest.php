@@ -74,11 +74,12 @@ class ProfilePolicyTest extends TestCase {
   public static function optInSubmoduleProvider(): array {
     return [
       'markaspot_facility' => ['markaspot_facility'],
+      'markaspot_areas' => ['markaspot_areas'],
     ];
   }
 
   /**
-   * The profile's info.yml MUST NOT list opt-in submodules as deps.
+   * The profile's info.yml MUST NOT require or install opt-in submodules.
    *
    * @dataProvider optInSubmoduleProvider
    */
@@ -89,6 +90,11 @@ class ProfilePolicyTest extends TestCase {
       $module,
       $dependencies,
       sprintf('%s must NOT be a profile dependency — it is opt-in per policy.', $module)
+    );
+    $this->assertNotContains(
+      $module,
+      $info['install'] ?? [],
+      sprintf('%s must NOT be in the profile install list, it is opt-in per policy.', $module)
     );
   }
 
