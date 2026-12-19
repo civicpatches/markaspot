@@ -27,7 +27,6 @@ use Drupal\markaspot_group\Service\JurisdictionScopeValidator;
 use Drupal\markaspot_group\Service\WorkspaceVisibilityInterface;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_open311\Exception\GeoreportException;
-use Drupal\markaspot_open311\Query\RestrictedListFilters;
 use Drupal\markaspot_open311\Service\GeoreportProcessorService;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
 use Drupal\markaspot_open311\Service\SearchApiQueryService;
@@ -226,7 +225,6 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     JurisdictionScopeValidator $jurisdiction_scope_validator,
     BoundaryValidator $boundary_validator,
     protected ?FeatureScopeResolver $featureScopeResolver = NULL,
-    protected ?RestrictedListFilters $restrictedListFilters = NULL,
   ) {
     parent::__construct($configuration, $plugin_id, $plugin_definition, $serializer_formats, $logger);
     $this->currentUser = $current_user;
@@ -270,7 +268,6 @@ final class GeoreportRequestIndexResource extends ResourceBase {
       $container->get('markaspot_group.jurisdiction_scope_validator'),
       $container->get('markaspot_validation.boundary_validator'),
       $container->get('markaspot_nuxt.feature_scope_resolver'),
-      $container->get('markaspot_open311.restricted_list_filters'),
     );
   }
 
@@ -535,8 +532,6 @@ final class GeoreportRequestIndexResource extends ResourceBase {
         }
       }
     }
-
-    $this->restrictedListFilters?->apply($query, $this->currentUser, $parameters);
 
     // Handle bounding box.
     if (isset($parameters['bbox'])) {
