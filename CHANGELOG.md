@@ -1,5 +1,17 @@
 # Changelog
 
+## [11.9.275](https://github.com/civicpatches/markaspot/compare/11.9.274...11.9.275) (2026-12-20)
+
+### Features
+
+* add optional markaspot_areas module for geographic organisation routing; the module ships disabled ([673b549](https://github.com/civicpatches/markaspot/commit/673b549e341bef49a9892960aee57d28bd75dc22))
+* **areas:** add authenticated HTTP API for geographic area management ([f6d989f](https://github.com/civicpatches/markaspot/commit/f6d989f68f99d05a1d7d5603e8bedbd26db65de1))
+
+### Bug Fixes
+
+* **areas:** test one midpoint per open boundary chain in overlap checks ([1a100a3](https://github.com/civicpatches/markaspot/commit/1a100a38755b71df158b7171ae4c12c916e2fcf2))
+* **open311:** gate areas field access check on enabled module ([3ab5528](https://github.com/civicpatches/markaspot/commit/3ab552802b4a866b59e8fac7a6d792be6e463b58))
+
 ## [11.9.274](https://github.com/civicpatches/markaspot/compare/11.9.273...11.9.274) (2026-12-17)
 
 ### Bug Fixes
