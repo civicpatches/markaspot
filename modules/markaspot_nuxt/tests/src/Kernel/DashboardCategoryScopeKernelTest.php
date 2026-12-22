@@ -408,13 +408,16 @@ final class DashboardCategoryScopeKernelTest extends KernelTestBase {
   }
 
   /**
-   * Asserts that a response enforces Cache-Control: private, no-store.
+   * Asserts that a response enforces private, non-cacheable headers and Vary.
    */
   private function assertPrivateNoStore(Response $response): void {
     $cacheControl = strtolower((string) $response->headers->get('Cache-Control'));
     $this->assertStringContainsString('private', $cacheControl);
     $this->assertStringContainsString('no-store', $cacheControl);
     $this->assertStringNotContainsString('public', $cacheControl);
+    $this->assertSame('no-cache', strtolower((string) $response->headers->get('Pragma')));
+    $vary = array_map('strtolower', $response->getVary());
+    $this->assertContains('cookie', $vary);
   }
 
   /**
