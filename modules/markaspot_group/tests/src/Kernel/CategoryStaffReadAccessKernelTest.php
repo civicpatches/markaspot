@@ -101,6 +101,11 @@ final class CategoryStaffReadAccessKernelTest extends KernelTestBase {
   private TermInterface $unpublishedShared;
 
   /**
+   * Unpublished service_status in jurA (pre-existing policy boundary).
+   */
+  private TermInterface $unpublishedStatusA;
+
+  /**
    * {@inheritdoc}
    */
   protected function setUp(): void {
@@ -192,18 +197,21 @@ final class CategoryStaffReadAccessKernelTest extends KernelTestBase {
     ])->save();
 
     Vocabulary::create(['vid' => 'service_category', 'name' => 'Service Category'])->save();
+    Vocabulary::create(['vid' => 'service_status', 'name' => 'Service Status'])->save();
     FieldStorageConfig::create([
       'field_name' => 'field_jurisdiction',
       'entity_type' => 'taxonomy_term',
       'type' => 'entity_reference',
       'settings' => ['target_type' => 'group'],
     ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_jurisdiction',
-      'entity_type' => 'taxonomy_term',
-      'bundle' => 'service_category',
-      'label' => 'Jurisdiction',
-    ])->save();
+    foreach (['service_category', 'service_status'] as $vocab) {
+      FieldConfig::create([
+        'field_name' => 'field_jurisdiction',
+        'entity_type' => 'taxonomy_term',
+        'bundle' => $vocab,
+        'label' => 'Jurisdiction',
+      ])->save();
+    }
 
     $admin = $this->createAccount('setup_admin', ['administrator']);
     $this->switchUser($admin);
@@ -254,6 +262,13 @@ final class CategoryStaffReadAccessKernelTest extends KernelTestBase {
       'status' => 0,
     ]);
     $this->unpublishedShared->save();
+    $this->unpublishedStatusA = Term::create([
+      'vid' => 'service_status',
+      'name' => 'Unpublished Status A',
+      'status' => 0,
+      'field_jurisdiction' => ['target_id' => $this->jurA->id()],
+    ]);
+    $this->unpublishedStatusA->save();
   }
 
   /**
@@ -309,12 +324,14 @@ final class CategoryStaffReadAccessKernelTest extends KernelTestBase {
     $this->assertContains((int) $this->unpublishedA->id(), $mixedIds);
     $this->assertNotContains((int) $this->unpublishedB->id(), $mixedIds);
 
-    // Plain jur-member is denied unpublished terms in access and query guard.
+    // Plain jur-member is denied unpublished service_category while
+    // service_status preserves its pre-existing membership policy.
     $plainMember = $this->createAccount('plain_member', []);
     $this->jurA->addMember($plainMember, ['group_roles' => ['jur-member']]);
     $this->switchUser($plainMember);
     $this->assertFalse($this->unpublishedA->access('view', $plainMember));
     $this->assertFalse($this->unpublishedShared->access('view', $plainMember));
+    $this->assertTrue($this->unpublishedStatusA->access('view', $plainMember));
     $this->assertSame([(int) $this->publishedA->id()], $this->queryGuardedCategoryIds($plainMember));
 
     // Contractor with org-derived jur-org_member is denied unpublished terms.

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_group\Kernel;
 
 use Drupal\Core\Cache\CacheableMetadata;
+use Drupal\Core\Render\RenderContext;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
@@ -100,6 +101,16 @@ final class CategoryStaffReadAccessGroupOnlyKernelTest extends KernelTestBase {
   private TermInterface $unpublishedShared;
 
   /**
+   * Published category in foreign jurB (for query isolation cacheability test).
+   */
+  private TermInterface $publishedB;
+
+  /**
+   * Unpublished service_status in jurA (pre-existing tenant_admin-only boundary).
+   */
+  private TermInterface $unpublishedStatusA;
+
+  /**
    * {@inheritdoc}
    */
   protected function setUp(): void {
@@ -191,18 +202,21 @@ final class CategoryStaffReadAccessGroupOnlyKernelTest extends KernelTestBase {
     ])->save();
 
     Vocabulary::create(['vid' => 'service_category', 'name' => 'Service Category'])->save();
+    Vocabulary::create(['vid' => 'service_status', 'name' => 'Service Status'])->save();
     FieldStorageConfig::create([
       'field_name' => 'field_jurisdiction',
       'entity_type' => 'taxonomy_term',
       'type' => 'entity_reference',
       'settings' => ['target_type' => 'group'],
     ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_jurisdiction',
-      'entity_type' => 'taxonomy_term',
-      'bundle' => 'service_category',
-      'label' => 'Jurisdiction',
-    ])->save();
+    foreach (['service_category', 'service_status'] as $vocab) {
+      FieldConfig::create([
+        'field_name' => 'field_jurisdiction',
+        'entity_type' => 'taxonomy_term',
+        'bundle' => $vocab,
+        'label' => 'Jurisdiction',
+      ])->save();
+    }
 
     $admin = $this->createAccount('setup_admin', ['administrator']);
     $this->switchUser($admin);
@@ -253,6 +267,20 @@ final class CategoryStaffReadAccessGroupOnlyKernelTest extends KernelTestBase {
       'status' => 0,
     ]);
     $this->unpublishedShared->save();
+    $this->publishedB = Term::create([
+      'vid' => 'service_category',
+      'name' => 'Published B',
+      'status' => 1,
+      'field_jurisdiction' => ['target_id' => $this->jurB->id()],
+    ]);
+    $this->publishedB->save();
+    $this->unpublishedStatusA = Term::create([
+      'vid' => 'service_status',
+      'name' => 'Unpublished Status A',
+      'status' => 0,
+      'field_jurisdiction' => ['target_id' => $this->jurA->id()],
+    ]);
+    $this->unpublishedStatusA->save();
   }
 
   /**
@@ -278,6 +306,15 @@ final class CategoryStaffReadAccessGroupOnlyKernelTest extends KernelTestBase {
         $this->assertTrue($this->unpublishedA->access('view', $staff), "$drupalRole ($scope) views unpublishedA");
         $this->assertTrue($this->unpublishedShared->access('view', $staff), "$drupalRole ($scope) views shared unpublished");
         $this->assertFalse($this->unpublishedB->access('view', $staff), "$drupalRole ($scope) denied foreign unpublishedB");
+
+        // Pre-existing service_status unpublished rule remains tenant_admin-only
+        // on direct jurisdiction in group-only mode.
+        $expectedStatusAccess = $drupalRole === 'tenant_admin' && $scope === 'root';
+        $this->assertSame(
+          $expectedStatusAccess,
+          $this->unpublishedStatusA->access('view', $staff),
+          "$drupalRole ($scope) unpublished service_status access must preserve pre-existing group-only rule.",
+        );
 
         $visibleIds = $this->queryGuardedCategoryIds($staff);
         $this->assertContains((int) $this->publishedA->id(), $visibleIds);
@@ -330,12 +367,69 @@ final class CategoryStaffReadAccessGroupOnlyKernelTest extends KernelTestBase {
     $citizen = $this->createAccount('citizen_plain', []);
     $this->switchUser($citizen);
     $this->assertFalse($this->unpublishedA->access('view', $citizen));
-    $this->assertSame([(int) $this->publishedA->id()], $this->queryGuardedCategoryIds($citizen));
+    $this->assertEqualsCanonicalizing(
+      [(int) $this->publishedA->id(), (int) $this->publishedB->id()],
+      $this->queryGuardedCategoryIds($citizen),
+    );
 
     $anon = User::getAnonymousUser();
     $this->switchUser($anon);
     $this->assertFalse($this->unpublishedA->access('view', $anon));
-    $this->assertSame([(int) $this->publishedA->id()], $this->queryGuardedCategoryIds($anon));
+    $this->assertEqualsCanonicalizing(
+      [(int) $this->publishedA->id(), (int) $this->publishedB->id()],
+      $this->queryGuardedCategoryIds($anon),
+    );
+  }
+
+  /**
+   * Same-permission moderators in different jurisdictions bubble distinct cache metadata.
+   */
+  public function testGroupOnlyQueryAlterBubblesCacheMetadataForSamePermissionModerators(): void {
+    $modA = $this->createAccount('cache_mod_a', ['moderator']);
+    $this->jurA->addMember($modA, ['group_roles' => ['jur-moderator']]);
+
+    $modB = $this->createAccount('cache_mod_b', ['moderator']);
+    $this->jurB->addMember($modB, ['group_roles' => ['jur-moderator']]);
+
+    $renderer = $this->container->get('renderer');
+
+    // Moderator A sees jurA terms and bubbles jurA membership cache metadata.
+    $this->switchUser($modA);
+    $contextA = new RenderContext();
+    $idsA = $renderer->executeInRenderContext($contextA, fn(): array => $this->queryGuardedCategoryIds($modA));
+    $metaA = $contextA->pop();
+    $this->assertContains((int) $this->publishedA->id(), $idsA);
+    $this->assertContains((int) $this->unpublishedA->id(), $idsA);
+    $this->assertNotContains((int) $this->publishedB->id(), $idsA);
+    $this->assertNotContains((int) $this->unpublishedB->id(), $idsA);
+    $this->assertContains('user', $metaA->getCacheContexts());
+    $this->assertContains('user.roles', $metaA->getCacheContexts());
+    $this->assertContains('user.group_permissions', $metaA->getCacheContexts());
+    $this->assertContains('user.is_group_member:' . $this->jurA->id(), $metaA->getCacheContexts());
+    $this->assertContains('group:' . $this->jurA->id(), $metaA->getCacheTags());
+    $this->assertContains('group_list', $metaA->getCacheTags());
+    $this->assertContains('group_relationship_list:plugin:group_membership:entity:' . $modA->id(), $metaA->getCacheTags());
+    $this->assertContains('group_relationship_list:plugin:group_membership:group:' . $this->jurA->id(), $metaA->getCacheTags());
+
+    // Moderator B (identical Drupal permissions, different membership) sees jurB.
+    $this->switchUser($modB);
+    $contextB = new RenderContext();
+    $idsB = $renderer->executeInRenderContext($contextB, fn(): array => $this->queryGuardedCategoryIds($modB));
+    $metaB = $contextB->pop();
+    $this->assertContains((int) $this->publishedB->id(), $idsB);
+    $this->assertContains((int) $this->unpublishedB->id(), $idsB);
+    $this->assertNotContains((int) $this->publishedA->id(), $idsB);
+    $this->assertNotContains((int) $this->unpublishedA->id(), $idsB);
+    $this->assertContains('user.is_group_member:' . $this->jurB->id(), $metaB->getCacheContexts());
+    $this->assertContains('group:' . $this->jurB->id(), $metaB->getCacheTags());
+    $this->assertContains('group_relationship_list:plugin:group_membership:entity:' . $modB->id(), $metaB->getCacheTags());
+
+    // Anonymous queries must not bubble user context into shared public caches.
+    $anon = User::getAnonymousUser();
+    $this->switchUser($anon);
+    $contextAnon = new RenderContext();
+    $renderer->executeInRenderContext($contextAnon, fn(): array => $this->queryGuardedCategoryIds($anon));
+    $this->assertTrue($contextAnon->isEmpty(), 'Anonymous taxonomy queries must not bubble user cache contexts.');
   }
 
   /**

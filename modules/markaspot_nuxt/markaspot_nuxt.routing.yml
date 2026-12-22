@@ -484,6 +484,7 @@ markaspot_nuxt.dashboard_category_scope:
   options:
     _auth: ['cookie']
     _format: 'json'
+    no_cache: 'TRUE'
 
 markaspot_nuxt.content_translation_create:
   path: '/api/content-translation/{entity_type}/{uuid}/{langcode}'

@@ -20,6 +20,8 @@ use Drupal\user\RoleInterface;
 use Drupal\user\UserInterface;
 use PHPUnit\Framework\Attributes\Group as PhpUnitGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
 
 /**
  * Kernel tests for authenticated child-jurisdiction management category scope.
@@ -37,14 +39,17 @@ final class DashboardCategoryScopeKernelTest extends KernelTestBase {
     'field',
     'file',
     'filter',
+    'options',
     'text',
     'node',
     'taxonomy',
+    'language',
     'entity',
     'flexible_permissions',
     'group',
     'gnode',
     'markaspot_group',
+    'markaspot_nuxt',
   ];
 
   /**
@@ -113,22 +118,30 @@ final class DashboardCategoryScopeKernelTest extends KernelTestBase {
       'permissions' => ['administer taxonomy'],
     ])->save();
 
-    FieldStorageConfig::create([
-      'field_name' => 'field_all_groups_member',
-      'entity_type' => 'user',
-      'type' => 'boolean',
-    ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_all_groups_member',
-      'entity_type' => 'user',
-      'bundle' => 'user',
-      'label' => 'All groups member',
-    ])->save();
+    if (!FieldStorageConfig::loadByName('user', 'field_all_groups_member')) {
+      FieldStorageConfig::create([
+        'field_name' => 'field_all_groups_member',
+        'entity_type' => 'user',
+        'type' => 'boolean',
+      ])->save();
+    }
+    if (!FieldConfig::loadByName('user', 'user', 'field_all_groups_member')) {
+      FieldConfig::create([
+        'field_name' => 'field_all_groups_member',
+        'entity_type' => 'user',
+        'bundle' => 'user',
+        'label' => 'All groups member',
+      ])->save();
+    }
 
-    $jurType = GroupType::create(['id' => 'jur', 'label' => 'Jurisdiction']);
-    $jurType->save();
-    $orgType = GroupType::create(['id' => 'org', 'label' => 'Organisation']);
-    $orgType->save();
+    $jurType = GroupType::load('jur') ?? GroupType::create(['id' => 'jur', 'label' => 'Jurisdiction']);
+    if ($jurType->isNew()) {
+      $jurType->save();
+    }
+    $orgType = GroupType::load('org') ?? GroupType::create(['id' => 'org', 'label' => 'Organisation']);
+    if ($orgType->isNew()) {
+      $orgType->save();
+    }
     $relStorage = $this->container->get('entity_type.manager')->getStorage('group_relationship_type');
     foreach ([$jurType, $orgType] as $groupType) {
       $relType = $relStorage->createFromPlugin($groupType, 'group_membership');
@@ -137,12 +150,14 @@ final class DashboardCategoryScopeKernelTest extends KernelTestBase {
       }
     }
     foreach (['jur-admin', 'jur-editorial', 'jur-moderator', 'jur-tenant_admin', 'jur-member', 'jur-org_member'] as $roleId) {
-      GroupRole::create([
-        'id' => $roleId,
-        'label' => $roleId,
-        'group_type' => 'jur',
-        'scope' => 'individual',
-      ])->save();
+      if (!GroupRole::load($roleId)) {
+        GroupRole::create([
+          'id' => $roleId,
+          'label' => $roleId,
+          'group_type' => 'jur',
+          'scope' => 'individual',
+        ])->save();
+      }
     }
 
     $this->createFields();
@@ -321,6 +336,88 @@ final class DashboardCategoryScopeKernelTest extends KernelTestBase {
   }
 
   /**
+   * Routed HTTP 200, 403, and HEAD responses carry private, no-store headers.
+   */
+  public function testRoutedHttp200And403AndHeadEnforcePrivateNoStore(): void {
+    $unpublishedChild = Group::create([
+      'type' => 'jur',
+      'label' => 'Unpublished District',
+      'status' => 0,
+      'field_slug' => 'unpublished-district',
+      'field_parent_jurisdiction' => ['target_id' => $this->rootJur->id()],
+    ]);
+    $unpublishedChild->save();
+
+    $childMod = $this->createAccount('http_child_mod', ['moderator']);
+    $this->restrictedChild->addMember($childMod, ['group_roles' => ['jur-moderator']]);
+    $this->switchUser($childMod);
+
+    // 1. Authorized GET -> 200 with private, no-store and expected payload.
+    $okResponse = $this->dispatchHttpRequest('GET', '/api/dashboard/category-scope/restricted-district');
+    $this->assertSame(200, $okResponse->getStatusCode());
+    $this->assertPrivateNoStore($okResponse);
+    $okPayload = json_decode((string) $okResponse->getContent(), TRUE, 512, JSON_THROW_ON_ERROR);
+    $this->assertTrue($okPayload['restricted']);
+    $this->assertSame((int) $this->restrictedChild->id(), $okPayload['jurisdiction_id']);
+    $this->assertSame((int) $this->rootJur->id(), $okPayload['taxonomy_jurisdiction_id']);
+
+    // 2. Authorized HEAD -> 200 with private, no-store and empty body.
+    $headResponse = $this->dispatchHttpRequest('HEAD', '/api/dashboard/category-scope/restricted-district');
+    $this->assertSame(200, $headResponse->getStatusCode());
+    $this->assertPrivateNoStore($headResponse);
+    $this->assertSame('', $headResponse->getContent());
+
+    // 3. Unknown jurisdiction -> 403 with private, no-store (never 404).
+    $unknownResponse = $this->dispatchHttpRequest('GET', '/api/dashboard/category-scope/does-not-exist');
+    $this->assertSame(403, $unknownResponse->getStatusCode());
+    $this->assertPrivateNoStore($unknownResponse);
+
+    // 4. Unpublished jurisdiction -> 403 with private, no-store.
+    $unpubResponse = $this->dispatchHttpRequest('GET', '/api/dashboard/category-scope/unpublished-district');
+    $this->assertSame(403, $unpubResponse->getStatusCode());
+    $this->assertPrivateNoStore($unpubResponse);
+
+    // 5. Foreign jurisdiction -> 403 with private, no-store.
+    $foreignResponse = $this->dispatchHttpRequest('GET', '/api/dashboard/category-scope/other-city');
+    $this->assertSame(403, $foreignResponse->getStatusCode());
+    $this->assertPrivateNoStore($foreignResponse);
+
+    // 6. Disallowed method (POST) -> 405 with private, no-store.
+    $postResponse = $this->dispatchHttpRequest('POST', '/api/dashboard/category-scope/restricted-district');
+    $this->assertSame(405, $postResponse->getStatusCode());
+    $this->assertPrivateNoStore($postResponse);
+
+    // 7. Anonymous -> 403 with private, no-store.
+    $anon = User::getAnonymousUser();
+    $this->switchUser($anon);
+    $anonResponse = $this->dispatchHttpRequest('GET', '/api/dashboard/category-scope/restricted-district');
+    $this->assertSame(403, $anonResponse->getStatusCode());
+    $this->assertPrivateNoStore($anonResponse);
+  }
+
+  /**
+   * Dispatches a routed HTTP request through Drupal's kernel.
+   */
+  private function dispatchHttpRequest(string $method, string $path): Response {
+    $request = Request::create($path, $method, [], [], [], [
+      'HTTP_ACCEPT' => 'application/json',
+    ]);
+    $response = $this->container->get('http_kernel')->handle($request);
+    $response->prepare($request);
+    return $response;
+  }
+
+  /**
+   * Asserts that a response enforces Cache-Control: private, no-store.
+   */
+  private function assertPrivateNoStore(Response $response): void {
+    $cacheControl = strtolower((string) $response->headers->get('Cache-Control'));
+    $this->assertStringContainsString('private', $cacheControl);
+    $this->assertStringContainsString('no-store', $cacheControl);
+    $this->assertStringNotContainsString('public', $cacheControl);
+  }
+
+  /**
    * Instantiates DashboardCategoryScopeController with real kernel services.
    */
   private function createController(AccountInterface $account): DashboardCategoryScopeController {
@@ -337,71 +434,85 @@ final class DashboardCategoryScopeKernelTest extends KernelTestBase {
    * Creates fields for groups and service_category terms.
    */
   private function createFields(): void {
-    FieldStorageConfig::create([
-      'field_name' => 'field_slug',
-      'entity_type' => 'group',
-      'type' => 'string',
-    ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_slug',
-      'entity_type' => 'group',
-      'bundle' => 'jur',
-      'label' => 'Slug',
-    ])->save();
+    $storages = [
+      [
+        'field_name' => 'field_slug',
+        'entity_type' => 'group',
+        'type' => 'string',
+      ],
+      [
+        'field_name' => 'field_parent_jurisdiction',
+        'entity_type' => 'group',
+        'type' => 'entity_reference',
+        'settings' => ['target_type' => 'group'],
+      ],
+      [
+        'field_name' => 'field_service_categories',
+        'entity_type' => 'group',
+        'type' => 'entity_reference',
+        'cardinality' => -1,
+        'settings' => ['target_type' => 'taxonomy_term'],
+      ],
+      [
+        'field_name' => 'field_jurisdiction',
+        'entity_type' => 'group',
+        'type' => 'entity_reference',
+        'settings' => ['target_type' => 'group'],
+      ],
+      [
+        'field_name' => 'field_jurisdiction',
+        'entity_type' => 'taxonomy_term',
+        'type' => 'entity_reference',
+        'settings' => ['target_type' => 'group'],
+      ],
+    ];
+    foreach ($storages as $storageDef) {
+      if (!FieldStorageConfig::loadByName($storageDef['entity_type'], $storageDef['field_name'])) {
+        FieldStorageConfig::create($storageDef)->save();
+      }
+    }
 
-    FieldStorageConfig::create([
-      'field_name' => 'field_parent_jurisdiction',
-      'entity_type' => 'group',
-      'type' => 'entity_reference',
-      'settings' => ['target_type' => 'group'],
-    ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_parent_jurisdiction',
-      'entity_type' => 'group',
-      'bundle' => 'jur',
-      'label' => 'Parent jurisdiction',
-    ])->save();
+    if (!Vocabulary::load('service_category')) {
+      Vocabulary::create(['vid' => 'service_category', 'name' => 'Service Category'])->save();
+    }
 
-    FieldStorageConfig::create([
-      'field_name' => 'field_service_categories',
-      'entity_type' => 'group',
-      'type' => 'entity_reference',
-      'cardinality' => -1,
-      'settings' => ['target_type' => 'taxonomy_term'],
-    ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_service_categories',
-      'entity_type' => 'group',
-      'bundle' => 'jur',
-      'label' => 'Service categories',
-    ])->save();
-
-    FieldStorageConfig::create([
-      'field_name' => 'field_jurisdiction',
-      'entity_type' => 'group',
-      'type' => 'entity_reference',
-      'settings' => ['target_type' => 'group'],
-    ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_jurisdiction',
-      'entity_type' => 'group',
-      'bundle' => 'org',
-      'label' => 'Jurisdiction',
-    ])->save();
-
-    Vocabulary::create(['vid' => 'service_category', 'name' => 'Service Category'])->save();
-    FieldStorageConfig::create([
-      'field_name' => 'field_jurisdiction',
-      'entity_type' => 'taxonomy_term',
-      'type' => 'entity_reference',
-      'settings' => ['target_type' => 'group'],
-    ])->save();
-    FieldConfig::create([
-      'field_name' => 'field_jurisdiction',
-      'entity_type' => 'taxonomy_term',
-      'bundle' => 'service_category',
-      'label' => 'Jurisdiction',
-    ])->save();
+    $fields = [
+      [
+        'field_name' => 'field_slug',
+        'entity_type' => 'group',
+        'bundle' => 'jur',
+        'label' => 'Slug',
+      ],
+      [
+        'field_name' => 'field_parent_jurisdiction',
+        'entity_type' => 'group',
+        'bundle' => 'jur',
+        'label' => 'Parent jurisdiction',
+      ],
+      [
+        'field_name' => 'field_service_categories',
+        'entity_type' => 'group',
+        'bundle' => 'jur',
+        'label' => 'Service categories',
+      ],
+      [
+        'field_name' => 'field_jurisdiction',
+        'entity_type' => 'group',
+        'bundle' => 'org',
+        'label' => 'Jurisdiction',
+      ],
+      [
+        'field_name' => 'field_jurisdiction',
+        'entity_type' => 'taxonomy_term',
+        'bundle' => 'service_category',
+        'label' => 'Jurisdiction',
+      ],
+    ];
+    foreach ($fields as $fieldDef) {
+      if (!FieldConfig::loadByName($fieldDef['entity_type'], $fieldDef['bundle'], $fieldDef['field_name'])) {
+        FieldConfig::create($fieldDef)->save();
+      }
+    }
   }
 
   /**

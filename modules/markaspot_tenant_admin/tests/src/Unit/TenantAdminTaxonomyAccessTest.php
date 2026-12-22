@@ -232,13 +232,20 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
    *   Optional jurisdiction target ID.
    * @param \Drupal\group\Entity\GroupInterface|null $jurisdiction
    *   Optional loaded jurisdiction entity.
+   * @param string $bundle
+   *   Taxonomy vocabulary machine name.
    *
    * @return \Drupal\Core\Entity\EntityPublishedInterface|\PHPUnit\Framework\MockObject\MockObject
    *   The mocked taxonomy term.
    */
-  protected function createManagedTerm(bool $published, ?int $jurisdictionId, ?GroupInterface $jurisdiction = NULL): EntityPublishedInterface {
+  protected function createManagedTerm(
+    bool $published,
+    ?int $jurisdictionId,
+    ?GroupInterface $jurisdiction = NULL,
+    string $bundle = 'service_status',
+  ): EntityPublishedInterface {
     $term = $this->createMock(TermInterface::class);
-    $term->method('bundle')->willReturn('service_status');
+    $term->method('bundle')->willReturn($bundle);
     $term->method('isPublished')->willReturn($published);
     $term->method('hasField')->with('field_jurisdiction')->willReturn(TRUE);
     $term->method('get')
@@ -568,9 +575,9 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
   }
 
   /**
-   * Plain jurisdiction membership without an elevated staff role stays neutral.
+   * Plain jurisdiction membership stays neutral for unpublished service_category.
    */
-  public function testPlainJurisdictionMembershipCannotViewUnpublishedTerm(): void {
+  public function testPlainJurisdictionMembershipCannotViewUnpublishedServiceCategory(): void {
     $account = $this->createMock(AccountInterface::class);
     $account->method('id')->willReturn(5);
     $account->method('getRoles')->willReturn(['authenticated']);
@@ -581,15 +588,25 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
     $this->setUpHierarchyResolver($container, [42 => [42]]);
     \Drupal::setContainer($container);
 
-    $result = markaspot_tenant_admin_taxonomy_term_access(
-      $this->createManagedTerm(FALSE, 42, $this->createJurisdictionGroup(42)),
+    $categoryResult = markaspot_tenant_admin_taxonomy_term_access(
+      $this->createManagedTerm(FALSE, 42, $this->createJurisdictionGroup(42), 'service_category'),
       'view',
       $account
     );
-
     $this->assertTrue(
-      $result->isNeutral(),
-      'Plain jur-member without an elevated staff role must not gain unpublished term view access.',
+      $categoryResult->isNeutral(),
+      'Plain jur-member without an elevated staff role must not gain unpublished service_category view access.',
+    );
+
+    // Pre-existing membership read policy for service_status stays intact.
+    $statusResult = markaspot_tenant_admin_taxonomy_term_access(
+      $this->createManagedTerm(FALSE, 42, $this->createJurisdictionGroup(42), 'service_status'),
+      'view',
+      $account
+    );
+    $this->assertTrue(
+      $statusResult->isAllowed(),
+      'Pre-existing service_status membership read policy must remain unchanged.',
     );
   }
 
@@ -816,14 +833,14 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
   }
 
   /**
-   * Filtered drafts follow the same inherited scope as direct entity access.
+   * Filtered drafts match per-vocabulary policies with and without tenant_admin.
    */
   #[\PHPUnit\Framework\Attributes\DataProvider('draftFilterScopes')]
   public function testFilteredDraftSubsetMatchesInheritedTaxonomyScope(
     bool $tenant_admin_enabled,
     array $member_ids,
     array $staff_ids,
-    array $expected_ids,
+    array $expected_subsets,
     bool $veto,
     array $drupal_roles = ['authenticated', 'moderator'],
   ): void {
@@ -852,60 +869,111 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
     $method = new \ReflectionMethod(ManagedContentQueryGuard::class, 'getAccessConditionForKnownSubsets');
     $cache = new CacheableMetadata();
     $condition = $method->invoke(NULL, $definition, $account, $cache);
-    if ($expected_ids === [] || $veto) {
+    if ($expected_subsets === [] || $veto) {
       $this->assertEquals(new EntityCondition('status', 1), $condition);
       return;
     }
     $this->assertSame('OR', $condition->conjunction());
     [$published, $drafts] = array_values($condition->members());
     $this->assertEquals(new EntityCondition('status', 1), $published);
-    [$vocabularies, $scope] = array_values($drafts->members());
-    $expected_vocabularies = $tenant_admin_enabled
-      ? ['service_status', 'service_category', 'internal_status']
-      : ['service_status', 'service_category'];
-    $this->assertEquals(new EntityCondition('vid', $expected_vocabularies, 'IN'), $vocabularies);
-    $this->assertEquals([
-      new EntityCondition('field_jurisdiction.target_id', $expected_ids, 'IN'),
-      new EntityCondition('field_jurisdiction.target_id', NULL, 'IS NULL'),
-    ], array_values($scope->members()));
+
+    $actual_branches = $drafts->conjunction() === 'OR'
+      ? array_values($drafts->members())
+      : [$drafts];
+    $this->assertCount(count($expected_subsets), $actual_branches);
+
+    foreach ($expected_subsets as $index => [$expected_vocabs, $expected_ids]) {
+      [$vocabularies, $scope] = array_values($actual_branches[$index]->members());
+      $this->assertEquals(new EntityCondition('vid', $expected_vocabs, 'IN'), $vocabularies);
+      $this->assertEquals([
+        new EntityCondition('field_jurisdiction.target_id', $expected_ids, 'IN'),
+        new EntityCondition('field_jurisdiction.target_id', NULL, 'IS NULL'),
+      ], array_values($scope->members()));
+    }
     $this->assertSame(0, $cache->getCacheMaxAge());
     $this->assertContains('user', $cache->getCacheContexts());
   }
 
   /**
-   * Provides unified staff taxonomy policies and denial boundaries.
+   * Provides per-vocabulary taxonomy policies and denial boundaries.
    */
   public static function draftFilterScopes(): array {
     return [
-      'tenant_admin module on, moderator staff' => [
-        TRUE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'moderator'],
+      'tenant_admin on, moderator staff' => [
+        TRUE,
+        [10],
+        [10],
+        [
+          [['service_category'], [8, 9, 10]],
+          [['service_status', 'internal_status'], [8, 9, 10]],
+        ],
+        FALSE,
+        ['authenticated', 'moderator'],
       ],
-      'tenant_admin module on, editorial staff' => [
-        TRUE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'editorial_board'],
+      'tenant_admin on, plain jur-member keeps status only' => [
+        TRUE,
+        [10],
+        [],
+        [
+          [['service_status', 'internal_status'], [8, 9, 10]],
+        ],
+        FALSE,
+        ['authenticated'],
       ],
-      'tenant_admin module on, tenant_admin staff' => [
-        TRUE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'tenant_admin'],
+      'group-only mode, moderator gets service_category only' => [
+        FALSE,
+        [10],
+        [10],
+        [
+          [['service_category'], [8, 9, 10]],
+        ],
+        FALSE,
+        ['authenticated', 'moderator'],
       ],
-      'group-only mode, moderator staff' => [
-        FALSE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'moderator'],
+      'group-only mode, editorial gets service_category only' => [
+        FALSE,
+        [10],
+        [10],
+        [
+          [['service_category'], [8, 9, 10]],
+        ],
+        FALSE,
+        ['authenticated', 'editorial_board'],
       ],
-      'group-only mode, editorial staff' => [
-        FALSE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'editorial_board'],
+      'group-only mode, tenant_admin gets inherited category and direct status' => [
+        FALSE,
+        [10],
+        [10],
+        [
+          [['service_category'], [8, 9, 10]],
+          [['service_status'], [10]],
+        ],
+        FALSE,
+        ['authenticated', 'tenant_admin'],
       ],
-      'group-only mode, tenant_admin staff' => [
-        FALSE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'tenant_admin'],
-      ],
-      'plain jur-member excluded with tenant_admin on' => [
-        TRUE, [10], [], [], FALSE, ['authenticated'],
-      ],
-      'plain jur-member excluded in group-only mode' => [
-        FALSE, [10], [], [], FALSE, ['authenticated'],
+      'group-only mode, plain jur-member excluded' => [
+        FALSE,
+        [10],
+        [],
+        [],
+        FALSE,
+        ['authenticated'],
       ],
       'no membership' => [
-        TRUE, [], [], [], FALSE, ['authenticated', 'moderator'],
+        TRUE,
+        [],
+        [],
+        [],
+        FALSE,
+        ['authenticated', 'moderator'],
       ],
       'explicit veto' => [
-        TRUE, [10], [10], [8, 9, 10], TRUE, ['authenticated', 'moderator'],
+        TRUE,
+        [10],
+        [10],
+        [[['service_category'], [8, 9, 10]]],
+        TRUE,
+        ['authenticated', 'moderator'],
       ],
     ];
   }

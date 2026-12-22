@@ -57,31 +57,63 @@ final class ManagedContentQueryGuard extends TemporaryQueryGuard {
       $subset = new EntityCondition('type', 'boilerplate');
     }
     elseif ($entity_type->id() === 'taxonomy_term' && $modules->moduleExists('markaspot_group')) {
-      // Match hook_taxonomy_term_access(): elevated jurisdiction staff may view
-      // unpublished terms in their inherited taxonomy catalog plus unassigned
-      // shared terms, whether or not markaspot_tenant_admin is enabled.
+      // Match hook_taxonomy_term_access() per vocabulary:
+      // - service_category uses unified elevated-staff inherited scope whether
+      //   or not markaspot_tenant_admin is enabled;
+      // - service_status / internal_status preserve their existing policies.
       $tenant_admin_enabled = $modules->moduleExists('markaspot_tenant_admin');
-      $staff_ids = TenantAdminHelper::getUserStaffJurisdictionIds($account);
-      $jurisdiction_ids = [];
-      $vocabularies = ['service_status', 'service_category'];
-      if ($tenant_admin_enabled) {
-        $vocabularies[] = 'internal_status';
-      }
-      if ($staff_ids !== []) {
-        $resolver = \Drupal::service('markaspot_group.hierarchy_resolver');
-        foreach ($staff_ids as $id) {
-          $jurisdiction_ids = array_merge($jurisdiction_ids, $resolver->getTermJurisdictionIds($id));
+      $resolver = NULL;
+      $expand_ids = static function (array $ids) use (&$resolver): array {
+        if ($ids === []) {
+          return [];
         }
-        $jurisdiction_ids = array_values(array_unique(array_map('intval', $jurisdiction_ids)));
-      }
-      if ($jurisdiction_ids !== []) {
-        $subset = new EntityConditionGroup('AND', [
-          new EntityCondition('vid', $vocabularies, 'IN'),
+        $resolver ??= \Drupal::service('markaspot_group.hierarchy_resolver');
+        $expanded = [];
+        foreach ($ids as $id) {
+          $expanded = array_merge($expanded, $resolver->getTermJurisdictionIds((int) $id));
+        }
+        return array_values(array_unique(array_map('intval', $expanded)));
+      };
+
+      $subsets = [];
+
+      // 1. Unified elevated-staff scope for service_category.
+      $category_jur_ids = $expand_ids(TenantAdminHelper::getUserStaffJurisdictionIds($account));
+      if ($category_jur_ids !== []) {
+        $subsets[] = new EntityConditionGroup('AND', [
+          new EntityCondition('vid', ['service_category'], 'IN'),
           new EntityConditionGroup('OR', [
-            new EntityCondition('field_jurisdiction.target_id', $jurisdiction_ids, 'IN'),
+            new EntityCondition('field_jurisdiction.target_id', $category_jur_ids, 'IN'),
             new EntityCondition('field_jurisdiction.target_id', NULL, 'IS NULL'),
           ]),
         ]);
+      }
+
+      // 2. Pre-existing policy for service_status (and internal_status when
+      // markaspot_tenant_admin is enabled).
+      $status_vocabs = $tenant_admin_enabled
+        ? ['service_status', 'internal_status']
+        : ['service_status'];
+      $status_jur_ids = $tenant_admin_enabled
+        ? $expand_ids(TenantAdminHelper::getUserMemberJurisdictionIds($account))
+        : (in_array('tenant_admin', $account->getRoles(), TRUE)
+          ? array_values(array_unique(array_map('intval', TenantAdminHelper::getUserJurisdictionIds($account))))
+          : []);
+      if ($status_jur_ids !== []) {
+        $subsets[] = new EntityConditionGroup('AND', [
+          new EntityCondition('vid', $status_vocabs, 'IN'),
+          new EntityConditionGroup('OR', [
+            new EntityCondition('field_jurisdiction.target_id', $status_jur_ids, 'IN'),
+            new EntityCondition('field_jurisdiction.target_id', NULL, 'IS NULL'),
+          ]),
+        ]);
+      }
+
+      if (count($subsets) === 1) {
+        $subset = $subsets[0];
+      }
+      elseif (count($subsets) > 1) {
+        $subset = new EntityConditionGroup('OR', $subsets);
       }
     }
     if ($subset === NULL) {

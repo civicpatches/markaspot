@@ -1754,6 +1754,36 @@ class PasswordlessAuthController extends ControllerBase {
           'slug' => $slug,
           'roles' => $group_roles,
         ];
+        if ($is_jurisdiction_group) {
+          $taxonomy_root_id = NULL;
+          if ($this->strictHierarchyResolver !== NULL) {
+            try {
+              $group_id = (int) $group->id();
+              $resolved_root_id = $this->strictHierarchyResolver->getRootJurisdictionId($group_id);
+              if ($resolved_root_id !== NULL && $resolved_root_id > 0) {
+                $taxonomy_root_id = (string) $resolved_root_id;
+                $cacheability?->addCacheTags(['group:' . $resolved_root_id]);
+                foreach ($this->strictHierarchyResolver->getAncestorIds($group_id) as $ancestor_id) {
+                  $ancestor_int = (int) $ancestor_id;
+                  if ($ancestor_int > 0) {
+                    $cacheability?->addCacheTags(['group:' . $ancestor_int]);
+                  }
+                }
+                if ($resolved_root_id !== $group_id) {
+                  $root_group = $this->entityTypeManager()->getStorage('group')->load($resolved_root_id);
+                  if ($root_group !== NULL) {
+                    $cacheability?->addCacheableDependency($root_group);
+                  }
+                }
+              }
+            }
+            catch (\Throwable) {
+              // Fail closed on corrupt hierarchies.
+              $taxonomy_root_id = NULL;
+            }
+          }
+          $group_info['taxonomy_jurisdiction_id'] = $taxonomy_root_id;
+        }
         if ($group->bundle() === 'org') {
           // Bind organisation capabilities to their stored parent jurisdiction.
           // Consumers must not infer this link from other user memberships.
@@ -1828,7 +1858,7 @@ class PasswordlessAuthController extends ControllerBase {
     $roles = $account->getRoles();
     sort($roles);
     $cid = implode(':', [
-      'markaspot_passwordless:auth_status:groups:v1',
+      'markaspot_passwordless:auth_status:groups:v2',
       $account->id(),
       hash('sha256', implode(',', $roles)),
       $preferred_langcode,

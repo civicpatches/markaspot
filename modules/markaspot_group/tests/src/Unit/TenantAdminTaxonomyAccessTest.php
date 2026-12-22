@@ -36,6 +36,9 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
   protected function setUp(): void {
     parent::setUp();
     require_once __DIR__ . '/../../../markaspot_group.module';
+    // Reset drupal_static cache to prevent test ordering dependencies.
+    // Membership helpers cache per-user results via drupal_static().
+    drupal_static_reset();
   }
 
   /**

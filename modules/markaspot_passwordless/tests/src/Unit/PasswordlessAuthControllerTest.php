@@ -559,6 +559,7 @@ class PasswordlessAuthControllerTest extends UnitTestCase {
             'label' => 'Mitglied',
           ],
         ],
+        'taxonomy_jurisdiction_id' => NULL,
       ],
     ], $method->invoke($controller, $user));
   }
@@ -638,6 +639,7 @@ class PasswordlessAuthControllerTest extends UnitTestCase {
             'label' => 'Tenant admin',
           ],
         ],
+        'taxonomy_jurisdiction_id' => NULL,
       ],
     ], $method->invoke($controller, $user));
   }

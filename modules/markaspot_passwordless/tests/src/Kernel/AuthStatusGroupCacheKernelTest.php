@@ -148,6 +148,22 @@ final class AuthStatusGroupCacheKernelTest extends KernelTestBase {
     if (!FieldConfig::loadByName('group', 'jur', 'field_slug')) {
       FieldConfig::create(['field_name' => 'field_slug', 'entity_type' => 'group', 'bundle' => 'jur', 'label' => 'Slug'])->save();
     }
+    if (!FieldStorageConfig::loadByName('group', 'field_parent_jurisdiction')) {
+      FieldStorageConfig::create([
+        'field_name' => 'field_parent_jurisdiction',
+        'entity_type' => 'group',
+        'type' => 'entity_reference',
+        'settings' => ['target_type' => 'group'],
+      ])->save();
+    }
+    if (!FieldConfig::loadByName('group', 'jur', 'field_parent_jurisdiction')) {
+      FieldConfig::create([
+        'field_name' => 'field_parent_jurisdiction',
+        'entity_type' => 'group',
+        'bundle' => 'jur',
+        'label' => 'Parent jurisdiction',
+      ])->save();
+    }
     if (!FieldStorageConfig::loadByName('group', 'field_jurisdiction')) {
       FieldStorageConfig::create([
         'field_name' => 'field_jurisdiction',
@@ -227,6 +243,51 @@ final class AuthStatusGroupCacheKernelTest extends KernelTestBase {
     // A removed membership.
     $this->jurisdiction->removeMember($this->staff);
     $this->assertNull($this->groupById($this->statusGroups(), $this->jurisdiction));
+  }
+
+  /**
+   * Jurisdiction entries emit taxonomy_jurisdiction_id and invalidate on reparent.
+   */
+  public function testJurisdictionTaxonomyRootIdAndReparentInvalidation(): void {
+    $otherRoot = Group::create(['type' => 'jur', 'label' => 'Other Root', 'status' => 1]);
+    $otherRoot->save();
+
+    $child = Group::create([
+      'type' => 'jur',
+      'label' => 'Child District',
+      'status' => 1,
+      'field_parent_jurisdiction' => ['target_id' => $this->jurisdiction->id()],
+    ]);
+    $child->save();
+    $child->addMember($this->staff, ['group_roles' => ['jur-moderator']]);
+
+    // Root points to itself; child points to its resolved root.
+    $groups = $this->statusGroups();
+    $this->assertSame(
+      (string) $this->jurisdiction->id(),
+      $this->groupById($groups, $this->jurisdiction)['taxonomy_jurisdiction_id'],
+    );
+    $this->assertSame(
+      (string) $this->jurisdiction->id(),
+      $this->groupById($groups, $child)['taxonomy_jurisdiction_id'],
+    );
+
+    // Reparenting the child to otherRoot invalidates the cached group slice.
+    $child = Group::load($child->id());
+    $child->set('field_parent_jurisdiction', ['target_id' => $otherRoot->id()])->save();
+    $this->container->get('markaspot_group.organisation_hierarchy_resolver')->resetCache();
+    $this->assertSame(
+      (string) $otherRoot->id(),
+      $this->groupById($this->statusGroups(), $child)['taxonomy_jurisdiction_id'],
+    );
+
+    // Corrupt hierarchy (parent pointing to wrong-bundle org) fails closed to NULL.
+    $child = Group::load($child->id());
+    $child->set('field_parent_jurisdiction', ['target_id' => $this->organisation->id()])->save();
+    $this->container->get('markaspot_group.organisation_hierarchy_resolver')->resetCache();
+    $this->assertNull(
+      $this->groupById($this->statusGroups(), $child)['taxonomy_jurisdiction_id'],
+    );
   }
 
   /**

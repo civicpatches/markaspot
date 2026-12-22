@@ -129,3 +129,7 @@ services:
     public: false
     tags:
       - { name: dynamic_page_cache_request_policy }
+  markaspot_nuxt.dashboard_category_scope_response:
+    class: Drupal\markaspot_nuxt\EventSubscriber\DashboardCategoryScopeResponseSubscriber
+    tags:
+      - { name: event_subscriber }
