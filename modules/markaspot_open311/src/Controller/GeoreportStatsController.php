@@ -14,6 +14,7 @@ use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\markaspot_group\Service\JurisdictionScopeValidator;
 use Drupal\markaspot_group\Trait\JurisdictionIdResolverTrait;
 use Drupal\markaspot_open311\Traits\LanguageNegotiationTrait;
+use Drupal\taxonomy\TermInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -632,15 +633,19 @@ class GeoreportStatsController extends ControllerBase {
     $term = $this->entityTypeManager()
       ->getStorage('taxonomy_term')
       ->load($tid);
-    if (!$term) {
+    if (!$term instanceof TermInterface) {
       return $fallback;
     }
 
+    $resolved = $term->getUntranslated();
     if ($term->hasTranslation($langcode)) {
-      $term = $term->getTranslation($langcode);
+      $translation = $term->getTranslation($langcode);
+      if ($translation->isPublished()) {
+        $resolved = $translation;
+      }
     }
 
-    $label = trim((string) $term->label());
+    $label = trim((string) $resolved->label());
     return $label !== '' ? $label : $fallback;
   }
 

@@ -80,10 +80,16 @@ class GeoreportStatsControllerTest extends UnitTestCase {
   public function testTranslatedTermLabelUsesRequestedTranslation(): void {
     $translated_term = $this->createMock(TermInterface::class);
     $translated_term->expects($this->once())
+      ->method('isPublished')
+      ->willReturn(TRUE);
+    $translated_term->expects($this->once())
       ->method('label')
       ->willReturn('Kleidersammlung');
 
     $term = $this->createMock(TermInterface::class);
+    $term->expects($this->once())
+      ->method('getUntranslated')
+      ->willReturn($term);
     $term->expects($this->once())
       ->method('hasTranslation')
       ->with('de')
@@ -102,12 +108,52 @@ class GeoreportStatsControllerTest extends UnitTestCase {
   }
 
   /**
+   * Tests unpublished requested translations fall back to the default term.
+   *
+   * @covers ::getTranslatedTermLabel
+   */
+  public function testTranslatedTermLabelSkipsUnpublishedTranslationDraft(): void {
+    $draft_translation = $this->createMock(TermInterface::class);
+    $draft_translation->expects($this->once())
+      ->method('isPublished')
+      ->willReturn(FALSE);
+    $draft_translation->expects($this->never())
+      ->method('label');
+
+    $term = $this->createMock(TermInterface::class);
+    $term->expects($this->once())
+      ->method('getUntranslated')
+      ->willReturn($term);
+    $term->expects($this->once())
+      ->method('hasTranslation')
+      ->with('en')
+      ->willReturn(TRUE);
+    $term->expects($this->once())
+      ->method('getTranslation')
+      ->with('en')
+      ->willReturn($draft_translation);
+    $term->expects($this->once())
+      ->method('label')
+      ->willReturn('Strassenschaden');
+
+    $controller = $this->createControllerWithTerm($term);
+
+    $this->assertSame(
+      'Strassenschaden',
+      $controller->getTranslatedTermLabelForTest(10, 'Strassenschaden', 'en')
+    );
+  }
+
+  /**
    * Tests untranslated terms fall back to their default label.
    *
    * @covers ::getTranslatedTermLabel
    */
   public function testTranslatedTermLabelFallsBackToDefaultTermLabel(): void {
     $term = $this->createMock(TermInterface::class);
+    $term->expects($this->once())
+      ->method('getUntranslated')
+      ->willReturn($term);
     $term->expects($this->once())
       ->method('hasTranslation')
       ->with('pl')

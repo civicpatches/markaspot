@@ -1087,6 +1087,19 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
       return [];
     }
 
+    // Citizen service selection follows the default translation's publication
+    // status (matching ServiceRequestCategorySelection). loadByProperties()
+    // matches any published translation row, so exclude terms whose default
+    // translation itself is unpublished.
+    $tree = array_filter(
+      $tree,
+      static fn($term): bool => $term instanceof TermInterface && $term->getUntranslated()->isPublished(),
+    );
+
+    if (empty($tree)) {
+      return [];
+    }
+
     // Apply category allow-list for child jurisdictions.
     if ($originalJurisdictionId && $this->hierarchyResolver) {
       $allowedIds = $this->hierarchyResolver->getAllowedCategoryIds($originalJurisdictionId);
@@ -1097,7 +1110,10 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
 
     $services = [];
     foreach ($tree as $term) {
-      $services[] = $this->mapTaxonomyToService($term->id(), $langcode);
+      $service = $this->mapTaxonomyToService((int) $term->id(), $langcode);
+      if ($service !== []) {
+        $services[] = $service;
+      }
     }
 
     return $services;
@@ -1116,11 +1132,13 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
    */
   public function mapTaxonomyToService(int $tid, string $langcode): array {
     $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($tid);
-
-    // Load the translation if available.
-    if ($term->hasTranslation($langcode)) {
-      $term = $term->getTranslation($langcode);
+    if (!$term instanceof TermInterface) {
+      return [];
     }
+
+    // Use the requested translation only when published so unpublished drafts
+    // never leak into public GeoReport responses.
+    $term = $this->resolvePublicCategoryTranslation($term, $langcode);
 
     // Check for service definition attributes.
     $hasDefinition = $term->hasField('field_service_definition')
@@ -2372,7 +2390,7 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
 
     // Add service details if available.
     if ($categoryId) {
-      $request['service_name'] = $this->getTranslatedTaxonomyTermField($categoryId, 'name', $langcode);
+      $request['service_name'] = $this->getPublicCategoryTermField((int) $categoryId, 'name', $langcode);
       $request['service_code'] = $this->getTaxonomyTermField($categoryId, 'field_service_code');
     }
 
@@ -2797,6 +2815,73 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
 
     // Return null if the term doesn't exist, the field doesn't exist, or $tid is invalid.
     return NULL;
+  }
+
+  /**
+   * Resolves the public-safe translation for a category taxonomy term.
+   *
+   * Uses the requested translation only when it is published. Otherwise falls
+   * back explicitly to the default (original) translation so unpublished
+   * translation drafts never leak into public GeoReport responses, while
+   * existing public reports whose category is fully disabled retain their
+   * default-language label.
+   *
+   * @param \Drupal\taxonomy\TermInterface $term
+   *   The taxonomy term entity.
+   * @param string $langcode
+   *   The requested language code.
+   *
+   * @return \Drupal\taxonomy\TermInterface
+   *   The published requested translation, or the default translation.
+   */
+  protected function resolvePublicCategoryTranslation(TermInterface $term, string $langcode): TermInterface {
+    $defaultTerm = $term->getUntranslated();
+    if ($term->hasTranslation($langcode)) {
+      $translation = $term->getTranslation($langcode);
+      if ($translation->isPublished()) {
+        return $translation;
+      }
+    }
+    return $defaultTerm;
+  }
+
+  /**
+   * Retrieves a public-safe translated field value from a category term.
+   *
+   * Unlike getTranslatedTaxonomyTermField(), this checks publication status on
+   * the requested translation before using it and falls back explicitly to the
+   * default translation rather than exposing an unpublished draft.
+   *
+   * @param int|null $tid
+   *   The category taxonomy term ID.
+   * @param string $fieldName
+   *   The field name.
+   * @param string $langcode
+   *   The requested language code.
+   *
+   * @return mixed
+   *   The field value from the resolved translation, or NULL if unavailable.
+   */
+  protected function getPublicCategoryTermField(?int $tid, string $fieldName, string $langcode): mixed {
+    if ($tid === NULL || $tid <= 0) {
+      return NULL;
+    }
+
+    $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($tid);
+    if (!$term instanceof TermInterface) {
+      return NULL;
+    }
+
+    $resolvedTerm = $this->resolvePublicCategoryTranslation($term, $langcode);
+    if (!$resolvedTerm->hasField($fieldName)) {
+      return NULL;
+    }
+
+    if ($fieldName === 'name') {
+      return $resolvedTerm->getName();
+    }
+
+    return $resolvedTerm->get($fieldName)->value ?? NULL;
   }
 
   /**
@@ -3775,10 +3860,9 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
     if ($node->hasField('field_category') && !$node->get('field_category')->isEmpty()) {
       $categoryId = $node->get('field_category')->target_id;
       if (isset($terms[$categoryId])) {
-        $term = $terms[$categoryId];
-        if ($term->hasTranslation($langcode)) {
-          $term = $term->getTranslation($langcode);
-        }
+        $term = $terms[$categoryId] instanceof TermInterface
+          ? $this->resolvePublicCategoryTranslation($terms[$categoryId], $langcode)
+          : $terms[$categoryId];
         $extendedAttributes['category_hex'] = ($term->hasField('field_category_hex') && !$term->get('field_category_hex')->isEmpty())
           ? $term->get('field_category_hex')->color
           : '';

@@ -31,6 +31,7 @@ use Symfony\Component\DependencyInjection\ContainerInterface;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\taxonomy\TermInterface;
 
 /**
  * Controller for Mark-a-Spot settings API.
@@ -952,6 +953,15 @@ class MarkASpotSettingsController extends ControllerBase {
     $terms = $this->entityTypeManager->getStorage('taxonomy_term')
       ->loadByProperties($properties);
 
+    // Citizen selection follows the default translation's publication status
+    // (matching ServiceRequestCategorySelection). loadByProperties() matches
+    // any published translation row, so exclude terms whose default
+    // translation itself is unpublished.
+    $terms = array_filter(
+      $terms,
+      static fn($term): bool => $term instanceof TermInterface && $term->getUntranslated()->isPublished(),
+    );
+
     // Apply child jurisdiction category allow-list if configured.
     // Root jurisdictions and children without restrictions return NULL, which
     // means show all.
@@ -992,10 +1002,9 @@ class MarkASpotSettingsController extends ControllerBase {
 
     $services = [];
     foreach ($terms as $term) {
-      // Use translated term if available.
-      if ($term->hasTranslation($langcode)) {
-        $term = $term->getTranslation($langcode);
-      }
+      // Use the requested translation only when published so unpublished
+      // translation drafts never leak into public settings.
+      $term = $this->resolvePublicCategoryTranslation($term, $langcode);
       $service = [
         'service_code' => $term->get('field_service_code')->value,
         'service_name' => $term->getName(),
@@ -1004,15 +1013,17 @@ class MarkASpotSettingsController extends ControllerBase {
         'tid' => (int) $term->id(),
         'weight' => (int) $term->getWeight(),
       ];
-      // Include parent for hierarchy (from pre-loaded batch).
+      // Include parent for hierarchy (from pre-loaded batch), only when the
+      // parent's default translation is published so unpublished parent names
+      // never leak into public settings.
       $pid = (int) $term->get('parent')->target_id;
       if ($pid > 0 && isset($parent_terms[$pid])) {
         $parent = $parent_terms[$pid];
-        if ($parent->hasTranslation($langcode)) {
-          $parent = $parent->getTranslation($langcode);
+        if ($parent instanceof TermInterface && $parent->getUntranslated()->isPublished()) {
+          $parent = $this->resolvePublicCategoryTranslation($parent, $langcode);
+          $service['parent_tid'] = (int) $parent->id();
+          $service['parent_name'] = $parent->getName();
         }
-        $service['parent_tid'] = (int) $parent->id();
-        $service['parent_name'] = $parent->getName();
       }
       $services[] = $service;
     }
@@ -1021,6 +1032,32 @@ class MarkASpotSettingsController extends ControllerBase {
     usort($services, fn($a, $b) => $a['weight'] <=> $b['weight']);
 
     return $services;
+  }
+
+  /**
+   * Resolves the public-safe translation for a service category term.
+   *
+   * Uses the requested translation only when it is published; otherwise falls
+   * back to the default translation so unpublished drafts never leak into
+   * public settings responses.
+   *
+   * @param \Drupal\taxonomy\TermInterface $term
+   *   The taxonomy term entity.
+   * @param string $langcode
+   *   The requested language code.
+   *
+   * @return \Drupal\taxonomy\TermInterface
+   *   The published requested translation, or the default translation.
+   */
+  private function resolvePublicCategoryTranslation(TermInterface $term, string $langcode): TermInterface {
+    $defaultTerm = $term->getUntranslated();
+    if ($term->hasTranslation($langcode)) {
+      $translation = $term->getTranslation($langcode);
+      if ($translation->isPublished()) {
+        return $translation;
+      }
+    }
+    return $defaultTerm;
   }
 
   /**

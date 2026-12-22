@@ -5440,4 +5440,104 @@ class GeoreportProcessorServiceTest extends UnitTestCase {
     return $field;
   }
 
+  /**
+   * Tests getTaxonomyTree excludes default-unpublished terms and EN drafts.
+   *
+   * @covers ::getTaxonomyTree
+   * @covers ::mapTaxonomyToService
+   */
+  public function testGetTaxonomyTreeExcludesDefaultUnpublishedAndTranslationDrafts(): void {
+    $publishedDefault = $this->buildCategoryTermMock(10, 'CAT-PUB', 'Strassenschaden DE', TRUE, 'Public DE desc', 'de-kw');
+    $draftEn = $this->buildCategoryTermMock(10, 'CAT-PUB', 'Secret Draft EN', FALSE, 'Draft EN desc', 'draft-kw');
+    $publishedDefault->method('getUntranslated')->willReturn($publishedDefault);
+    $publishedDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
+    $publishedDefault->method('getTranslation')->with('en')->willReturn($draftEn);
+
+    $unpublishedDefault = $this->buildCategoryTermMock(11, 'CAT-DE-DRAFT', 'Entwurf DE', FALSE, 'DE draft', '');
+    $publishedEn = $this->buildCategoryTermMock(11, 'CAT-DE-DRAFT', 'Published EN', TRUE, 'EN pub', '');
+    $unpublishedDefault->method('getUntranslated')->willReturn($unpublishedDefault);
+    $unpublishedDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
+    $unpublishedDefault->method('getTranslation')->with('en')->willReturn($publishedEn);
+
+    $this->termStorage->method('loadByProperties')
+      ->with(['vid' => 'service_category', 'status' => 1])
+      ->willReturn([10 => $publishedDefault, 11 => $unpublishedDefault]);
+    $this->termStorage->method('load')
+      ->willReturnCallback(static fn(int $tid): ?TermInterface => match ($tid) {
+        10 => $publishedDefault,
+        11 => $unpublishedDefault,
+        default => NULL,
+      });
+
+    $services = $this->processor->getTaxonomyTree('service_category', 'en');
+    $this->assertCount(1, $services);
+    $this->assertSame('CAT-PUB', $services[0]['service_code']);
+    $this->assertSame('Strassenschaden DE', $services[0]['service_name']);
+    $this->assertSame('Public DE desc', $services[0]['description']);
+    $this->assertSame('de-kw', $services[0]['keywords']);
+  }
+
+  /**
+   * Tests public category field resolution falls back to default translation.
+   *
+   * @covers ::getPublicCategoryTermField
+   * @covers ::resolvePublicCategoryTranslation
+   */
+  public function testGetPublicCategoryTermFieldFallsBackToDefaultTranslation(): void {
+    // 1. All translations disabled -> explicit default DE fallback (not EN).
+    $disabledDefault = $this->buildCategoryTermMock(20, 'CAT-OFF', 'Winterdienst DE', FALSE, '', '');
+    $disabledEn = $this->buildCategoryTermMock(20, 'CAT-OFF', 'Disabled EN Draft', FALSE, '', '');
+    $disabledDefault->method('getUntranslated')->willReturn($disabledDefault);
+    $disabledDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
+    $disabledDefault->method('getTranslation')->with('en')->willReturn($disabledEn);
+
+    // 2. DE published, EN published -> returns EN.
+    $pubDefault = $this->buildCategoryTermMock(21, 'CAT-ON', 'Beleuchtung DE', TRUE, '', '');
+    $pubEn = $this->buildCategoryTermMock(21, 'CAT-ON', 'Streetlight EN', TRUE, '', '');
+    $pubDefault->method('getUntranslated')->willReturn($pubDefault);
+    $pubDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
+    $pubDefault->method('getTranslation')->with('en')->willReturn($pubEn);
+
+    $this->termStorage->method('load')
+      ->willReturnCallback(static fn(int $tid): ?TermInterface => match ($tid) {
+        20 => $disabledDefault,
+        21 => $pubDefault,
+        default => NULL,
+      });
+
+    $this->assertSame(
+      'Winterdienst DE',
+      $this->invokeMethod($this->processor, 'getPublicCategoryTermField', [20, 'name', 'en']),
+    );
+    $this->assertSame(
+      'Streetlight EN',
+      $this->invokeMethod($this->processor, 'getPublicCategoryTermField', [21, 'name', 'en']),
+    );
+  }
+
+  /**
+   * Builds a mocked service_category term for translation visibility tests.
+   */
+  private function buildCategoryTermMock(
+    int $tid,
+    string $code,
+    string $name,
+    bool $published,
+    string $description,
+    string $keywords,
+  ): TermInterface {
+    $term = $this->createMock(TermInterface::class);
+    $term->method('id')->willReturn($tid);
+    $term->method('getName')->willReturn($name);
+    $term->method('getDescription')->willReturn($description);
+    $term->method('isPublished')->willReturn($published);
+    $term->method('hasField')->willReturnCallback(
+      static fn(string $field): bool => in_array($field, ['name', 'field_service_code', 'field_keywords'], TRUE),
+    );
+    $term->method('getFields')->willReturn([]);
+    $term->field_service_code = (object) ['value' => $code];
+    $term->field_keywords = (object) ['value' => $keywords];
+    return $term;
+  }
+
 }
