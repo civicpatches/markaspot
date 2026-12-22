@@ -654,9 +654,10 @@ final class InternalCategorySelectionKernelTest extends KernelTestBase {
     $modA = $this->createScopedUser('i18n_mod_a', 'moderator', $this->jurA, 'jur-moderator');
     $modB = $this->createScopedUser('i18n_mod_b', 'moderator', $this->jurB, 'jur-moderator');
 
-    // In German context, anonymous and jurB staff must neither see nor validate
-    // either term (no unpublished German label leak, no bypass via published
-    // translation of an unpublished default term).
+    // In German context, anonymous and jurB staff must not see either term (no
+    // unpublished German label leak). Validation follows the default
+    // translation: an unpublished German translation keeps the category
+    // submittable, an unpublished default keeps it internal.
     $this->setInterfaceLanguage('de');
     foreach ([$anonymous, $modB] as $account) {
       $this->switchUser($account);
@@ -672,11 +673,17 @@ final class InternalCategorySelectionKernelTest extends KernelTestBase {
       $this->assertArrayNotHasKey($enPubDeUnpub->id(), $searchDe, $account->getAccountName() . ' autocomplete hides unpublished DE translation');
       $this->assertArrayNotHasKey($enUnpubDePub->id(), $searchDe, $account->getAccountName() . ' autocomplete hides unpublished EN default');
 
-      $this->assertSame([], $handler->validateReferenceableEntities([$enPubDeUnpub->id(), $enUnpubDePub->id()]));
-      $this->assertCategoryRejected(
-        $this->buildReportNode($enPubDeUnpub, $this->jurA, (int) $account->id(), 'de'),
-        $account->getAccountName() . ' DE validation rejects unpublished DE translation',
-      );
+      $validated = array_values($handler->validateReferenceableEntities([$enPubDeUnpub->id(), $enUnpubDePub->id()]));
+      $report = $this->buildReportNode($enPubDeUnpub, $this->jurA, (int) $account->id(), 'de');
+      if ($account->isAnonymous()) {
+        $this->assertEquals([$enPubDeUnpub->id()], $validated);
+        $this->assertCategoryValid($report, 'anonymous DE validation accepts a published default with unpublished DE translation');
+      }
+      else {
+        // Staff of another jurisdiction stay limited to their own categories.
+        $this->assertSame([], $validated);
+        $this->assertCategoryRejected($report, 'foreign staff DE validation rejects another jurisdiction');
+      }
       $this->assertCategoryRejected(
         $this->buildReportNode($enUnpubDePub, $this->jurA, (int) $account->id(), 'de'),
         $account->getAccountName() . ' DE validation rejects unpublished EN default',
@@ -747,9 +754,10 @@ final class InternalCategorySelectionKernelTest extends KernelTestBase {
     $this->assertArrayNotHasKey($enUnpubDePub->id(), $anonTreeEn);
     $this->assertCategoryValid($this->buildReportNode($enPubDeUnpub, $this->jurA, 0, 'en'), 'anonymous EN published translation');
     $this->assertCategoryRejected($this->buildReportNode($enUnpubDePub, $this->jurA, 0, 'en'), 'anonymous EN unpublished default');
-    // Validating a German report in an English interface still checks the
-    // report's German translation status.
-    $this->assertCategoryRejected($this->buildReportNode($enPubDeUnpub, $this->jurA, 0, 'de'), 'anonymous DE report in EN interface');
+    // The report language does not turn a published category into an internal
+    // one, and it does not open an internal category either.
+    $this->assertCategoryValid($this->buildReportNode($enPubDeUnpub, $this->jurA, 0, 'de'), 'anonymous DE report in EN interface');
+    $this->assertCategoryRejected($this->buildReportNode($enUnpubDePub, $this->jurA, 0, 'de'), 'anonymous DE report with internal default');
   }
 
   /**

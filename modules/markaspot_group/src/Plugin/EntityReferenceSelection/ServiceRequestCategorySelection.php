@@ -250,7 +250,11 @@ final class ServiceRequestCategorySelection extends TermSelection {
       $term = $terms[$tid] ?? NULL;
       if (
         $term instanceof TermInterface
-        && $this->isTermReferenceable($term, $allowed_jur_ids, $has_jurisdiction_field, $entity_langcode)
+        // The default translation decides whether a category is internal. A
+        // report must stay submittable when only a translation is unpublished;
+        // the option lists above still hide that translation's label.
+        && ($term->getUntranslated()->isPublished()
+          || $this->isTermReferenceable($term, $allowed_jur_ids, $has_jurisdiction_field, $entity_langcode))
       ) {
         $filtered[$key] = $tid;
       }
