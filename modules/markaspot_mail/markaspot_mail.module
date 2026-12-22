@@ -15,9 +15,11 @@ declare(strict_types=1);
 use Drupal\Core\Field\EntityReferenceFieldItemListInterface;
 use Drupal\Core\Render\BubbleableMetadata;
 use Drupal\group\Entity\GroupInterface;
+use Drupal\markaspot_mail\Mail\QuietPhpMailerSmtp;
 use Drupal\markaspot_mail\Token\StaffLinkTokens;
 use Drupal\markaspot_nuxt\Service\CitizenWordingResolver;
 use Drupal\node\NodeInterface;
+use Drupal\phpmailer_smtp\Plugin\Mail\PhpMailerSmtp;
 
 /**
  * Implements hook_theme().
@@ -191,6 +193,17 @@ function _markaspot_mail_runtime_wording_jurisdiction(NodeInterface $node): ?Gro
     return NULL;
   }
   return $target;
+}
+
+/**
+ * Implements hook_mail_backend_info_alter().
+ *
+ * Only replaces the contrib class itself, never another module's override.
+ */
+function markaspot_mail_mail_backend_info_alter(array &$info): void {
+  if (($info['phpmailer_smtp']['class'] ?? NULL) === PhpMailerSmtp::class) {
+    $info['phpmailer_smtp']['class'] = QuietPhpMailerSmtp::class;
+  }
 }
 
 /**
