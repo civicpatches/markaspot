@@ -48,7 +48,7 @@ final class VerifiedApiKeyAuth extends ApiKeyAuth {
   public function authenticate(Request $request) {
     $this->store->clear($request);
     $account = $this->inner->authenticate($request);
-    if (!$request->isMethod('GET') || !$account instanceof UserInterface || !$account->isActive()) {
+    if (!$request->isMethod('GET') || !$account instanceof UserInterface) {
       return $account;
     }
 
@@ -59,6 +59,9 @@ final class VerifiedApiKeyAuth extends ApiKeyAuth {
 
     // Reuse the provider's source and precedence for the actual credential.
     // Verify a unique, enabled match before recording the ID, never its secret.
+    // Blocked accounts only qualify when the key explicitly opts into
+    // allow_blocked_user (supported by newer services_api_key_auth revisions);
+    // older revisions omit that property and stay restricted to active users.
     $secret = $this->getKey($request);
     if (!is_string($secret) || $secret === '') {
       return $account;
@@ -67,6 +70,7 @@ final class VerifiedApiKeyAuth extends ApiKeyAuth {
     $matches = $this->open311EntityTypeManager->getStorage('api_key')->loadByProperties(['key' => $secret]);
     $key = reset($matches);
     if (count($matches) === 1 && $key instanceof ApiKey && $key->status()
+      && ($account->isActive() || $key->get('allow_blocked_user') === TRUE)
       && $key->get('user_uuid') === $account->uuid()
       && is_string($key->get('key')) && hash_equals($key->get('key'), $secret)) {
       $this->store->record($request, (string) $key->id(), (string) $account->id());
@@ -78,6 +82,7 @@ final class VerifiedApiKeyAuth extends ApiKeyAuth {
    * {@inheritdoc}
    */
   public function cleanup(Request $request) {
+    $this->store->clear($request);
     if (method_exists($this->inner, 'cleanup')) {
       $this->inner->cleanup($request);
     }

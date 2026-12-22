@@ -204,6 +204,8 @@ final class GeoreportRequestIndexResource extends ResourceBase {
    *   The boundary validator.
    * @param \Drupal\markaspot_nuxt\Service\FeatureScopeResolver|null $featureScopeResolver
    *   The effective feature scope resolver.
+   * @param \Drupal\markaspot_open311\Query\RestrictedListFilters|null $restrictedListFilters
+   *   The credential-restricted list filter service.
    */
   public function __construct(
     array $configuration,
@@ -470,6 +472,7 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     // Optimize query for common cases - direct ID lookup is fastest.
     if (isset($parameters['id'])) {
       self::applyRequestIdFilter($query, $parameters['id']);
+      $this->restrictedListFilters?->apply($query, $this->currentUser, $parameters);
       $query->sort('nid', 'ASC');
       return $this->georeportProcessor->getResults($query, $this->currentUser, $parameters, $readScope);
     }

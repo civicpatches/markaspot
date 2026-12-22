@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_open311\Kernel;
 
 use Drupal\Component\Serialization\Yaml;
+use Drupal\Core\Authentication\AuthenticationProviderInterface;
+use Drupal\Core\Entity\EntityStorageInterface;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
@@ -13,6 +16,8 @@ use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\markaspot_open311\Authentication\VerifiedApiKeyAuth;
+use Drupal\markaspot_open311\Authentication\VerifiedApiKeyStore;
 use Drupal\node\Entity\Node;
 use Drupal\node\Entity\NodeType;
 use Drupal\rest\Entity\RestResourceConfig;
@@ -221,6 +226,142 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
     $this->assertSame($baseline, $this->requestIds($this->get($filter . '&fixture_token=' . self::INTEGRATION_KEY, self::KEY)));
     $this->assertSame(['REQ-PUB-1'], $this->requestIds($this->get($filter . '&fixture_token=' . self::KEY, self::INTEGRATION_KEY)));
     $this->assertSame($baseline, $this->requestIds($this->get($path . '?field_fixture_status[]=0', self::INTEGRATION_KEY)));
+
+    // Direct ?id= collection lookups also honor granted restricted filters.
+    $this->assertSame([], $this->requestIds($this->get($path . '?id=REQ-TRANSFERRED-1&field_fixture_status=0', self::INTEGRATION_KEY)));
+    $this->assertSame(['REQ-PUB-1'], $this->requestIds($this->get($path . '?id=REQ-PUB-1&field_fixture_status=0', self::INTEGRATION_KEY)));
+    $this->assertSame(['REQ-TRANSFERRED-1'], $this->requestIds($this->get($path . '?id=REQ-TRANSFERRED-1&field_fixture_status=0', self::KEY)));
+
+    // Blocked API-only accounts only receive grants when allow_blocked_user is
+    // explicitly TRUE on the key entity; blocked accounts without it stay off.
+    $blockedAllowed = User::create(['name' => 'api_blocked_allowed', 'status' => 0]);
+    $blockedAllowed->save();
+    $this->jurisdiction->addMember($blockedAllowed, ['group_roles' => ['jur-member']]);
+    ApiKey::create([
+      'id' => 'integration_blocked_allowed',
+      'label' => 'Integration blocked allowed',
+      'key' => 'kernel-test-key-blocked-allow',
+      'user_uuid' => $blockedAllowed->uuid(),
+      'allow_blocked_user' => TRUE,
+    ])->save();
+
+    $blockedDenied = User::create(['name' => 'api_blocked_denied', 'status' => 0]);
+    $blockedDenied->save();
+    $this->jurisdiction->addMember($blockedDenied, ['group_roles' => ['jur-member']]);
+    ApiKey::create([
+      'id' => 'integration_blocked_denied',
+      'label' => 'Integration blocked denied',
+      'key' => 'kernel-test-key-blocked-deny',
+      'user_uuid' => $blockedDenied->uuid(),
+    ])->save();
+
+    $this->config('markaspot_open311.restricted_list_filters')
+      ->set('grants.integration_blocked_allowed', ['field_fixture_status'])
+      ->set('grants.integration_blocked_denied', ['field_fixture_status'])
+      ->save();
+
+    $apiKeyDef = $this->container->get('entity_type.manager')->getDefinition('api_key');
+    $supportsAllowBlocked = in_array('allow_blocked_user', $apiKeyDef->get('config_export') ?? [], TRUE);
+    $provider = $this->container->get('services_api_key_auth.authentication.api_key_auth');
+
+    if ($supportsAllowBlocked) {
+      // Newer contrib persists allow_blocked_user in config; reload from
+      // storage so the persisted flag is exercised end to end.
+      $this->container->get('entity_type.manager')->getStorage('api_key')->resetCache();
+      $allowedReq = Request::create($filter);
+      $allowedReq->headers->set('api_key', 'kernel-test-key-blocked-allow');
+      $allowedAccount = $provider->authenticate($allowedReq);
+      $this->assertInstanceOf(UserInterface::class, $allowedAccount);
+      $this->assertSame('integration_blocked_allowed', $provider->credentialId($allowedReq, $allowedAccount));
+    }
+
+    // Exercise VerifiedApiKeyAuth directly with in-memory ApiKey entities so
+    // the allow_blocked_user === TRUE vs FALSE/NULL contract is verified on
+    // both older and newer contrib versions.
+    foreach ([
+      ['allow_blocked_user' => TRUE, 'expected' => 'integration_blocked_allowed'],
+      ['allow_blocked_user' => FALSE, 'expected' => NULL],
+      ['allow_blocked_user' => NULL, 'expected' => NULL],
+    ] as $case) {
+      $keyEntity = ApiKey::create([
+        'id' => 'integration_blocked_allowed',
+        'label' => 'Blocked key',
+        'key' => 'kernel-test-key-blocked-allow',
+        'user_uuid' => $blockedAllowed->uuid(),
+      ]);
+      $keyEntity->set('allow_blocked_user', $case['allow_blocked_user']);
+      $this->assertSame($case['allow_blocked_user'], $keyEntity->get('allow_blocked_user'));
+      $storage = $this->createStub(EntityStorageInterface::class);
+      $storage->method('loadByProperties')->willReturn([$keyEntity]);
+      $etm = $this->createStub(EntityTypeManagerInterface::class);
+      $etm->method('getStorage')->with('api_key')->willReturn($storage);
+      $inner = new class ($blockedAllowed) implements AuthenticationProviderInterface {
+
+        /**
+         * Constructs the stub provider.
+         */
+        public function __construct(private readonly UserInterface $account) {}
+
+        /**
+         * {@inheritdoc}
+         */
+        public function applies(Request $request): bool {
+          return TRUE;
+        }
+
+        /**
+         * {@inheritdoc}
+         */
+        public function authenticate(Request $request): UserInterface {
+          return $this->account;
+        }
+
+        /**
+         * Returns the test key value.
+         */
+        public function getKey(Request $request): string {
+          return 'kernel-test-key-blocked-allow';
+        }
+
+      };
+      $wrapper = new VerifiedApiKeyAuth(
+        $inner,
+        $this->container->get('config.factory'),
+        $etm,
+        new VerifiedApiKeyStore(),
+      );
+      $req = Request::create($filter);
+      $this->assertSame($blockedAllowed, $wrapper->authenticate($req));
+      $this->assertSame($case['expected'], $wrapper->credentialId($req, $blockedAllowed));
+    }
+
+    // Newer services_api_key_auth returns NULL for blocked accounts without
+    // allow_blocked_user while older contrib returns the UserInterface; either
+    // way, no restricted-filter credential identity may be recorded.
+    $deniedReq = Request::create($filter);
+    $deniedReq->headers->set('api_key', 'kernel-test-key-blocked-deny');
+    $deniedAccount = $provider->authenticate($deniedReq);
+    $this->assertTrue($deniedAccount === NULL || $deniedAccount instanceof UserInterface);
+    $this->assertNull($provider->credentialId($deniedReq, $blockedDenied));
+
+    // Explicit cleanup, failed reauthentication, and duplicated requests must
+    // not retain or inherit a recorded credential identity.
+    $lifecycleReq = Request::create($filter);
+    $lifecycleReq->headers->set('api_key', self::INTEGRATION_KEY);
+    $authAccount = $provider->authenticate($lifecycleReq);
+    $this->assertInstanceOf(UserInterface::class, $authAccount);
+    $this->assertSame('integration', $provider->credentialId($lifecycleReq, $authAccount));
+    $duplicatedReq = clone $lifecycleReq;
+    $this->assertNull($provider->credentialId($duplicatedReq, $authAccount));
+
+    $provider->cleanup($lifecycleReq);
+    $this->assertNull($provider->credentialId($lifecycleReq, $authAccount));
+
+    $provider->authenticate($lifecycleReq);
+    $this->assertSame('integration', $provider->credentialId($lifecycleReq, $authAccount));
+    $lifecycleReq->headers->set('api_key', 'invalid-unknown-key');
+    $this->assertNull($provider->authenticate($lifecycleReq));
+    $this->assertNull($provider->credentialId($lifecycleReq, $authAccount));
 
     Role::load('anonymous')
       ->grantPermission('access content')
