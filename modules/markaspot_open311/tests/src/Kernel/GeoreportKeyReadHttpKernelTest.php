@@ -16,6 +16,7 @@ use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\markaspot_nuxt\Authentication\SessionBoundApiKeyAuth;
 use Drupal\markaspot_open311\Authentication\VerifiedApiKeyAuth;
 use Drupal\markaspot_open311\Authentication\VerifiedApiKeyStore;
 use Drupal\node\Entity\Node;
@@ -263,6 +264,10 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
     $apiKeyDef = $this->container->get('entity_type.manager')->getDefinition('api_key');
     $supportsAllowBlocked = in_array('allow_blocked_user', $apiKeyDef->get('config_export') ?? [], TRUE);
     $provider = $this->container->get('services_api_key_auth.authentication.api_key_auth');
+    // markaspot_nuxt may wrap the provider once more, so read the recorded
+    // identity from the store that the list filters use.
+    $store = $this->container->get('markaspot_open311.verified_api_key_store');
+    $this->assertInstanceOf(VerifiedApiKeyStore::class, $store);
 
     if ($supportsAllowBlocked) {
       // Newer contrib persists allow_blocked_user in config; reload from
@@ -272,7 +277,7 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
       $allowedReq->headers->set('api_key', 'kernel-test-key-blocked-allow');
       $allowedAccount = $provider->authenticate($allowedReq);
       $this->assertInstanceOf(UserInterface::class, $allowedAccount);
-      $this->assertSame('integration_blocked_allowed', $provider->credentialId($allowedReq, $allowedAccount));
+      $this->assertSame('integration_blocked_allowed', $store->credentialId($allowedReq, $allowedAccount));
     }
 
     // Exercise VerifiedApiKeyAuth directly with in-memory ApiKey entities so
@@ -342,7 +347,7 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
     $deniedReq->headers->set('api_key', 'kernel-test-key-blocked-deny');
     $deniedAccount = $provider->authenticate($deniedReq);
     $this->assertTrue($deniedAccount === NULL || $deniedAccount instanceof UserInterface);
-    $this->assertNull($provider->credentialId($deniedReq, $blockedDenied));
+    $this->assertNull($store->credentialId($deniedReq, $blockedDenied));
 
     // Explicit cleanup, failed reauthentication, and duplicated requests must
     // not retain or inherit a recorded credential identity.
@@ -350,18 +355,18 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
     $lifecycleReq->headers->set('api_key', self::INTEGRATION_KEY);
     $authAccount = $provider->authenticate($lifecycleReq);
     $this->assertInstanceOf(UserInterface::class, $authAccount);
-    $this->assertSame('integration', $provider->credentialId($lifecycleReq, $authAccount));
+    $this->assertSame('integration', $store->credentialId($lifecycleReq, $authAccount));
     $duplicatedReq = clone $lifecycleReq;
-    $this->assertNull($provider->credentialId($duplicatedReq, $authAccount));
+    $this->assertNull($store->credentialId($duplicatedReq, $authAccount));
 
     $provider->cleanup($lifecycleReq);
-    $this->assertNull($provider->credentialId($lifecycleReq, $authAccount));
+    $this->assertNull($store->credentialId($lifecycleReq, $authAccount));
 
     $provider->authenticate($lifecycleReq);
-    $this->assertSame('integration', $provider->credentialId($lifecycleReq, $authAccount));
+    $this->assertSame('integration', $store->credentialId($lifecycleReq, $authAccount));
     $lifecycleReq->headers->set('api_key', 'invalid-unknown-key');
     $this->assertNull($provider->authenticate($lifecycleReq));
-    $this->assertNull($provider->credentialId($lifecycleReq, $authAccount));
+    $this->assertNull($store->credentialId($lifecycleReq, $authAccount));
 
     Role::load('anonymous')
       ->grantPermission('access content')
@@ -371,6 +376,44 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
     $this->assertSame($this->requestIds($this->get($path)), $this->requestIds($this->get($filter)));
     $this->container->get('current_user')->setAccount($this->keyAccount);
     $this->assertSame($this->requestIds($this->get($path)), $this->requestIds($this->get($filter)));
+  }
+
+  /**
+   * Both provider wrappers stack: the session wins and drops the key grant.
+   */
+  public function testSessionPrecedenceWrapsCredentialVerification(): void {
+    ApiKey::create([
+      'id' => 'integration',
+      'label' => 'Integration',
+      'key' => self::INTEGRATION_KEY,
+      'user_uuid' => $this->keyAccount->uuid(),
+    ])->save();
+    $this->config('markaspot_open311.restricted_list_filters')
+      ->set('grants.integration', ['field_fixture_status'])
+      ->save();
+
+    $provider = $this->container->get('services_api_key_auth.authentication.api_key_auth');
+    $this->assertInstanceOf(SessionBoundApiKeyAuth::class, $provider);
+    $store = $this->container->get('markaspot_open311.verified_api_key_store');
+    $this->assertInstanceOf(VerifiedApiKeyStore::class, $store);
+
+    // Without a session the inner wrapper still records the credential.
+    $request = Request::create('/georeport/v2/requests.json');
+    $request->headers->set('api_key', self::INTEGRATION_KEY);
+    $this->assertTrue($provider->applies($request));
+    $account = $provider->authenticate($request);
+    $this->assertInstanceOf(UserInterface::class, $account);
+    $this->assertSame((string) $this->keyAccount->id(), (string) $account->id());
+    $this->assertSame('integration', $store->credentialId($request, $account));
+
+    // With a session cookie the key neither authenticates nor grants filters.
+    $options = $this->container->get('session_configuration')->getOptions($request);
+    $mixed = Request::create('/georeport/v2/requests.json', 'GET', [], [$options['name'] => 'synthetic-session']);
+    $mixed->headers->set('api_key', self::INTEGRATION_KEY);
+    $this->assertFalse($provider->applies($mixed));
+    $this->assertNull($provider->authenticate($mixed));
+    $this->assertNull($store->credentialId($mixed, $this->keyAccount));
+    $this->assertTrue($provider->hasUnderlyingCredentials($mixed));
   }
 
   /**
