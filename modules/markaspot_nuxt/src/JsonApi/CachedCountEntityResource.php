@@ -527,10 +527,23 @@ final class CachedCountEntityResource extends EntityResource {
       $query_cacheability->addCacheableDependency(\Drupal::service('cache_context.' . $context)->getCacheableMetadata());
     }
 
-    // Organisation-scoped queries must never reuse cached totals, but an
-    // explicit skip-count request must still avoid executing the count query.
+    // Requests carrying an API key can be narrowed to anonymous-equivalent
+    // form_only visibility even when a Drupal session cookie binds the account
+    // to a staff user. Bypass the per-user count cache in both read and write
+    // directions so restricted totals cannot leak into or poison the cache.
+    // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (intentional, see method docblock)
+    $uses_public_api_key = \Drupal::hasService('markaspot_group.workspace_visibility')
+      // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (intentional, see method docblock)
+      && \Drupal::service('markaspot_group.workspace_visibility')->requestUsesPublicApiKey();
+    if ($uses_public_api_key) {
+      $query_cacheability->setCacheMaxAge(0);
+    }
+
+    // Organisation-scoped and API-key-carrying queries must never reuse cached
+    // totals, but an explicit skip-count request must still avoid executing
+    // the count query.
     $skip_count = self::requestWantsSkippedCount();
-    $cache_enabled = $query_cacheability->getCacheMaxAge() !== 0;
+    $cache_enabled = !$uses_public_api_key && $query_cacheability->getCacheMaxAge() !== 0;
     if (!$cache_enabled && !$skip_count) {
       return $inner;
     }

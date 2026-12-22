@@ -123,3 +123,9 @@ services:
       - '@logger.channel.markaspot_nuxt'
       - '@lock'
       - '@database'
+  markaspot_nuxt.disallow_api_key_dynamic_page_cache_policy:
+    class: Drupal\markaspot_nuxt\Cache\DisallowApiKeyDynamicPageCachePolicy
+    arguments: ['@?markaspot_group.workspace_visibility']
+    public: false
+    tags:
+      - { name: dynamic_page_cache_request_policy }

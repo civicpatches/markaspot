@@ -7,6 +7,7 @@ namespace Drupal\markaspot_dashboard\Service;
 use Drupal\Core\Authentication\AuthenticationCollectorInterface;
 use Drupal\Core\Session\AccountProxyInterface;
 use Drupal\Core\Site\Settings;
+use Drupal\markaspot_nuxt\Authentication\SessionBoundAuthenticationProviderInterface;
 use Symfony\Component\HttpFoundation\Request;
 
 /**
@@ -34,9 +35,16 @@ final class StaffIntakeSession {
       if (!$cookie || !$cookie->applies($request)) {
         return NULL;
       }
-      // Check all providers, including those with their own route filter.
+      // Check all providers, including those with their own route filter and
+      // session-bound wrappers whose wrapped provider detects credentials.
       foreach ($this->providers->getSortedProviders() as $id => $provider) {
-        if ($id !== 'cookie' && $provider->applies($request)) {
+        if ($id === 'cookie') {
+          continue;
+        }
+        if ($provider->applies($request)) {
+          return NULL;
+        }
+        if ($provider instanceof SessionBoundAuthenticationProviderInterface && $provider->hasUnderlyingCredentials($request)) {
           return NULL;
         }
       }

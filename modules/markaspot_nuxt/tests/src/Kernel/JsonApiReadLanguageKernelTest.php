@@ -26,6 +26,8 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Event\TerminateEvent;
 
+require_once dirname(__DIR__, 3) . '/src/Authentication/SessionBoundAuthenticationProvider.php';
+require_once dirname(__DIR__, 3) . '/src/Authentication/SessionBoundChallengeAuthenticationProvider.php';
 require_once dirname(__DIR__, 3) . '/src/Language/JsonApiReadLanguage.php';
 require_once dirname(__DIR__, 3) . '/src/Language/JsonApiEntityRepository.php';
 require_once dirname(__DIR__, 3) . '/src/Language/JsonApiPageCacheRequestPolicy.php';

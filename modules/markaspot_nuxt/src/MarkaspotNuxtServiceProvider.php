@@ -4,7 +4,10 @@ namespace Drupal\markaspot_nuxt;
 
 use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\DependencyInjection\ServiceProviderBase;
+use Drupal\markaspot_nuxt\Authentication\SessionBoundApiKeyAuth;
+use Drupal\markaspot_nuxt\Authentication\SessionBoundChallengeAuthenticationProvider;
 use Drupal\markaspot_nuxt\Logging\CorrelationLoggersPass;
+use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\DependencyInjection\Reference;
 
 /**
@@ -57,6 +60,7 @@ class MarkaspotNuxtServiceProvider extends ServiceProviderBase {
    * {@inheritdoc}
    */
   public function alter(ContainerBuilder $container) {
+    $this->alterSessionBoundAuthProviders($container);
     $this->alterJsonApiReadLanguage($container);
 
     // Override the JSON:API entity resource controller with our cached version.
@@ -100,6 +104,59 @@ class MarkaspotNuxtServiceProvider extends ServiceProviderBase {
       // Override json_form.object_helper to add additionalProperties support.
       $definition = $container->getDefinition('json_form.object_helper');
       $definition->setClass('Drupal\markaspot_nuxt\ExtendedObjectHelper');
+    }
+  }
+
+  /**
+   * Ensures Drupal cookie sessions take precedence over stateless auth.
+   *
+   * Both api_key_auth and basic_auth register at priority 100 while cookie auth
+   * runs at priority 0. Wrapping them keeps requests carrying a Drupal session
+   * cookie bound to the cookie authentication provider.
+   */
+  private function alterSessionBoundAuthProviders(ContainerBuilder $container): void {
+    if (!$container->has('session_configuration')) {
+      return;
+    }
+
+    $targets = [
+      'services_api_key_auth.authentication.api_key_auth' => SessionBoundApiKeyAuth::class,
+      'basic_auth.authentication.basic_auth' => SessionBoundChallengeAuthenticationProvider::class,
+    ];
+
+    foreach ($targets as $service_id => $wrapper_class) {
+      if (!$container->hasDefinition($service_id)) {
+        continue;
+      }
+
+      $original = $container->getDefinition($service_id);
+      if ($original->getClass() === $wrapper_class) {
+        continue;
+      }
+
+      $auth_tags = $original->getTag('authentication_provider');
+      if ($auth_tags === []) {
+        continue;
+      }
+
+      $inner_id = 'markaspot_nuxt.' . $service_id . '.inner';
+      $inner = clone $original;
+      $inner->clearTag('authentication_provider');
+      $inner->setPublic(FALSE);
+      $container->setDefinition($inner_id, $inner);
+
+      $wrapper = new Definition($wrapper_class, [
+        new Reference($inner_id),
+        new Reference('session_configuration'),
+      ]);
+      foreach ($auth_tags as $attributes) {
+        $wrapper->addTag('authentication_provider', $attributes);
+      }
+      foreach ($original->getTag('_provider') as $attributes) {
+        $wrapper->addTag('_provider', $attributes);
+      }
+      $wrapper->setPublic($original->isPublic());
+      $container->setDefinition($service_id, $wrapper);
     }
   }
 

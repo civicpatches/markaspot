@@ -541,10 +541,36 @@ final class StaffIntakeHttpKernelTest extends KernelTestBase {
     ])->save();
     $this->container->get('router.builder')->rebuild();
     $ticket = $this->ticket();
-    $response = $this->http('/georeport/v2/requests.json', [
+    // Mixed session cookie + api_key on an api_key_auth-only route stays bound
+    // to the cookie session and is rejected before the controller runs.
+    $mixedResponse = $this->http('/georeport/v2/requests.json', [
       'jurisdiction_id' => (int) $this->workspaceRoot->id(),
       'service_code' => (string) $term->id(),
     ], ['api_key' => 'georeport-test-key', 'X-Markaspot-Staff-Intake' => $ticket]);
+    $this->assertSame(403, $mixedResponse->getStatusCode(), $mixedResponse->getContent());
+    $this->assertStringContainsString(
+      'The used authentication method is not allowed on this route.',
+      $mixedResponse->getContent()
+    );
+
+    // A genuine stateless api_key GeoReport POST with a leaked intake header
+    // reaches the controller, still requires citizen consent, and never
+    // consumes the ticket.
+    $statelessRequest = Request::create('http://localhost/georeport/v2/requests.json', 'POST', content: json_encode([
+      'jurisdiction_id' => (int) $this->workspaceRoot->id(),
+      'service_code' => (string) $term->id(),
+    ], JSON_THROW_ON_ERROR));
+    $this->container->get('router.request_context')->fromRequest($statelessRequest);
+    $this->container->get('current_route_match')->resetRouteMatch();
+    $statelessRequest->setRequestFormat('json');
+    $statelessRequest->headers->add([
+      'Content-Type' => 'application/json',
+      'Accept' => 'application/json',
+      'api_key' => 'georeport-test-key',
+      'X-Markaspot-Staff-Intake' => $ticket,
+    ]);
+    $this->container->get('current_user')->setAccount(new AnonymousUserSession());
+    $response = $this->container->get('http_kernel')->handle($statelessRequest);
     $this->assertSame(422, $response->getStatusCode(), $response->getContent());
     $this->assertSame(201, $this->create($ticket)->getStatusCode(), 'GeoReport did not consume the ticket.');
   }
