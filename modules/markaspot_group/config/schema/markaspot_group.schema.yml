@@ -33,3 +33,7 @@ markaspot_group.mail:
         body:
           type: text
           label: 'Email body'
+
+entity_reference_selection.service_request_category:taxonomy_term:
+  type: entity_reference_selection.default
+  label: 'Service Request Category selection handler settings'

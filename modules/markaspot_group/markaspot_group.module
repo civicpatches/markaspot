@@ -32,6 +32,7 @@ use Drupal\Core\Entity\Sql\SqlEntityStorageInterface;
 use Drupal\Core\Entity\EntityStorageException;
 use Drupal\Core\Entity\EntityTypeInterface;
 use Drupal\Core\Field\BaseFieldDefinition;
+use Drupal\Core\Field\FieldConfigInterface;
 use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\Form\FormStateInterface;
@@ -825,6 +826,16 @@ function markaspot_group_entity_bundle_field_info_alter(array &$fields, EntityTy
     return;
   }
 
+  if (isset($fields['field_category'])
+    && $fields['field_category'] instanceof FieldConfigInterface
+    && $fields['field_category']->getSetting('target_type') === 'taxonomy_term'
+    && in_array($fields['field_category']->getSetting('handler'), ['default', 'default:taxonomy_term'], TRUE)) {
+    // Clone before changing the runtime handler so stored FieldConfig stays
+    // untouched across tenant config syncs.
+    $category = clone $fields['field_category'];
+    $category->setSetting('handler', 'service_request_category:taxonomy_term');
+    $fields['field_category'] = $category;
+  }
   if (isset($fields['field_assignee'])) {
     $fields['field_assignee']->addConstraint('ServiceRequestAssigneeMembership');
   }
@@ -8229,6 +8240,12 @@ function markaspot_group_query_taxonomy_term_access_alter(AlterableInterface $qu
  * link from appearing.
  */
 function markaspot_group_taxonomy_term_access(EntityInterface $entity, string $operation, AccountInterface $account): AccessResult {
+  // Yield to markaspot_tenant_admin when enabled (matches
+  // markaspot_group_query_taxonomy_term_access_alter above).
+  if (\Drupal::moduleHandler()->moduleExists('markaspot_tenant_admin')) {
+    return AccessResult::neutral();
+  }
+
   // Only handle the 'view' operation for managed vocabularies.
   if ($operation !== 'view') {
     return AccessResult::neutral();
@@ -8245,10 +8262,18 @@ function markaspot_group_taxonomy_term_access(EntityInterface $entity, string $o
   }
 
   // Grant view access to unpublished terms so the taxonomy overview and
-  // translation operations work correctly. Only grant access if the term
-  // belongs to the user's jurisdiction or is unassigned (shared).
+  // translation operations work correctly. Only grant access if the account
+  // holds at least one active tenant-admin jurisdiction membership and the
+  // term belongs to one of those jurisdictions or is unassigned (shared).
   if (!$entity->isPublished()) {
     $jur_ids = TenantAdminHelper::getUserJurisdictionIds($account);
+    if ($jur_ids === []) {
+      return AccessResult::neutral()
+        ->addCacheableDependency($entity)
+        ->cachePerPermissions()
+        ->addCacheContexts(['user', 'user.roles']);
+    }
+
     $term_jur = $entity->hasField('field_jurisdiction') && !$entity->get('field_jurisdiction')->isEmpty()
       ? (int) $entity->get('field_jurisdiction')->target_id
       : NULL;
@@ -8259,7 +8284,7 @@ function markaspot_group_taxonomy_term_access(EntityInterface $entity, string $o
       return AccessResult::allowed()
         ->addCacheableDependency($entity)
         ->cachePerPermissions()
-        ->addCacheContexts(['user.roles']);
+        ->addCacheContexts(['user', 'user.roles']);
     }
   }
 
