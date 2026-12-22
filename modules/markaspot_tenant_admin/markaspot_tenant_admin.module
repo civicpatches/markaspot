@@ -627,19 +627,21 @@ function markaspot_tenant_admin_taxonomy_term_access(EntityInterface $entity, st
     return AccessResult::neutral();
   }
 
-  // Grant view access to unpublished terms so the taxonomy overview and
-  // translation operations work correctly. Only grant access if the term
-  // belongs to the user's jurisdiction or is unassigned (shared).
+  // Grant view access to unpublished terms for elevated jurisdiction staff
+  // (matching ServiceRequestCategorySelection). Plain jur-member and
+  // organisation-derived jur-org_member memberships do not qualify. Only grant
+  // access if the term belongs to the staff member's jurisdiction hierarchy or
+  // is unassigned (shared).
   if (!$entity->isPublished()) {
     [$term_jur, $term_jurisdiction] = _markaspot_tenant_admin_get_term_jurisdiction($entity);
-    $member_jur_ids = TenantAdminHelper::getUserMemberJurisdictionIds($account);
+    $staff_jur_ids = TenantAdminHelper::getUserStaffJurisdictionIds($account);
     $grant = FALSE;
 
     if ($term_jur === NULL) {
-      $grant = $member_jur_ids !== [];
+      $grant = $staff_jur_ids !== [];
     }
-    elseif ($member_jur_ids !== []) {
-      $expanded_jur_ids = _markaspot_tenant_admin_expand_term_jurisdiction_ids($member_jur_ids);
+    elseif ($staff_jur_ids !== []) {
+      $expanded_jur_ids = _markaspot_tenant_admin_expand_term_jurisdiction_ids($staff_jur_ids);
       $grant = in_array($term_jur, $expanded_jur_ids, TRUE);
     }
 
@@ -649,11 +651,11 @@ function markaspot_tenant_admin_taxonomy_term_access(EntityInterface $entity, st
       ->cachePerPermissions()
       ->addCacheContexts(_markaspot_tenant_admin_taxonomy_membership_cache_contexts(
         $term_jurisdiction instanceof GroupInterface ? $term_jur : NULL,
-        $member_jur_ids
+        $staff_jur_ids
       ))
       ->addCacheTags(array_merge(
-        _markaspot_tenant_admin_taxonomy_membership_cache_tags($account, $term_jur, $member_jur_ids),
-        _markaspot_tenant_admin_taxonomy_jurisdiction_cache_tags($member_jur_ids, $term_jur),
+        _markaspot_tenant_admin_taxonomy_membership_cache_tags($account, $term_jur, $staff_jur_ids),
+        _markaspot_tenant_admin_taxonomy_jurisdiction_cache_tags($staff_jur_ids, $term_jur),
       ));
 
     if ($term_jurisdiction instanceof GroupInterface) {

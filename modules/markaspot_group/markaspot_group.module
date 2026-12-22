@@ -8165,41 +8165,31 @@ function markaspot_group_query_taxonomy_term_access_alter(AlterableInterface $qu
     return;
   }
 
-  // Only filter for tenant_admin users.
-  if (!in_array('tenant_admin', $current_user->getRoles(), TRUE)) {
+  $roles = $current_user->getRoles();
+  $is_tenant_admin = in_array('tenant_admin', $roles, TRUE);
+  $staff_jur_ids = TenantAdminHelper::getUserStaffJurisdictionIds($current_user);
+
+  if ($staff_jur_ids === []) {
+    if ($is_tenant_admin) {
+      // Keep fail-closed behavior for drifted tenant admins without elevated
+      // jurisdiction memberships.
+      $query->where('1 = 0');
+    }
     return;
   }
 
-  $jur_ids = TenantAdminHelper::getUserJurisdictionIds($current_user);
-  if (empty($jur_ids)) {
-    // Fallback for tenant_admin users whose Drupal role was assigned outside
-    // the jur-tenant_admin group role sync (e.g., manually or pre-2.x).
-    // In that case, show terms for any jur group they are a member of.
-    $user = User::load($current_user->id());
-    if ($user) {
-      foreach (GroupMembershipEntity::loadByUser($user) as $membership) {
-        if (_markaspot_group_is_jurisdiction_group($membership->getGroup())) {
-          $jur_ids[] = (int) $membership->getGroupId();
-        }
-      }
-    }
+  // Resolve each direct jurisdiction to include the full taxonomy tree (root +
+  // descendants) so child jurisdiction staff see inherited root terms.
+  $resolver = \Drupal::service('markaspot_group.hierarchy_resolver');
+  $all_jur_ids = [];
+  foreach ($staff_jur_ids as $jur_id) {
+    $all_jur_ids = array_merge($all_jur_ids, $resolver->getTermJurisdictionIds($jur_id));
   }
-  if (empty($jur_ids)) {
-    // No jurisdictions at all: add an impossible condition to show nothing.
+  $jur_ids = array_values(array_unique(array_map('intval', $all_jur_ids)));
+  if ($jur_ids === []) {
     $query->where('1 = 0');
     return;
   }
-
-  // Resolve each direct jurisdiction to include the full tree (root + all
-  // descendants). Child jurisdictions inherit their root parent's taxonomy
-  // terms, so a Queens Park Ward admin (id=10) also needs to see BCP
-  // Council's terms (id=8).
-  $resolver = \Drupal::service('markaspot_group.hierarchy_resolver');
-  $all_jur_ids = [];
-  foreach ($jur_ids as $jur_id) {
-    $all_jur_ids = array_merge($all_jur_ids, $resolver->getTermJurisdictionIds($jur_id));
-  }
-  $jur_ids = array_unique($all_jur_ids);
 
   // Find the base table alias dynamically. TermStorage::loadTree() uses 't',
   // but getNodeTerms() uses 'td' and Views may use other aliases.
@@ -8233,11 +8223,10 @@ function markaspot_group_query_taxonomy_term_access_alter(AlterableInterface $qu
 /**
  * Implements hook_taxonomy_term_access().
  *
- * Grants tenant admins view access to unpublished terms in managed
- * vocabularies (service_category, service_status). Without this, Drupal's
- * TermAccessControlHandler denies view access to unpublished terms for
- * non-admins, which blocks the content_translation "Translate" operation
- * link from appearing.
+ * Grants elevated jurisdiction staff view access to unpublished terms in
+ * managed vocabularies (service_category, service_status) when
+ * markaspot_tenant_admin is not enabled, matching ServiceRequestCategorySelection
+ * and markaspot_tenant_admin_taxonomy_term_access().
  */
 function markaspot_group_taxonomy_term_access(EntityInterface $entity, string $operation, AccountInterface $account): AccessResult {
   // Yield to markaspot_tenant_admin when enabled (matches
@@ -8256,36 +8245,76 @@ function markaspot_group_taxonomy_term_access(EntityInterface $entity, string $o
     return AccessResult::neutral();
   }
 
-  // Only apply to tenant_admin users.
-  if (!in_array('tenant_admin', $account->getRoles(), TRUE)) {
-    return AccessResult::neutral();
-  }
-
-  // Grant view access to unpublished terms so the taxonomy overview and
-  // translation operations work correctly. Only grant access if the account
-  // holds at least one active tenant-admin jurisdiction membership and the
-  // term belongs to one of those jurisdictions or is unassigned (shared).
+  // Grant view access to unpublished terms for elevated jurisdiction staff in
+  // their inherited taxonomy scope or for unassigned (shared) terms. Plain
+  // jur-member, org-derived jur-org_member, citizens, anonymous, and foreign
+  // jurisdiction staff remain neutral (denied by core TermAccessControlHandler).
   if (!$entity->isPublished()) {
-    $jur_ids = TenantAdminHelper::getUserJurisdictionIds($account);
-    if ($jur_ids === []) {
-      return AccessResult::neutral()
-        ->addCacheableDependency($entity)
-        ->cachePerPermissions()
-        ->addCacheContexts(['user', 'user.roles']);
+    $staff_jur_ids = TenantAdminHelper::getUserStaffJurisdictionIds($account);
+    $term_jur = NULL;
+    $term_jurisdiction = NULL;
+    if ($entity->hasField('field_jurisdiction') && !$entity->get('field_jurisdiction')->isEmpty()) {
+      $term_jur = (int) $entity->get('field_jurisdiction')->target_id;
+      $loaded_jur = $entity->get('field_jurisdiction')->entity;
+      if ($loaded_jur instanceof GroupInterface) {
+        $term_jurisdiction = $loaded_jur;
+      }
     }
 
-    $term_jur = $entity->hasField('field_jurisdiction') && !$entity->get('field_jurisdiction')->isEmpty()
-      ? (int) $entity->get('field_jurisdiction')->target_id
-      : NULL;
-
-    // Allow if term is unassigned (shared across jurisdictions) or belongs
-    // to one of the user's jurisdictions.
-    if ($term_jur === NULL || in_array($term_jur, $jur_ids, TRUE)) {
-      return AccessResult::allowed()
-        ->addCacheableDependency($entity)
-        ->cachePerPermissions()
-        ->addCacheContexts(['user', 'user.roles']);
+    $grant = FALSE;
+    if ($term_jur === NULL) {
+      $grant = $staff_jur_ids !== [];
     }
+    elseif ($staff_jur_ids !== []) {
+      $resolver = \Drupal::service('markaspot_group.hierarchy_resolver');
+      $expanded_jur_ids = [];
+      foreach ($staff_jur_ids as $jur_id) {
+        $expanded_jur_ids = array_merge($expanded_jur_ids, $resolver->getTermJurisdictionIds($jur_id));
+      }
+      $expanded_jur_ids = array_values(array_unique(array_map('intval', $expanded_jur_ids)));
+      $grant = in_array($term_jur, $expanded_jur_ids, TRUE);
+    }
+
+    $cache_contexts = ['user', 'user.roles', 'user.group_permissions'];
+    $context_jur_ids = $staff_jur_ids;
+    if ($term_jurisdiction instanceof GroupInterface && $term_jur !== NULL) {
+      $context_jur_ids[] = $term_jur;
+    }
+    foreach (array_unique(array_map('intval', $context_jur_ids)) as $jur_id) {
+      if ($jur_id > 0) {
+        $cache_contexts[] = 'user.is_group_member:' . $jur_id;
+      }
+    }
+
+    $cache_tags = [
+      'group_relationship_list:plugin:group_membership:entity:' . $account->id(),
+    ];
+    $tag_jur_ids = $staff_jur_ids;
+    if ($term_jur !== NULL) {
+      $tag_jur_ids[] = $term_jur;
+    }
+    if ($tag_jur_ids !== []) {
+      $cache_tags[] = 'group_list';
+    }
+    foreach (array_unique(array_map('intval', $tag_jur_ids)) as $jur_id) {
+      if ($jur_id > 0) {
+        $cache_tags[] = 'group:' . $jur_id;
+        $cache_tags[] = 'group_relationship_list:plugin:group_membership:group:' . $jur_id;
+      }
+    }
+
+    $result = $grant ? AccessResult::allowed() : AccessResult::neutral();
+    $result
+      ->addCacheableDependency($entity)
+      ->cachePerPermissions()
+      ->addCacheContexts(array_values(array_unique($cache_contexts)))
+      ->addCacheTags(array_values(array_unique($cache_tags)));
+
+    if ($term_jurisdiction instanceof GroupInterface) {
+      $result->addCacheableDependency($term_jurisdiction);
+    }
+
+    return $result;
   }
 
   return AccessResult::neutral();

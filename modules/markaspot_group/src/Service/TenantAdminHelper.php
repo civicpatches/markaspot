@@ -20,6 +20,21 @@ class TenantAdminHelper {
   const GROUP_ROLE_ID = 'jur-tenant_admin';
 
   /**
+   * Jurisdiction role suffixes identifying elevated jurisdiction staff.
+   *
+   * Matches WorkspaceVisibilityService::ELEVATED_JURISDICTION_ROLE_SUFFIXES
+   * and ServiceRequestCategorySelection so read access and category assignment
+   * share one authorization boundary (excluding plain jur-member and
+   * organisation-derived jur-org_member memberships).
+   */
+  public const STAFF_ROLE_SUFFIXES = [
+    'admin',
+    'editorial',
+    'moderator',
+    'tenant_admin',
+  ];
+
+  /**
    * Gets jurisdiction group IDs where the user has the tenant admin group role.
    *
    * No request cache: membership changes must apply immediately.
@@ -252,6 +267,73 @@ class TenantAdminHelper {
       }
     }
     return $changed;
+  }
+
+  /**
+   * Gets jurisdiction group role IDs identifying elevated jurisdiction staff.
+   *
+   * @return string[]
+   *   Unique group role IDs for configured and legacy jurisdiction bundles.
+   */
+  public static function getStaffJurisdictionRoleIds(): array {
+    $type = self::getJurisdictionGroupType();
+    $role_ids = [];
+    foreach (self::STAFF_ROLE_SUFFIXES as $suffix) {
+      $role_ids[] = $type . '-' . $suffix;
+      $role_ids[] = 'jur-' . $suffix;
+    }
+
+    return array_values(array_unique($role_ids));
+  }
+
+  /**
+   * Gets jurisdiction group IDs where the user holds an elevated staff role.
+   *
+   * No request cache: role downgrades and membership revocations must take
+   * effect immediately (matching getUserJurisdictionIds() and
+   * ServiceRequestCategorySelection::resolveStaffJurisdictionIds()).
+   *
+   * @param \Drupal\Core\Session\AccountInterface $account
+   *   The user account.
+   *
+   * @return int[]
+   *   Unique positive jurisdiction group entity IDs.
+   */
+  public static function getUserStaffJurisdictionIds(AccountInterface $account): array {
+    $uid = (int) $account->id();
+    if ($uid <= 0 || $account->isAnonymous()) {
+      return [];
+    }
+
+    $user = User::load($uid);
+    if (!$user) {
+      return [];
+    }
+
+    // Minimal installs or early kernel/install states without a group_membership
+    // plugin installed yet do not define group_roles on group_relationship.
+    if (\Drupal::hasService('entity_field.manager')) {
+      $definitions = \Drupal::service('entity_field.manager')
+        ->getFieldStorageDefinitions('group_relationship');
+      if (!isset($definitions['group_roles'])) {
+        return [];
+      }
+    }
+
+    $memberships = GroupMembership::loadByUser($user, self::getStaffJurisdictionRoleIds());
+
+    $jur_ids = [];
+    foreach ($memberships as $membership) {
+      assert($membership instanceof GroupRelationshipInterface);
+      if (self::isJurisdictionGroup($membership->getGroup())) {
+        $group_id = (int) $membership->getGroupId();
+        if ($group_id > 0) {
+          $jur_ids[] = $group_id;
+        }
+      }
+    }
+
+    return array_values(array_unique($jur_ids));
   }
 
   /**

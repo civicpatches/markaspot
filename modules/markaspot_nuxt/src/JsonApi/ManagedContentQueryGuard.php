@@ -57,28 +57,28 @@ final class ManagedContentQueryGuard extends TemporaryQueryGuard {
       $subset = new EntityCondition('type', 'boilerplate');
     }
     elseif ($entity_type->id() === 'taxonomy_term' && $modules->moduleExists('markaspot_group')) {
-      // Match markaspot_tenant_admin_taxonomy_term_access(): staff may view
-      // drafts in their inherited taxonomy catalog, plus shared terms.
+      // Match hook_taxonomy_term_access(): elevated jurisdiction staff may view
+      // unpublished terms in their inherited taxonomy catalog plus unassigned
+      // shared terms, whether or not markaspot_tenant_admin is enabled.
       $tenant_admin_enabled = $modules->moduleExists('markaspot_tenant_admin');
-      $member_ids = $tenant_admin_enabled
-        ? TenantAdminHelper::getUserMemberJurisdictionIds($account)
-        : (in_array('tenant_admin', $account->getRoles(), TRUE)
-          ? TenantAdminHelper::getUserJurisdictionIds($account) : []);
-      $jurisdiction_ids = $member_ids;
+      $staff_ids = TenantAdminHelper::getUserStaffJurisdictionIds($account);
+      $jurisdiction_ids = [];
       $vocabularies = ['service_status', 'service_category'];
       if ($tenant_admin_enabled) {
-        $jurisdiction_ids = [];
         $vocabularies[] = 'internal_status';
+      }
+      if ($staff_ids !== []) {
         $resolver = \Drupal::service('markaspot_group.hierarchy_resolver');
-        foreach ($member_ids as $id) {
+        foreach ($staff_ids as $id) {
           $jurisdiction_ids = array_merge($jurisdiction_ids, $resolver->getTermJurisdictionIds($id));
         }
+        $jurisdiction_ids = array_values(array_unique(array_map('intval', $jurisdiction_ids)));
       }
       if ($jurisdiction_ids !== []) {
         $subset = new EntityConditionGroup('AND', [
           new EntityCondition('vid', $vocabularies, 'IN'),
           new EntityConditionGroup('OR', [
-            new EntityCondition('field_jurisdiction.target_id', array_values(array_unique($jurisdiction_ids)), 'IN'),
+            new EntityCondition('field_jurisdiction.target_id', $jurisdiction_ids, 'IN'),
             new EntityCondition('field_jurisdiction.target_id', NULL, 'IS NULL'),
           ]),
         ]);

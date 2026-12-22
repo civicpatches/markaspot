@@ -109,9 +109,17 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
    * @param int $uid
    *   The user ID.
    * @param int[] $groupIds
-   *   The jurisdiction group IDs the user belongs to. Empty = no memberships.
+   *   The jurisdiction group IDs returned for all membership lookups (or for
+   *   unscoped lookups when $staffGroupIds is supplied).
+   * @param int[]|null $staffGroupIds
+   *   Optional distinct jurisdiction IDs returned for role-filtered lookups.
    */
-  protected function setUpMembershipMocks(ContainerBuilder $container, int $uid, array $groupIds): void {
+  protected function setUpMembershipMocks(
+    ContainerBuilder $container,
+    int $uid,
+    array $groupIds,
+    ?array $staffGroupIds = NULL,
+  ): void {
     // Mock User::load() chain via entity_type.manager.
     $userEntity = $this->createMock(UserInterface::class);
     $userEntity->method('id')->willReturn($uid);
@@ -120,11 +128,12 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
     $userStorage->method('load')->with($uid)->willReturn($userEntity);
 
     // Build mock group relationships for GroupMembership::loadByUser().
+    $allGroupIds = array_values(array_unique(array_merge($groupIds, $staffGroupIds ?? [])));
     $relationships = [];
-    $relIds = [];
-    foreach ($groupIds as $i => $groupId) {
+    $relIdByGroup = [];
+    foreach ($allGroupIds as $i => $groupId) {
       $relId = 100 + $i;
-      $relIds[] = $relId;
+      $relIdByGroup[$groupId] = $relId;
 
       $group = $this->createMock(GroupInterface::class);
       $group->method('id')->willReturn($groupId);
@@ -138,7 +147,13 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
     }
 
     $groupRelStorage = $this->createMock(EntityStorageInterface::class);
-    $groupRelStorage->method('loadMultiple')->willReturn($relationships);
+    $groupRelStorage->method('loadMultiple')
+      ->willReturnCallback(static function (?array $ids = NULL) use ($relationships): array {
+        if ($ids === NULL) {
+          return $relationships;
+        }
+        return array_intersect_key($relationships, array_flip($ids));
+      });
 
     $entityTypeManager = $this->createMock(EntityTypeManagerInterface::class);
     $entityTypeManager->method('getStorage')->willReturnCallback(
@@ -160,12 +175,17 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
       });
     $container->set('entity_type.repository', $entityTypeRepository);
 
-    // Mock the group membership cache. A cache hit bypasses the complex
-    // entity query inside GroupMembershipTrait::loadByUser() and goes
-    // directly to loadMultiple() with the cached relationship IDs.
-    $cacheData = (object) ['data' => $relIds];
+    // Mock the group membership cache. Unscoped loadByUser($user) uses
+    // 'any-roles' in the cache ID; role-filtered calls include the role IDs.
+    $anyRelIds = array_values(array_map(static fn(int $gid): int => $relIdByGroup[$gid], $groupIds));
+    $staffSource = $staffGroupIds ?? $groupIds;
+    $staffRelIds = array_values(array_map(static fn(int $gid): int => $relIdByGroup[$gid], $staffSource));
     $cache = $this->createMock(CacheBackendInterface::class);
-    $cache->method('get')->willReturn($cacheData);
+    $cache->method('get')->willReturnCallback(
+      static fn(string $cid): object => (object) [
+        'data' => str_contains($cid, 'any-roles') ? $anyRelIds : $staffRelIds,
+      ]
+    );
     $container->set('cache.group_memberships_chained', $cache);
   }
 
@@ -548,15 +568,16 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
   }
 
   /**
-   * Jurisdiction membership alone is enough for read visibility.
+   * Plain jurisdiction membership without an elevated staff role stays neutral.
    */
-  public function testJurisdictionMembershipAloneCanViewOwnUnpublishedTerm(): void {
+  public function testPlainJurisdictionMembershipCannotViewUnpublishedTerm(): void {
     $account = $this->createMock(AccountInterface::class);
     $account->method('id')->willReturn(5);
     $account->method('getRoles')->willReturn(['authenticated']);
 
     $container = $this->setUpContainer($account);
-    $this->setUpMembershipMocks($container, 5, [42]);
+    // User is a plain jur-member of group 42, but holds no staff group role.
+    $this->setUpMembershipMocks($container, 5, [42], []);
     $this->setUpHierarchyResolver($container, [42 => [42]]);
     \Drupal::setContainer($container);
 
@@ -566,7 +587,10 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
       $account
     );
 
-    $this->assertTrue($result->isAllowed(), 'Any jurisdiction group membership grants read visibility.');
+    $this->assertTrue(
+      $result->isNeutral(),
+      'Plain jur-member without an elevated staff role must not gain unpublished term view access.',
+    );
   }
 
   /**
@@ -795,13 +819,20 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
    * Filtered drafts follow the same inherited scope as direct entity access.
    */
   #[\PHPUnit\Framework\Attributes\DataProvider('draftFilterScopes')]
-  public function testFilteredDraftSubsetMatchesInheritedTaxonomyScope(bool $tenant_admin_enabled, array $member_ids, array $expected_ids, bool $veto): void {
+  public function testFilteredDraftSubsetMatchesInheritedTaxonomyScope(
+    bool $tenant_admin_enabled,
+    array $member_ids,
+    array $staff_ids,
+    array $expected_ids,
+    bool $veto,
+    array $drupal_roles = ['authenticated', 'moderator'],
+  ): void {
     $account = $this->createMock(AccountInterface::class);
     $account->method('id')->willReturn(5);
     $account->method('isAuthenticated')->willReturn(TRUE);
-    $account->method('getRoles')->willReturn(['authenticated', 'tenant_admin']);
+    $account->method('getRoles')->willReturn($drupal_roles);
     $container = $this->setUpContainer($account);
-    $this->setUpMembershipMocks($container, 5, $member_ids);
+    $this->setUpMembershipMocks($container, 5, $member_ids, $staff_ids);
     $this->setUpHierarchyResolver($container, [10 => [8, 9, 10]]);
     $handler = $this->createMock(ModuleHandlerInterface::class);
     $handler->method('moduleExists')->willReturnCallback(static fn($module) => $module === 'markaspot_group' || ($tenant_admin_enabled && $module === 'markaspot_tenant_admin'));
@@ -842,14 +873,40 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
   }
 
   /**
-   * Provides the two existing taxonomy policies and their denial boundaries.
+   * Provides unified staff taxonomy policies and denial boundaries.
    */
   public static function draftFilterScopes(): array {
     return [
-      'inherited taxonomy' => [TRUE, [10], [8, 9, 10], FALSE],
-      'group-only direct taxonomy' => [FALSE, [10], [10], FALSE],
-      'no membership' => [TRUE, [], [], FALSE],
-      'explicit veto' => [TRUE, [10], [8, 9, 10], TRUE],
+      'tenant_admin module on, moderator staff' => [
+        TRUE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'moderator'],
+      ],
+      'tenant_admin module on, editorial staff' => [
+        TRUE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'editorial_board'],
+      ],
+      'tenant_admin module on, tenant_admin staff' => [
+        TRUE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'tenant_admin'],
+      ],
+      'group-only mode, moderator staff' => [
+        FALSE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'moderator'],
+      ],
+      'group-only mode, editorial staff' => [
+        FALSE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'editorial_board'],
+      ],
+      'group-only mode, tenant_admin staff' => [
+        FALSE, [10], [10], [8, 9, 10], FALSE, ['authenticated', 'tenant_admin'],
+      ],
+      'plain jur-member excluded with tenant_admin on' => [
+        TRUE, [10], [], [], FALSE, ['authenticated'],
+      ],
+      'plain jur-member excluded in group-only mode' => [
+        FALSE, [10], [], [], FALSE, ['authenticated'],
+      ],
+      'no membership' => [
+        TRUE, [], [], [], FALSE, ['authenticated', 'moderator'],
+      ],
+      'explicit veto' => [
+        TRUE, [10], [10], [8, 9, 10], TRUE, ['authenticated', 'moderator'],
+      ],
     ];
   }
 

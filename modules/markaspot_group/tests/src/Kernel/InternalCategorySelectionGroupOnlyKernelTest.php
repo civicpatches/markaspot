@@ -353,9 +353,18 @@ final class InternalCategorySelectionGroupOnlyKernelTest extends KernelTestBase 
         $drupalRole . ' must reject foreign internal category on edit.',
       );
 
-      if ($drupalRole === 'tenant_admin') {
-        $this->assertTrue($this->globalInternal->access('view', $user));
-      }
+      $this->assertTrue(
+        $this->internalA->access('view', $user),
+        $drupalRole . ' should view own unpublished internal category without markaspot_tenant_admin.',
+      );
+      $this->assertTrue(
+        $this->globalInternal->access('view', $user),
+        $drupalRole . ' should view shared unpublished internal category without markaspot_tenant_admin.',
+      );
+      $this->assertFalse(
+        $this->internalB->access('view', $user),
+        $drupalRole . ' must not view foreign unpublished internal category.',
+      );
     }
 
     // Plain jur-member stays rejected without elevated group role.
@@ -366,6 +375,8 @@ final class InternalCategorySelectionGroupOnlyKernelTest extends KernelTestBase 
     $plainMember->save();
     $this->jurA->addMember($plainMember, ['group_roles' => ['jur-member']]);
     $this->switchUser($plainMember);
+    $this->assertFalse($this->internalA->access('view', $plainMember));
+    $this->assertFalse($this->globalInternal->access('view', $plainMember));
     $plainNode = Node::create([
       'type' => 'service_request',
       'title' => 'Plain member internal',

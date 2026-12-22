@@ -472,6 +472,19 @@ markaspot_nuxt.dashboard_alerts_set_state:
   options:
     _format: 'json'
 
+markaspot_nuxt.dashboard_category_scope:
+  path: '/api/dashboard/category-scope/{jurisdiction_id}'
+  defaults:
+    _controller: '\Drupal\markaspot_nuxt\Controller\DashboardCategoryScopeController::getScope'
+    _title: 'Dashboard Category Scope'
+  methods: [GET]
+  requirements:
+    _custom_access: '\Drupal\markaspot_nuxt\Controller\DashboardCategoryScopeController::accessCheck'
+    jurisdiction_id: '^[a-z0-9_-]{1,64}$'
+  options:
+    _auth: ['cookie']
+    _format: 'json'
+
 markaspot_nuxt.content_translation_create:
   path: '/api/content-translation/{entity_type}/{uuid}/{langcode}'
   defaults:
