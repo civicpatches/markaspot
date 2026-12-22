@@ -134,13 +134,13 @@ class GeoreportStatsControllerTest extends UnitTestCase {
       ->willReturn($draft_translation);
     $term->expects($this->once())
       ->method('label')
-      ->willReturn('Strassenschaden');
+      ->willReturn('Road Damage [de]');
 
     $controller = $this->createControllerWithTerm($term);
 
     $this->assertSame(
-      'Strassenschaden',
-      $controller->getTranslatedTermLabelForTest(10, 'Strassenschaden', 'en')
+      'Road Damage [de]',
+      $controller->getTranslatedTermLabelForTest(10, 'Road Damage [de]', 'en')
     );
   }
 

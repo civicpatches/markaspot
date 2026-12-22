@@ -513,23 +513,21 @@ class GeoreportStatsController extends ControllerBase {
 
     $form_only_sql = $this->getFormOnlySqlRestriction($uses_api_key);
 
-    // Build the query based on filter type.
+    // Build the query based on filter type. Aggregate strictly on default-lang
+    // term rows without joining translatable presentation fields so translated
+    // color/icon values never multiply counts or leak unpublished drafts.
     if ($use_group_filter && !empty($node_ids)) {
       $placeholders = implode(',', array_fill(0, count($node_ids), '?'));
       $query = $this->database->query("
         SELECT
           t.tid,
           t.name AS category,
-          COUNT(DISTINCT n.nid) AS count,
-          h.field_category_hex_color AS color,
-          i.field_category_icon_value AS icon
+          COUNT(DISTINCT n.nid) AS count
         FROM {taxonomy_term_field_data} t
-        LEFT JOIN {taxonomy_term__field_category_hex} h ON t.tid = h.entity_id AND h.deleted = 0
-        LEFT JOIN {taxonomy_term__field_category_icon} i ON t.tid = i.entity_id AND i.deleted = 0
         INNER JOIN {node__field_category} fc ON t.tid = fc.field_category_target_id AND fc.deleted = 0
         INNER JOIN {node_field_data} n ON fc.entity_id = n.nid AND n.type = 'service_request' AND n.nid IN ($placeholders) $form_only_sql
         WHERE t.vid = 'service_category' AND t.default_langcode = 1
-        GROUP BY t.tid, t.name, h.field_category_hex_color, i.field_category_icon_value
+        GROUP BY t.tid, t.name
         ORDER BY count DESC
         LIMIT $limit
       ", $node_ids);
@@ -552,16 +550,12 @@ class GeoreportStatsController extends ControllerBase {
           SELECT
             t.tid,
             t.name AS category,
-            COUNT(DISTINCT n.nid) AS count,
-            h.field_category_hex_color AS color,
-            i.field_category_icon_value AS icon
+            COUNT(DISTINCT n.nid) AS count
           FROM {taxonomy_term_field_data} t
-          LEFT JOIN {taxonomy_term__field_category_hex} h ON t.tid = h.entity_id AND h.deleted = 0
-          LEFT JOIN {taxonomy_term__field_category_icon} i ON t.tid = i.entity_id AND i.deleted = 0
           INNER JOIN {node__field_category} fc ON t.tid = fc.field_category_target_id AND fc.deleted = 0
           INNER JOIN {node_field_data} n ON fc.entity_id = n.nid AND n.type = 'service_request' AND n.nid IN ($placeholders) $form_only_sql
           WHERE t.vid = 'service_category' AND t.default_langcode = 1
-          GROUP BY t.tid, t.name, h.field_category_hex_color, i.field_category_icon_value
+          GROUP BY t.tid, t.name
           ORDER BY count DESC
           LIMIT $limit
         ", $jur_node_ids);
@@ -581,34 +575,40 @@ class GeoreportStatsController extends ControllerBase {
         SELECT
           t.tid,
           t.name AS category,
-          COUNT(DISTINCT n.nid) AS count,
-          h.field_category_hex_color AS color,
-          i.field_category_icon_value AS icon
+          COUNT(DISTINCT n.nid) AS count
         FROM {taxonomy_term_field_data} t
-        LEFT JOIN {taxonomy_term__field_category_hex} h ON t.tid = h.entity_id AND h.deleted = 0
-        LEFT JOIN {taxonomy_term__field_category_icon} i ON t.tid = i.entity_id AND i.deleted = 0
         INNER JOIN {node__field_category} fc ON t.tid = fc.field_category_target_id AND fc.deleted = 0
         INNER JOIN {node_field_data} n ON fc.entity_id = n.nid AND n.type = 'service_request' $form_only_sql
         WHERE t.vid = 'service_category' AND t.default_langcode = 1
-        GROUP BY t.tid, t.name, h.field_category_hex_color, i.field_category_icon_value
+        GROUP BY t.tid, t.name
         ORDER BY count DESC
         LIMIT $limit
       ");
     }
 
     $results = $query->fetchAll();
+    $tids = array_values(array_unique(array_map(
+      static fn(object $row): int => (int) $row->tid,
+      $results,
+    )));
+    if ($tids !== []) {
+      $this->entityTypeManager()->getStorage('taxonomy_term')->loadMultiple($tids);
+    }
+
     $output = [];
     $total = 0;
 
     foreach ($results as $row) {
+      $tid = (int) $row->tid;
       $count = (int) $row->count;
       $total += $count;
+      $presentation = $this->getTranslatedCategoryPresentation($tid, (string) $row->category, $langcode);
       $output[] = [
-        'tid' => (int) $row->tid,
-        'category' => $this->getTranslatedTermLabel((int) $row->tid, (string) $row->category, $langcode),
+        'tid' => $tid,
+        'category' => $presentation['category'],
         'count' => $count,
-        'color' => $row->color,
-        'icon' => $row->icon,
+        'color' => $presentation['color'],
+        'icon' => $presentation['icon'],
       ];
     }
 
@@ -621,6 +621,58 @@ class GeoreportStatsController extends ControllerBase {
     $this->applyStatsCachePolicy($response, $uses_api_key);
 
     return $response;
+  }
+
+  /**
+   * Resolves a taxonomy term's public-safe translation for the requested language.
+   *
+   * Uses the requested translation only when published; otherwise falls back to
+   * the default (original) translation so unpublished translation drafts never
+   * leak into public stats output.
+   */
+  protected function resolvePublicTermTranslation(TermInterface $term, string $langcode): TermInterface {
+    $default = $term->getUntranslated();
+    if ($term->hasTranslation($langcode)) {
+      $translation = $term->getTranslation($langcode);
+      if ($translation->isPublished()) {
+        return $translation;
+      }
+    }
+    return $default;
+  }
+
+  /**
+   * Resolves public-safe category presentation fields from one resolved term.
+   *
+   * @return array{category: string, color: string|null, icon: string|null}
+   *   Category label, hex color, and icon resolved consistently.
+   */
+  protected function getTranslatedCategoryPresentation(int $tid, string $fallback, string $langcode): array {
+    $term = $this->entityTypeManager()
+      ->getStorage('taxonomy_term')
+      ->load($tid);
+    if (!$term instanceof TermInterface) {
+      return [
+        'category' => $fallback,
+        'color' => NULL,
+        'icon' => NULL,
+      ];
+    }
+
+    $resolved = $this->resolvePublicTermTranslation($term, $langcode);
+    $label = trim((string) $resolved->label());
+    $color = ($resolved->hasField('field_category_hex') && !$resolved->get('field_category_hex')->isEmpty())
+      ? $resolved->get('field_category_hex')->color
+      : NULL;
+    $icon = ($resolved->hasField('field_category_icon') && !$resolved->get('field_category_icon')->isEmpty())
+      ? $resolved->get('field_category_icon')->value
+      : NULL;
+
+    return [
+      'category' => $label !== '' ? $label : $fallback,
+      'color' => is_string($color) && $color !== '' ? $color : NULL,
+      'icon' => is_string($icon) && $icon !== '' ? $icon : NULL,
+    ];
   }
 
   /**
@@ -637,14 +689,7 @@ class GeoreportStatsController extends ControllerBase {
       return $fallback;
     }
 
-    $resolved = $term->getUntranslated();
-    if ($term->hasTranslation($langcode)) {
-      $translation = $term->getTranslation($langcode);
-      if ($translation->isPublished()) {
-        $resolved = $translation;
-      }
-    }
-
+    $resolved = $this->resolvePublicTermTranslation($term, $langcode);
     $label = trim((string) $resolved->label());
     return $label !== '' ? $label : $fallback;
   }

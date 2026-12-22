@@ -5447,14 +5447,14 @@ class GeoreportProcessorServiceTest extends UnitTestCase {
    * @covers ::mapTaxonomyToService
    */
   public function testGetTaxonomyTreeExcludesDefaultUnpublishedAndTranslationDrafts(): void {
-    $publishedDefault = $this->buildCategoryTermMock(10, 'CAT-PUB', 'Strassenschaden DE', TRUE, 'Public DE desc', 'de-kw');
-    $draftEn = $this->buildCategoryTermMock(10, 'CAT-PUB', 'Secret Draft EN', FALSE, 'Draft EN desc', 'draft-kw');
+    $publishedDefault = $this->buildCategoryTermMock(10, 'CAT-PUB', 'Road Damage [de]', TRUE, 'Public description [de]', 'de-kw');
+    $draftEn = $this->buildCategoryTermMock(10, 'CAT-PUB', 'Secret Draft [en]', FALSE, 'Draft description [en]', 'draft-kw');
     $publishedDefault->method('getUntranslated')->willReturn($publishedDefault);
     $publishedDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
     $publishedDefault->method('getTranslation')->with('en')->willReturn($draftEn);
 
-    $unpublishedDefault = $this->buildCategoryTermMock(11, 'CAT-DE-DRAFT', 'Entwurf DE', FALSE, 'DE draft', '');
-    $publishedEn = $this->buildCategoryTermMock(11, 'CAT-DE-DRAFT', 'Published EN', TRUE, 'EN pub', '');
+    $unpublishedDefault = $this->buildCategoryTermMock(11, 'CAT-DE-DRAFT', 'Draft Category [de]', FALSE, 'Draft [de]', '');
+    $publishedEn = $this->buildCategoryTermMock(11, 'CAT-DE-DRAFT', 'Published [en]', TRUE, 'Published [en]', '');
     $unpublishedDefault->method('getUntranslated')->willReturn($unpublishedDefault);
     $unpublishedDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
     $unpublishedDefault->method('getTranslation')->with('en')->willReturn($publishedEn);
@@ -5472,8 +5472,8 @@ class GeoreportProcessorServiceTest extends UnitTestCase {
     $services = $this->processor->getTaxonomyTree('service_category', 'en');
     $this->assertCount(1, $services);
     $this->assertSame('CAT-PUB', $services[0]['service_code']);
-    $this->assertSame('Strassenschaden DE', $services[0]['service_name']);
-    $this->assertSame('Public DE desc', $services[0]['description']);
+    $this->assertSame('Road Damage [de]', $services[0]['service_name']);
+    $this->assertSame('Public description [de]', $services[0]['description']);
     $this->assertSame('de-kw', $services[0]['keywords']);
   }
 
@@ -5485,15 +5485,15 @@ class GeoreportProcessorServiceTest extends UnitTestCase {
    */
   public function testGetPublicCategoryTermFieldFallsBackToDefaultTranslation(): void {
     // 1. All translations disabled -> explicit default DE fallback (not EN).
-    $disabledDefault = $this->buildCategoryTermMock(20, 'CAT-OFF', 'Winterdienst DE', FALSE, '', '');
-    $disabledEn = $this->buildCategoryTermMock(20, 'CAT-OFF', 'Disabled EN Draft', FALSE, '', '');
+    $disabledDefault = $this->buildCategoryTermMock(20, 'CAT-OFF', 'Winter Service [de]', FALSE, '', '');
+    $disabledEn = $this->buildCategoryTermMock(20, 'CAT-OFF', 'Disabled Draft [en]', FALSE, '', '');
     $disabledDefault->method('getUntranslated')->willReturn($disabledDefault);
     $disabledDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
     $disabledDefault->method('getTranslation')->with('en')->willReturn($disabledEn);
 
     // 2. DE published, EN published -> returns EN.
-    $pubDefault = $this->buildCategoryTermMock(21, 'CAT-ON', 'Beleuchtung DE', TRUE, '', '');
-    $pubEn = $this->buildCategoryTermMock(21, 'CAT-ON', 'Streetlight EN', TRUE, '', '');
+    $pubDefault = $this->buildCategoryTermMock(21, 'CAT-ON', 'Streetlight [de]', TRUE, '', '');
+    $pubEn = $this->buildCategoryTermMock(21, 'CAT-ON', 'Streetlight [en]', TRUE, '', '');
     $pubDefault->method('getUntranslated')->willReturn($pubDefault);
     $pubDefault->method('hasTranslation')->willReturnCallback(static fn(string $lang): bool => $lang === 'en');
     $pubDefault->method('getTranslation')->with('en')->willReturn($pubEn);
@@ -5506,11 +5506,11 @@ class GeoreportProcessorServiceTest extends UnitTestCase {
       });
 
     $this->assertSame(
-      'Winterdienst DE',
+      'Winter Service [de]',
       $this->invokeMethod($this->processor, 'getPublicCategoryTermField', [20, 'name', 'en']),
     );
     $this->assertSame(
-      'Streetlight EN',
+      'Streetlight [en]',
       $this->invokeMethod($this->processor, 'getPublicCategoryTermField', [21, 'name', 'en']),
     );
   }

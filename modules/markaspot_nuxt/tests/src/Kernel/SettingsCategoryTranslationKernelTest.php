@@ -105,17 +105,17 @@ final class SettingsCategoryTranslationKernelTest extends KernelTestBase {
     // 1. Published parent (DE pub, EN pub) + published child (DE pub, EN pub).
     $pubParent = $this->createCategory(
       code: 'P-PUB',
-      deName: 'Eltern Oeffentlich DE',
+      deName: 'Public Parent [de]',
       deStatus: 1,
-      enName: 'Public Parent EN',
+      enName: 'Public Parent [en]',
       enStatus: 1,
       weight: 1,
     );
     $childUnderPubParent = $this->createCategory(
       code: 'C-PUB',
-      deName: 'Kind Oeffentlich DE',
+      deName: 'Public Child [de]',
       deStatus: 1,
-      enName: 'Public Child EN',
+      enName: 'Public Child [en]',
       enStatus: 1,
       parentTid: (int) $pubParent->id(),
       weight: 2,
@@ -125,17 +125,17 @@ final class SettingsCategoryTranslationKernelTest extends KernelTestBase {
     // EN draft (DE pub, EN 0) -> both fall back to DE.
     $draftTransParent = $this->createCategory(
       code: 'P-EN-DRAFT',
-      deName: 'Eltern DE',
+      deName: 'Fallback Parent [de]',
       deStatus: 1,
-      enName: 'Secret Parent Draft EN',
+      enName: 'Secret Parent Draft [en]',
       enStatus: 0,
       weight: 3,
     );
     $childUnderDraftTransParent = $this->createCategory(
       code: 'C-EN-DRAFT',
-      deName: 'Kind DE',
+      deName: 'Fallback Child [de]',
       deStatus: 1,
-      enName: 'Secret Child Draft EN',
+      enName: 'Secret Child Draft [en]',
       enStatus: 0,
       parentTid: (int) $draftTransParent->id(),
       weight: 4,
@@ -146,17 +146,17 @@ final class SettingsCategoryTranslationKernelTest extends KernelTestBase {
     // or parent_tid so unpublished parent never leaks.
     $unpubDePubEnParent = $this->createCategory(
       code: 'P-DE-DRAFT',
-      deName: 'Verborgener Eltern DE',
+      deName: 'Hidden Parent [de]',
       deStatus: 0,
-      enName: 'Leaked Parent EN',
+      enName: 'Leaked Parent [en]',
       enStatus: 1,
       weight: 5,
     );
     $childUnderUnpubDeParent = $this->createCategory(
       code: 'C-UNDER-DE-DRAFT',
-      deName: 'Sichtbares Kind 1 DE',
+      deName: 'Visible Child One [de]',
       deStatus: 1,
-      enName: 'Visible Child One EN',
+      enName: 'Visible Child One [en]',
       enStatus: 1,
       parentTid: (int) $unpubDePubEnParent->id(),
       weight: 6,
@@ -166,17 +166,17 @@ final class SettingsCategoryTranslationKernelTest extends KernelTestBase {
     // published child preserved WITHOUT parent_name or parent_tid.
     $fullyUnpubParent = $this->createCategory(
       code: 'P-DISABLED',
-      deName: 'Deaktivierter Eltern DE',
+      deName: 'Disabled Parent [de]',
       deStatus: 0,
-      enName: 'Disabled Parent EN',
+      enName: 'Disabled Parent [en]',
       enStatus: 0,
       weight: 7,
     );
     $childUnderFullyUnpubParent = $this->createCategory(
       code: 'C-UNDER-DISABLED',
-      deName: 'Sichtbares Kind 2 DE',
+      deName: 'Visible Child Two [de]',
       deStatus: 1,
-      enName: 'Visible Child Two EN',
+      enName: 'Visible Child Two [en]',
       enStatus: 1,
       parentTid: (int) $fullyUnpubParent->id(),
       weight: 8,
@@ -185,9 +185,9 @@ final class SettingsCategoryTranslationKernelTest extends KernelTestBase {
     // 5. Standalone category with DE unpublished, EN published -> excluded.
     $this->createCategory(
       code: 'CAT-DE-DRAFT-ONLY',
-      deName: 'Interner Entwurf DE',
+      deName: 'Internal Draft [de]',
       deStatus: 0,
-      enName: 'Published Only EN',
+      enName: 'Published Only [en]',
       enStatus: 1,
       weight: 9,
     );
@@ -206,36 +206,36 @@ final class SettingsCategoryTranslationKernelTest extends KernelTestBase {
     );
 
     // Published parent + child use EN.
-    $this->assertSame('Public Parent EN', $byCode['P-PUB']['service_name']);
-    $this->assertSame('Public Child EN', $byCode['C-PUB']['service_name']);
+    $this->assertSame('Public Parent [en]', $byCode['P-PUB']['service_name']);
+    $this->assertSame('Public Child [en]', $byCode['C-PUB']['service_name']);
     $this->assertSame((int) $pubParent->id(), $byCode['C-PUB']['parent_tid']);
-    $this->assertSame('Public Parent EN', $byCode['C-PUB']['parent_name']);
+    $this->assertSame('Public Parent [en]', $byCode['C-PUB']['parent_name']);
 
     // EN drafts on both parent and child fall back to published DE.
-    $this->assertSame('Eltern DE', $byCode['P-EN-DRAFT']['service_name']);
-    $this->assertSame('Kind DE', $byCode['C-EN-DRAFT']['service_name']);
+    $this->assertSame('Fallback Parent [de]', $byCode['P-EN-DRAFT']['service_name']);
+    $this->assertSame('Fallback Child [de]', $byCode['C-EN-DRAFT']['service_name']);
     $this->assertSame((int) $draftTransParent->id(), $byCode['C-EN-DRAFT']['parent_tid']);
-    $this->assertSame('Eltern DE', $byCode['C-EN-DRAFT']['parent_name']);
+    $this->assertSame('Fallback Parent [de]', $byCode['C-EN-DRAFT']['parent_name']);
 
     // Published children under unpublished parents remain present without
     // exposing parent_tid or parent_name.
-    $this->assertSame('Visible Child One EN', $byCode['C-UNDER-DE-DRAFT']['service_name']);
+    $this->assertSame('Visible Child One [en]', $byCode['C-UNDER-DE-DRAFT']['service_name']);
     $this->assertArrayNotHasKey('parent_tid', $byCode['C-UNDER-DE-DRAFT']);
     $this->assertArrayNotHasKey('parent_name', $byCode['C-UNDER-DE-DRAFT']);
 
-    $this->assertSame('Visible Child Two EN', $byCode['C-UNDER-DISABLED']['service_name']);
+    $this->assertSame('Visible Child Two [en]', $byCode['C-UNDER-DISABLED']['service_name']);
     $this->assertArrayNotHasKey('parent_tid', $byCode['C-UNDER-DISABLED']);
     $this->assertArrayNotHasKey('parent_name', $byCode['C-UNDER-DISABLED']);
 
     $encoded = json_encode($servicesEn, JSON_THROW_ON_ERROR);
-    $this->assertStringNotContainsString('Secret Parent Draft EN', $encoded);
-    $this->assertStringNotContainsString('Secret Child Draft EN', $encoded);
-    $this->assertStringNotContainsString('Verborgener Eltern DE', $encoded);
-    $this->assertStringNotContainsString('Leaked Parent EN', $encoded);
-    $this->assertStringNotContainsString('Deaktivierter Eltern DE', $encoded);
-    $this->assertStringNotContainsString('Disabled Parent EN', $encoded);
-    $this->assertStringNotContainsString('Interner Entwurf DE', $encoded);
-    $this->assertStringNotContainsString('Published Only EN', $encoded);
+    $this->assertStringNotContainsString('Secret Parent Draft [en]', $encoded);
+    $this->assertStringNotContainsString('Secret Child Draft [en]', $encoded);
+    $this->assertStringNotContainsString('Hidden Parent [de]', $encoded);
+    $this->assertStringNotContainsString('Leaked Parent [en]', $encoded);
+    $this->assertStringNotContainsString('Disabled Parent [de]', $encoded);
+    $this->assertStringNotContainsString('Disabled Parent [en]', $encoded);
+    $this->assertStringNotContainsString('Internal Draft [de]', $encoded);
+    $this->assertStringNotContainsString('Published Only [en]', $encoded);
 
     // Child jurisdiction with explicit allow-list keeps allowed published
     // children + published parents while still omitting unpublished parents.

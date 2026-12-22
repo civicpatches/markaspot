@@ -8,6 +8,8 @@ use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\KernelTests\KernelTestBase;
 use Drupal\language\Entity\ConfigurableLanguage;
+use Drupal\markaspot_group\Service\FormOnlyReportQueryScope;
+use Drupal\markaspot_open311\Controller\GeoreportStatsController;
 use Drupal\markaspot_open311\Service\GeoreportProcessorService;
 use Drupal\markaspot_open311\Service\StatusClassifier;
 use Drupal\node\Entity\Node;
@@ -18,6 +20,8 @@ use Drupal\user\Entity\User;
 use Drupal\user\RoleInterface;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\RequestStack;
 
 /**
  * Tests multilingual unpublished translation handling in GeoReport responses.
@@ -86,41 +90,41 @@ final class CategoryTranslationVisibilityKernelTest extends KernelTestBase {
     // 1. DE published, EN published -> EN everywhere for ?lang=en.
     $bothPublished = $this->createMultilingualCategory(
       code: 'CAT-BOTH-PUB',
-      deName: 'Beleuchtung DE',
+      deName: 'Streetlight [de]',
       deStatus: 1,
       deIcon: 'i-lucide-sun',
       deColor: '#111111',
-      enName: 'Streetlight EN',
+      enName: 'Streetlight [en]',
       enStatus: 1,
       enIcon: 'i-lucide-lamp',
       enColor: '#222222',
-      deDesc: 'Beschreibung DE',
-      enDesc: 'Description EN',
-      deKeywords: 'licht',
-      enKeywords: 'light',
+      deDesc: 'Public description [de]',
+      enDesc: 'Public description [en]',
+      deKeywords: 'light-de',
+      enKeywords: 'light-en',
     );
 
     // 2. DE published, EN draft/unpublished -> DE fallback everywhere.
     $enDraft = $this->createMultilingualCategory(
       code: 'CAT-EN-DRAFT',
-      deName: 'Strassenschaden DE',
+      deName: 'Road Damage [de]',
       deStatus: 1,
       deIcon: 'i-lucide-road',
       deColor: '#333333',
-      enName: 'Secret Draft EN',
+      enName: 'Secret Draft [en]',
       enStatus: 0,
       enIcon: 'i-lucide-lock',
       enColor: '#444444',
-      deDesc: 'Oeffentliche Beschreibung DE',
-      enDesc: 'Unpublished Draft Description EN',
-      deKeywords: 'strasse',
+      deDesc: 'Road description [de]',
+      enDesc: 'Unpublished Draft Description [en]',
+      deKeywords: 'road-de',
       enKeywords: 'draft-keyword',
     );
 
     // 3. DE published, EN missing -> DE fallback everywhere.
     $enMissing = $this->createMultilingualCategory(
       code: 'CAT-EN-MISSING',
-      deName: 'Gruenflaeche DE',
+      deName: 'Green Space [de]',
       deStatus: 1,
       deIcon: 'i-lucide-tree',
       deColor: '#555555',
@@ -131,11 +135,11 @@ final class CategoryTranslationVisibilityKernelTest extends KernelTestBase {
     // and falls back to default DE for lang=de or missing lang=fr.
     $deDraftEnPub = $this->createMultilingualCategory(
       code: 'CAT-DE-DRAFT',
-      deName: 'Entwurf DE',
+      deName: 'Draft Category [de]',
       deStatus: 0,
       deIcon: 'i-lucide-eye-off',
       deColor: '#666666',
-      enName: 'Published Translation EN',
+      enName: 'Published Translation [en]',
       enStatus: 1,
       enIcon: 'i-lucide-eye',
       enColor: '#777777',
@@ -146,11 +150,11 @@ final class CategoryTranslationVisibilityKernelTest extends KernelTestBase {
     // rather than returning an arbitrary unpublished EN translation.
     $allDisabled = $this->createMultilingualCategory(
       code: 'CAT-SEASONAL',
-      deName: 'Winterdienst DE',
+      deName: 'Winter Service [de]',
       deStatus: 0,
       deIcon: 'i-lucide-snowflake',
       deColor: '#888888',
-      enName: 'Unpublished Winter EN',
+      enName: 'Unpublished Winter [en]',
       enStatus: 0,
       enIcon: 'i-lucide-cloud-snow',
       enColor: '#999999',
@@ -178,25 +182,25 @@ final class CategoryTranslationVisibilityKernelTest extends KernelTestBase {
       array_keys($servicesEnByCode),
       'Default-unpublished categories must be absent from public services.json.',
     );
-    $this->assertSame('Streetlight EN', $servicesEnByCode['CAT-BOTH-PUB']['service_name']);
-    $this->assertSame('Description EN', $servicesEnByCode['CAT-BOTH-PUB']['description']);
-    $this->assertSame('light', $servicesEnByCode['CAT-BOTH-PUB']['keywords']);
+    $this->assertSame('Streetlight [en]', $servicesEnByCode['CAT-BOTH-PUB']['service_name']);
+    $this->assertSame('Public description [en]', $servicesEnByCode['CAT-BOTH-PUB']['description']);
+    $this->assertSame('light-en', $servicesEnByCode['CAT-BOTH-PUB']['keywords']);
 
-    $this->assertSame('Strassenschaden DE', $servicesEnByCode['CAT-EN-DRAFT']['service_name']);
-    $this->assertSame('Oeffentliche Beschreibung DE', $servicesEnByCode['CAT-EN-DRAFT']['description']);
-    $this->assertSame('strasse', $servicesEnByCode['CAT-EN-DRAFT']['keywords']);
+    $this->assertSame('Road Damage [de]', $servicesEnByCode['CAT-EN-DRAFT']['service_name']);
+    $this->assertSame('Road description [de]', $servicesEnByCode['CAT-EN-DRAFT']['description']);
+    $this->assertSame('road-de', $servicesEnByCode['CAT-EN-DRAFT']['keywords']);
     $this->assertSame('i-lucide-road', $servicesEnByCode['CAT-EN-DRAFT']['extended_attributes']['field_category_icon']);
     $this->assertSame('#333333', $servicesEnByCode['CAT-EN-DRAFT']['extended_attributes']['field_category_hex']);
 
-    $this->assertSame('Gruenflaeche DE', $servicesEnByCode['CAT-EN-MISSING']['service_name']);
+    $this->assertSame('Green Space [de]', $servicesEnByCode['CAT-EN-MISSING']['service_name']);
 
     $servicesEnJson = json_encode($servicesEn, JSON_THROW_ON_ERROR);
-    $this->assertStringNotContainsString('Secret Draft EN', $servicesEnJson);
-    $this->assertStringNotContainsString('Unpublished Draft Description EN', $servicesEnJson);
+    $this->assertStringNotContainsString('Secret Draft [en]', $servicesEnJson);
+    $this->assertStringNotContainsString('Unpublished Draft Description [en]', $servicesEnJson);
     $this->assertStringNotContainsString('draft-keyword', $servicesEnJson);
-    $this->assertStringNotContainsString('Unpublished Winter EN', $servicesEnJson);
-    $this->assertStringNotContainsString('Entwurf DE', $servicesEnJson);
-    $this->assertStringNotContainsString('Published Translation EN', $servicesEnJson);
+    $this->assertStringNotContainsString('Unpublished Winter [en]', $servicesEnJson);
+    $this->assertStringNotContainsString('Draft Category [de]', $servicesEnJson);
+    $this->assertStringNotContainsString('Published Translation [en]', $servicesEnJson);
 
     // Verify services.json (?lang=de) also excludes DE-draft and all-disabled.
     $servicesDe = $processor->getTaxonomyTree('service_category', 'de');
@@ -210,11 +214,11 @@ final class CategoryTranslationVisibilityKernelTest extends KernelTestBase {
     $district = Term::create([
       'vid' => 'district',
       'langcode' => 'de',
-      'name' => 'Innenstadt DE',
+      'name' => 'Downtown [de]',
       'status' => 1,
     ]);
     $district->addTranslation('en', [
-      'name' => 'Downtown EN',
+      'name' => 'Downtown [en]',
       'status' => 0,
     ]);
     $district->save();
@@ -231,33 +235,33 @@ final class CategoryTranslationVisibilityKernelTest extends KernelTestBase {
     $resultsEn = $this->fetchResults($processor, $reports, $anonymous, 'en');
 
     // 1. Both published -> EN.
-    $this->assertSame('Streetlight EN', $resultsEn['REQ-BOTH']['service_name']);
+    $this->assertSame('Streetlight [en]', $resultsEn['REQ-BOTH']['service_name']);
     $this->assertSame('CAT-BOTH-PUB', $resultsEn['REQ-BOTH']['service_code']);
     // District uses generic getTranslatedTaxonomyTermField() unchanged.
     $this->assertSame(
-      'Downtown EN',
+      'Downtown [en]',
       $processor->getTranslatedTaxonomyTermField((int) $district->id(), 'name', 'en'),
     );
 
     // 2. DE published, EN draft -> DE fallback (no EN draft leak).
-    $this->assertSame('Strassenschaden DE', $resultsEn['REQ-EN-DRAFT']['service_name']);
+    $this->assertSame('Road Damage [de]', $resultsEn['REQ-EN-DRAFT']['service_name']);
     $this->assertSame('CAT-EN-DRAFT', $resultsEn['REQ-EN-DRAFT']['service_code']);
 
     // 3. DE published, EN missing -> DE fallback.
-    $this->assertSame('Gruenflaeche DE', $resultsEn['REQ-EN-MISSING']['service_name']);
+    $this->assertSame('Green Space [de]', $resultsEn['REQ-EN-MISSING']['service_name']);
     $this->assertSame('CAT-EN-MISSING', $resultsEn['REQ-EN-MISSING']['service_code']);
 
     // 4. DE draft, EN published -> EN when lang=en; DE default when lang=fr.
-    $this->assertSame('Published Translation EN', $resultsEn['REQ-DE-DRAFT']['service_name']);
+    $this->assertSame('Published Translation [en]', $resultsEn['REQ-DE-DRAFT']['service_name']);
     $this->assertSame('CAT-DE-DRAFT', $resultsEn['REQ-DE-DRAFT']['service_code']);
 
     // 5. All disabled -> retains default DE service_name and service_code.
-    $this->assertSame('Winterdienst DE', $resultsEn['REQ-SEASONAL']['service_name']);
+    $this->assertSame('Winter Service [de]', $resultsEn['REQ-SEASONAL']['service_name']);
     $this->assertSame('CAT-SEASONAL', $resultsEn['REQ-SEASONAL']['service_code']);
 
     $resultsEnJson = json_encode($resultsEn, JSON_THROW_ON_ERROR);
-    $this->assertStringNotContainsString('Secret Draft EN', $resultsEnJson);
-    $this->assertStringNotContainsString('Unpublished Winter EN', $resultsEnJson);
+    $this->assertStringNotContainsString('Secret Draft [en]', $resultsEnJson);
+    $this->assertStringNotContainsString('Unpublished Winter [en]', $resultsEnJson);
 
     // Verify extended_attributes.markaspot category_icon and category_hex for
     // an extension-enabled user also follow published-only translation rules.
@@ -288,8 +292,55 @@ final class CategoryTranslationVisibilityKernelTest extends KernelTestBase {
 
     // Check French fallback on DE-draft and all-disabled reports.
     $resultsFr = $this->fetchResults($processor, $reports, $anonymous, 'fr');
-    $this->assertSame('Entwurf DE', $resultsFr['REQ-DE-DRAFT']['service_name']);
-    $this->assertSame('Winterdienst DE', $resultsFr['REQ-SEASONAL']['service_name']);
+    $this->assertSame('Draft Category [de]', $resultsFr['REQ-DE-DRAFT']['service_name']);
+    $this->assertSame('Winter Service [de]', $resultsFr['REQ-SEASONAL']['service_name']);
+
+    // Verify GeoreportStatsController::getCategoryStats() does not multiply
+    // counts across translatable color/icon rows and resolves presentation from
+    // the publication-aware resolved term.
+    $requestStack = new RequestStack();
+    $requestStack->push(Request::create('/georeport/v2/stats/categories.json?lang=en'));
+    $formOnlyScope = $this->createMock(FormOnlyReportQueryScope::class);
+    $formOnlyScope->method('getSqlRestrictionFor')->willReturn('');
+    $statsController = new GeoreportStatsController(
+      $this->container->get('database'),
+      $requestStack,
+      $this->container->get('language_manager'),
+      NULL,
+      NULL,
+      $formOnlyScope,
+    );
+    $statsResponse = $statsController->getCategoryStats();
+    $this->assertSame(200, $statsResponse->getStatusCode());
+    $statsPayload = json_decode((string) $statsResponse->getContent(), TRUE, 512, JSON_THROW_ON_ERROR);
+    $this->assertSame(5, $statsPayload['total'], 'Translatable icon/hex rows must not multiply category counts.');
+    $this->assertCount(5, $statsPayload['stats']);
+
+    $statsByTid = [];
+    foreach ($statsPayload['stats'] as $row) {
+      $this->assertSame(1, $row['count']);
+      $statsByTid[$row['tid']] = $row;
+    }
+
+    $this->assertSame('Streetlight [en]', $statsByTid[(int) $bothPublished->id()]['category']);
+    $this->assertSame('#222222', $statsByTid[(int) $bothPublished->id()]['color']);
+    $this->assertSame('i-lucide-lamp', $statsByTid[(int) $bothPublished->id()]['icon']);
+
+    $this->assertSame('Road Damage [de]', $statsByTid[(int) $enDraft->id()]['category']);
+    $this->assertSame('#333333', $statsByTid[(int) $enDraft->id()]['color']);
+    $this->assertSame('i-lucide-road', $statsByTid[(int) $enDraft->id()]['icon']);
+
+    $this->assertSame('Winter Service [de]', $statsByTid[(int) $allDisabled->id()]['category']);
+    $this->assertSame('#888888', $statsByTid[(int) $allDisabled->id()]['color']);
+    $this->assertSame('i-lucide-snowflake', $statsByTid[(int) $allDisabled->id()]['icon']);
+
+    $statsJson = json_encode($statsPayload, JSON_THROW_ON_ERROR);
+    $this->assertStringNotContainsString('Secret Draft [en]', $statsJson);
+    $this->assertStringNotContainsString('#444444', $statsJson);
+    $this->assertStringNotContainsString('i-lucide-lock', $statsJson);
+    $this->assertStringNotContainsString('Unpublished Winter [en]', $statsJson);
+    $this->assertStringNotContainsString('#999999', $statsJson);
+    $this->assertStringNotContainsString('i-lucide-cloud-snow', $statsJson);
 
     // Verify exact GeoReport v2 response key parity between published and
     // disabled-category reports.
