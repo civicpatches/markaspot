@@ -1096,6 +1096,14 @@ EOF
         'statistics' => true,
         'photoReporting' => true,
         'classicReporting' => !\$is_fastmap,
+        // One report form for everything. AI suggestions only appear when an AI
+        // service is configured; without one the form works as a plain form.
+        'unifiedReporting' => [
+          'enabled' => true,
+          'photoPolicy' => 'optional',
+          'aiMode' => 'opt_out'
+        ],
+        'formFirst' => ['mobileLayout' => 'bottomSheet', 'defaultTab' => 'unified'],
         'aiAnalysis' => !empty('$OPENAI_API_KEY'),
         'dashboard' => \$is_fastmap,
         'passwordless' => \$is_fastmap,
