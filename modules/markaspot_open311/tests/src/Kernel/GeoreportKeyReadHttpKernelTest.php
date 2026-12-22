@@ -414,6 +414,32 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
     $this->assertNull($provider->authenticate($mixed));
     $this->assertNull($store->credentialId($mixed, $this->keyAccount));
     $this->assertTrue($provider->hasUnderlyingCredentials($mixed));
+
+    // Over HTTP the key alone narrows the list; next to a session cookie it
+    // neither narrows the list nor authenticates.
+    $this->createRequest($this->jurisdiction, TRUE, 'REQ-TRANSFERRED-1', 1);
+    Role::load('anonymous')
+      ->grantPermission('access content')
+      ->grantPermission('restful get georeport_request_index_resource')
+      ->save();
+    GroupRole::create([
+      'id' => 'jur-anonymous',
+      'label' => 'Anonymous',
+      'group_type' => 'jur',
+      'scope' => 'outsider',
+      'global_role' => 'anonymous',
+      'permissions' => ['view group', 'view group_node:service_request entity'],
+    ])->save();
+    $filter = '/georeport/v2/requests.json?field_fixture_status=0';
+    $this->assertSame(['REQ-PUB-1'], $this->requestIds($this->get($filter, self::INTEGRATION_KEY)));
+
+    $this->container->get('current_user')->setAccount(new AnonymousUserSession());
+    $http = Request::create($filter, 'GET', [], [$options['name'] => 'synthetic-session']);
+    $http->headers->set('Accept', 'application/json');
+    $http->headers->set('api_key', self::INTEGRATION_KEY);
+    $response = $this->container->get('http_kernel')->handle($http);
+    $this->assertSame(['REQ-PUB-1', 'REQ-TRANSFERRED-1'], $this->requestIds($response));
+    $this->assertTrue($this->container->get('current_user')->isAnonymous());
   }
 
   /**

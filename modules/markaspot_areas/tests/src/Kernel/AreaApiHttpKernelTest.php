@@ -512,6 +512,10 @@ final class AreaApiHttpKernelTest extends KernelTestBase {
     // The key does not replace the CSRF token on writes either.
     $mixedWrite = $this->request('POST', $url . '/validate', $this->fullAdminA, '{}', ['api_key' => 'secret-test-key'], csrf: FALSE);
     $this->assertSame(403, $mixedWrite->getStatusCode());
+    // With the token the same write passes the access gate and fails only on
+    // its empty body.
+    $mixedWrite = $this->request('POST', $url . '/validate', $this->fullAdminA, '{}', ['api_key' => 'secret-test-key']);
+    $this->assertSame(400, $mixedWrite->getStatusCode());
 
     // Authorized cookie -> 200.
     $ok = $this->request('GET', $url, $this->fullAdminA);
