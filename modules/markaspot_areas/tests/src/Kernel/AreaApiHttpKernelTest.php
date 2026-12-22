@@ -499,10 +499,19 @@ final class AreaApiHttpKernelTest extends KernelTestBase {
     $this->assertSame(403, $apiOnly->getStatusCode());
     $this->assertSecurityHeaders($apiOnly);
 
-    // Mixed cookie + API key -> 403 (api_key_auth provider is forbidden).
+    // Mixed cookie + API key -> the session alone decides.
     $mixed = $this->request('GET', $url, $this->fullAdminA, headers: ['api_key' => 'secret-test-key']);
-    $this->assertSame(403, $mixed->getStatusCode());
+    $this->assertSame(200, $mixed->getStatusCode(), (string) $mixed->getContent());
     $this->assertSecurityHeaders($mixed);
+
+    // The key of an authorized account never lifts a foreign session.
+    $foreignMixed = $this->request('GET', $url, $this->fullAdminB, headers: ['api_key' => 'secret-test-key']);
+    $this->assertSame(403, $foreignMixed->getStatusCode());
+    $this->assertSecurityHeaders($foreignMixed);
+
+    // The key does not replace the CSRF token on writes either.
+    $mixedWrite = $this->request('POST', $url . '/validate', $this->fullAdminA, '{}', ['api_key' => 'secret-test-key'], csrf: FALSE);
+    $this->assertSame(403, $mixedWrite->getStatusCode());
 
     // Authorized cookie -> 200.
     $ok = $this->request('GET', $url, $this->fullAdminA);
