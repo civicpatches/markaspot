@@ -7,6 +7,8 @@ namespace Drupal\Tests\markaspot_fastmap\Kernel;
 use Drupal\Component\Serialization\Yaml;
 use Drupal\Core\Access\AccessResult;
 use Drupal\Core\Access\AccessResultInterface;
+use Drupal\Core\Cache\NullBackend;
+use Drupal\Core\DependencyInjection\ContainerBuilder;
 use Drupal\Core\Field\FieldDefinitionInterface;
 use Drupal\Core\Field\FieldItemListInterface;
 use Drupal\Core\Hook\Attribute\Hook;
@@ -27,6 +29,7 @@ use Drupal\user\Entity\User;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -128,6 +131,19 @@ final class LifecycleRecordKernelTest extends KernelTestBase {
   #[Hook('jsonapi_entity_field_filter_access')]
   public function jsonapiEntityFieldFilterAccess(FieldDefinitionInterface $field_definition, AccountInterface $account): AccessResultInterface {
     return $this->deny ? markaspot_fastmap_jsonapi_entity_field_filter_access($field_definition, $account) : AccessResult::neutral();
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  public function register(ContainerBuilder $container): void {
+    parent::register($container);
+    // The resource types of jsonapi_extras reference services. The test cache
+    // cannot serialize them once entity 1.9 registers its hooks as services.
+    $container->register('test.jsonapi_resource_cache', NullBackend::class)
+      ->setArguments(['jsonapi_resource_types']);
+    $container->getDefinition('jsonapi.resource_type.repository')
+      ->replaceArgument(3, new Reference('test.jsonapi_resource_cache'));
   }
 
   /**
