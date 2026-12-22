@@ -1308,6 +1308,7 @@ function _markaspot_ensure_api_user_link(): void {
 function markaspot_install() {
   _markaspot_assert_jsonapi_provider();
   _markaspot_harden_jsonapi_extras_settings();
+  _markaspot_install_nuxt_jsonapi_allowlist();
   _markaspot_assert_nuxt_jsonapi_allowlist();
   _markaspot_repair_all_role_permissions();
   _markaspot_ensure_contractor_roles();
@@ -1335,6 +1336,19 @@ function _markaspot_assert_jsonapi_provider(bool $require_extras = TRUE): void {
   if ($require_extras && !$modules->moduleExists('jsonapi_extras')) {
     throw new UpdateException('jsonapi_extras is required by the Mark-a-Spot JSON:API contract.');
   }
+}
+
+/**
+ * Installs the shipped Nuxt JSON:API resources whose dependencies now exist.
+ *
+ * On a fresh installation markaspot_nuxt is installed before the profile, so
+ * resources for profile-owned types such as node.type.page are skipped at that
+ * point. Drupal only retries optional config after hook_install().
+ */
+function _markaspot_install_nuxt_jsonapi_allowlist(): void {
+  $module_path = \Drupal::service('extension.list.module')->getPath('markaspot_nuxt');
+  $source = new FileStorage(DRUPAL_ROOT . '/' . $module_path . '/config/optional');
+  \Drupal::service('config.installer')->installOptionalConfig($source);
 }
 
 /**

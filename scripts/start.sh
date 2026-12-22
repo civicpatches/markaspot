@@ -466,12 +466,18 @@ EOF
   wait $install_pid
   install_exit_code=$?
 
-  if $DRUSH_CMD $DRUSH_URI status --field=bootstrap 2>/dev/null | grep -q "Successful"; then
-    success "Drupal installed"
-  elif [ $install_exit_code -ne 0 ]; then
-    error "Installation failed! Check markaspot_install.log"
+  # A site can bootstrap although the profile installation aborted halfway, so
+  # the exit code decides, not the bootstrap status.
+  if [ $install_exit_code -ne 0 ]; then
+    error "Installation failed! Last lines of markaspot_install.log:"
+    tail -n 15 markaspot_install.log
     exit 1
   fi
+  if ! $DRUSH_CMD $DRUSH_URI status --field=bootstrap 2>/dev/null | grep -q "Successful"; then
+    error "Drupal does not start after the installation. Check markaspot_install.log"
+    exit 1
+  fi
+  success "Drupal installed"
 
   # Rebuild cache to ensure all classes are available for php:eval
   $DRUSH_CMD $DRUSH_URI cr >/dev/null 2>&1
@@ -702,6 +708,20 @@ EOF
     }
   " 2>/dev/null || true
   success "Admin user configured"
+
+  step "Configuring mail..."
+  # Drupal needs a sender address. Set MARKASPOT_SITE_MAIL for a real one.
+  if [ -z "$MARKASPOT_SITE_MAIL" ]; then
+    MAIL_HOST="${SITE_URI:-${DDEV_HOSTNAME%%,*}}"
+    MARKASPOT_SITE_MAIL="noreply@${MAIL_HOST:-example.com}"
+  fi
+  $DRUSH_CMD $DRUSH_URI config:set system.site mail "$MARKASPOT_SITE_MAIL" -y >/dev/null 2>&1
+  if [ "$IS_DDEV_PROJECT" = "true" ]; then
+    # DDEV ships Mailpit in the web container, see 'ddev mailpit'.
+    $DRUSH_CMD $DRUSH_URI config:set phpmailer_smtp.settings smtp_host localhost -y >/dev/null 2>&1
+    $DRUSH_CMD $DRUSH_URI config:set phpmailer_smtp.settings smtp_port 1025 -y >/dev/null 2>&1
+  fi
+  success "Mail sender: $MARKASPOT_SITE_MAIL"
 
   step "Configuring themes..."
   $DRUSH_CMD $DRUSH_URI config:set system.theme admin gin -y >/dev/null 2>&1
@@ -1321,7 +1341,12 @@ EOF
   if [ -n "$SITE_URI" ]; then
     printf "  2. Access site: https://%s\n\n" "$SITE_URI"
   elif [ -n "$DDEV_HOSTNAME" ]; then
-    printf "  2. Access frontend: https://%s:3001\n\n" "$DDEV_HOSTNAME"
+    # The public template ships its frontend container on port 8040.
+    FRONTEND_PORT=3001
+    if [ -f "$PROJECT_ROOT/.ddev/docker-compose.markaspot-ui-docker-hub.yaml" ]; then
+      FRONTEND_PORT=8040
+    fi
+    printf "  2. Access frontend: https://%s:%s\n\n" "${DDEV_HOSTNAME%%,*}" "$FRONTEND_PORT"
   else
     printf "  2. Access frontend: ${SMOKE_BASE_URL}:3000\n\n"
   fi
