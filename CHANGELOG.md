@@ -1,5 +1,18 @@
 # Changelog
 
+## [11.9.276](https://github.com/civicpatches/markaspot/compare/11.9.275...11.9.276) (2026-12-22)
+
+### Features
+
+* **open311:** add credential-restricted list filters ([addbdae](https://github.com/civicpatches/markaspot/commit/addbdae8203cfeeeed751f5e0f4dcadcee049009))
+
+### Bug Fixes
+
+* **auth:** keep Drupal session cookies bound over api_key_auth and basic_auth ([14509a3](https://github.com/civicpatches/markaspot/commit/14509a3619927328c5f4b3fd29a26640ff7fa778))
+* **group:** allow jurisdiction staff to assign unpublished internal categories ([97c4614](https://github.com/civicpatches/markaspot/commit/97c4614849794d9a3f3c571c98fa98e79da3ce13))
+* **group:** keep reports submittable when only a category translation is unpublished ([a0c922a](https://github.com/civicpatches/markaspot/commit/a0c922a00b4d55bb2d22e714fbf2263e981fb2b7))
+* **open311:** support blocked API-only accounts and direct ID lookups in restricted filters ([cedb81e](https://github.com/civicpatches/markaspot/commit/cedb81e9cbb93fdcc13171658f12eae984ab666c))
+
 ## [11.9.275](https://github.com/civicpatches/markaspot/compare/11.9.274...11.9.275) (2026-12-20)
 
 ### Features
