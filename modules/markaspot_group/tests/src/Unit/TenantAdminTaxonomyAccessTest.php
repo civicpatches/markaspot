@@ -6,10 +6,12 @@ use Drupal\Core\Cache\CacheBackendInterface;
 use Drupal\Core\Database\Query\ConditionInterface;
 use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
+use Drupal\Core\Entity\EntityFieldManagerInterface;
 use Drupal\Core\Entity\EntityStorageInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Entity\EntityTypeRepositoryInterface;
 use Drupal\Core\Extension\ModuleHandlerInterface;
+use Drupal\Core\Field\FieldStorageDefinitionInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupRelationshipInterface;
@@ -214,7 +216,7 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
       ->with(10)
       ->willReturn([8, 9, 10]);
     $container->set('markaspot_group.hierarchy_resolver', $resolver);
-    \Drupal::setContainer($container);
+    $this->setUpTermFields($container, ['field_jurisdiction']);
 
     // Mock the query with a taxonomy_term_field_data table.
     $query = $this->createMock(SelectInterface::class);
@@ -272,6 +274,55 @@ class TenantAdminTaxonomyAccessTest extends UnitTestCase {
     $query->expects($this->never())->method('leftJoin');
 
     markaspot_group_query_taxonomy_term_access_alter($query);
+  }
+
+  /**
+   * Tests that a site without field_jurisdiction keeps its term queries intact.
+   *
+   * Joining the missing field table would break every tagged term query of a
+   * jurisdiction member.
+   */
+  public function testMissingJurisdictionFieldSkipsAlter(): void {
+    $currentUser = $this->createMock(AccountInterface::class);
+    $currentUser->method('hasPermission')->willReturn(FALSE);
+    $currentUser->method('getRoles')->willReturn(['authenticated']);
+    $currentUser->method('id')->willReturn(5);
+
+    $container = $this->setUpContainer($currentUser);
+    $this->setUpMembershipMocks($container, 5, [10]);
+
+    $resolver = $this->createMock(JurisdictionHierarchyResolverInterface::class);
+    $resolver->method('getTermJurisdictionIds')->willReturn([10]);
+    $container->set('markaspot_group.hierarchy_resolver', $resolver);
+    $this->setUpTermFields($container, []);
+
+    $query = $this->createMock(SelectInterface::class);
+    $query->method('getTables')->willReturn([
+      'td' => ['table' => 'taxonomy_term_field_data', 'alias' => 'td'],
+    ]);
+    $query->expects($this->never())->method('leftJoin');
+    $query->expects($this->never())->method('condition');
+
+    markaspot_group_query_taxonomy_term_access_alter($query);
+  }
+
+  /**
+   * Registers an entity field manager that knows the given term fields.
+   *
+   * @param \Drupal\Core\DependencyInjection\ContainerBuilder $container
+   *   The container to extend.
+   * @param string[] $fieldNames
+   *   Field storage names that exist on taxonomy terms.
+   */
+  protected function setUpTermFields(ContainerBuilder $container, array $fieldNames): void {
+    $definitions = [];
+    foreach ($fieldNames as $fieldName) {
+      $definitions[$fieldName] = $this->createMock(FieldStorageDefinitionInterface::class);
+    }
+    $fieldManager = $this->createMock(EntityFieldManagerInterface::class);
+    $fieldManager->method('getFieldStorageDefinitions')->with('taxonomy_term')->willReturn($definitions);
+    $container->set('entity_field.manager', $fieldManager);
+    \Drupal::setContainer($container);
   }
 
 }

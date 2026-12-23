@@ -8214,6 +8214,13 @@ function markaspot_group_query_taxonomy_term_access_alter(AlterableInterface $qu
     return;
   }
 
+  // Without the field every term is shared, and joining its missing table would
+  // break each term query of a jurisdiction member.
+  $term_fields = \Drupal::service('entity_field.manager')->getFieldStorageDefinitions('taxonomy_term');
+  if (!isset($term_fields['field_jurisdiction'])) {
+    return;
+  }
+
   // Join field_jurisdiction and filter to user's jurisdictions.
   $query->leftJoin(
     'taxonomy_term__field_jurisdiction',
@@ -8230,7 +8237,7 @@ function markaspot_group_query_taxonomy_term_access_alter(AlterableInterface $qu
 }
 
 /**
- * Bubbles cacheability for membership-scoped taxonomy queries in group-only mode.
+ * Bubbles cacheability of member-scoped term queries in group-only mode.
  *
  * Mirrors _markaspot_tenant_admin_bubble_taxonomy_query_cacheability() so
  * render contexts vary by user, roles, group permissions, and memberships.
