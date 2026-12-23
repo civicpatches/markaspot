@@ -7,6 +7,7 @@ markaspot_shstweak.taxonomy_desc:
   methods: [GET]
   requirements:
     _access: 'TRUE'
+    last_child: '[01]'
   options:
     parameters:
       term:
@@ -21,6 +22,7 @@ markaspot_shstweak.api_taxonomy_desc:
   methods: [GET]
   requirements:
     _access: 'TRUE'
+    last_child: '[01]'
   options:
     no_cache: TRUE
     parameters:

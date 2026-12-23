@@ -696,6 +696,9 @@ if ($module_handler->moduleExists('markaspot_shstweak')) {
     [$code] = http_get("$base/api/markaspotshstweak/$tid/0");
     assert_true(in_array($code, [200, 404]), "GET /api/markaspotshstweak/{tid}/0 responds ($code)");
   }
+  // A non-numeric flag must not reach the int-typed controller argument.
+  [$code] = http_get("$base/api/markaspotshstweak/auth/status");
+  assert_equal(404, $code, 'GET /api/markaspotshstweak/{term}/{non-numeric} is 404, not 500');
 }
 
 // ===========================================================================
