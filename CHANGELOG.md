@@ -1,5 +1,22 @@
 # Changelog
 
+## [11.9.277](https://github.com/civicpatches/markaspot/compare/11.9.276...11.9.277) (2026-12-24)
+
+### Features
+
+* **install:** use the unified report form on fresh installations ([92ff0ab](https://github.com/civicpatches/markaspot/commit/92ff0abb557168017dd7c497b5abd77c71f89011))
+
+### Bug Fixes
+
+* **group:** keep member term queries working without field_jurisdiction ([2ecdcf8](https://github.com/civicpatches/markaspot/commit/2ecdcf826385055b02807f0a96cae6fcf717e14b))
+* **group:** scope unpublished category access, harden scope headers, and expose taxonomy roots ([eb8b88a](https://github.com/civicpatches/markaspot/commit/eb8b88accd0b153bee27181987a3d7aad4a23ead))
+* **group:** unify staff read access for unpublished categories and expose management category scope ([63c6baa](https://github.com/civicpatches/markaspot/commit/63c6baadcb4771128e4c8c8aceb7e3a40aaf7a87))
+* **install:** complete fresh installations and stop when the installer fails ([6eafd21](https://github.com/civicpatches/markaspot/commit/6eafd21833ae65aca6232e4d2d04bc912d694c2b))
+* **mail:** keep SMTP errors out of HTTP responses ([0a0beb1](https://github.com/civicpatches/markaspot/commit/0a0beb16e764cda7aa9960e56f111606113c7774))
+* **open311:** prevent unpublished category translation drafts from leaking in public APIs ([9e030cf](https://github.com/civicpatches/markaspot/commit/9e030cf1fe604b16c8a672474050120a81fb429a))
+* **open311:** resolve public category stats presentation from published translations ([f41cab3](https://github.com/civicpatches/markaspot/commit/f41cab33bd8c8afd2576a6895b0addd84b76032d))
+* **shstweak:** return 404 instead of 500 for a non-numeric last_child ([f21479e](https://github.com/civicpatches/markaspot/commit/f21479e5931ee1d48b41361c1f9aa1b3ee0a27f6))
+
 ## [11.9.276](https://github.com/civicpatches/markaspot/compare/11.9.275...11.9.276) (2026-12-22)
 
 ### Features
