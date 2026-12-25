@@ -1,5 +1,19 @@
 # Changelog
 
+## [11.9.278](https://github.com/civicpatches/markaspot/compare/11.9.277...11.9.278) (2026-12-25)
+
+### Bug Fixes
+
+* **moderation:** count flagged reports with the same filters as the list ([45e707a](https://github.com/civicpatches/markaspot/commit/45e707aa1e6143cfcd4377cac5a98a4c7ae3098a))
+
+### Performance
+
+* **open311:** let API key list reads omit the permission flags ([e61c60e](https://github.com/civicpatches/markaspot/commit/e61c60ef363686d82ee9616f1c6211fc2e9a9219))
+
+### Documentation
+
+* **open311:** clarify when the permission flags are omitted ([59fbb5a](https://github.com/civicpatches/markaspot/commit/59fbb5a4f6800506f2280e9cb1d1541309de0686))
+
 ## [11.9.277](https://github.com/civicpatches/markaspot/compare/11.9.276...11.9.277) (2026-12-24)
 
 ### Features
