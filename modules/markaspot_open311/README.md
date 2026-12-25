@@ -179,6 +179,17 @@ need stable paging while requests are edited can pass the returned
 available with the text-search `q` parameter; keep using offset pagination for
 search result pages.
 
+### Omitting permission flags
+
+List reads with an API key can add `permissions=false`. The response then leaves
+out `extended_attributes.markaspot.permissions` and `editable`, and Drupal skips
+three entity access checks per report. The set of returned reports and all other
+fields stay the same. Requests without an API key ignore the parameter.
+
+```
+GET /georeport/v2/requests.json?extensions=summary&permissions=false
+```
+
 ## Dependencies
 
 - Drupal Core REST

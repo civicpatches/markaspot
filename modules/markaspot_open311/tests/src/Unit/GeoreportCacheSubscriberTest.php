@@ -216,6 +216,7 @@ class GeoreportCacheSubscriberTest extends UnitTestCase {
     $this->assertContains('languages:language_content', $contexts);
     $this->assertContains('url.query_args:extensions', $contexts);
     $this->assertContains('url.query_args:langcode', $contexts);
+    $this->assertContains('url.query_args:permissions', $contexts);
   }
 
 }

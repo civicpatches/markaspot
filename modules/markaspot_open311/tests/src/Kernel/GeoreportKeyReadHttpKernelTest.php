@@ -192,6 +192,44 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
   }
 
   /**
+   * Only key callers can drop the permission flags, and nothing else changes.
+   */
+  public function testKeyReadCanOmitPermissionFlags(): void {
+    Role::load('authenticated')->grantPermission('access open311 extension')->save();
+    $list = '/georeport/v2/requests.json?extensions=summary';
+    $flags = ['permissions' => TRUE, 'editable' => TRUE];
+
+    $full = $this->firstRequest($this->get($list, self::KEY));
+    $this->assertSame(['view', 'update', 'delete'], array_keys($full['extended_attributes']['markaspot']['permissions']));
+    $this->assertFalse($full['extended_attributes']['markaspot']['editable']);
+
+    // Every other value, and the internal marker sent from outside, keep the
+    // response as it was.
+    foreach (['&permissions=true', '&permissions=0', '&permissions[]=false', '&_omit_permissions=1'] as $suffix) {
+      $this->assertSame($full, $this->firstRequest($this->get($list . $suffix, self::KEY)), $suffix);
+    }
+
+    $lean = $this->firstRequest($this->get($list . '&permissions=false', self::KEY));
+    $this->assertSame([], array_intersect_key($lean['extended_attributes']['markaspot'], $flags));
+    $expected = $full;
+    $expected['extended_attributes']['markaspot'] = array_diff_key($full['extended_attributes']['markaspot'], $flags);
+    $this->assertSame($expected, $lean);
+
+    // The visible reports stay the same: published ones only.
+    $this->assertSame(['REQ-PUB-1'], $this->requestIds($this->get($list . '&permissions=false', self::KEY)));
+
+    // The single request ignores the opt-out.
+    $single = $this->firstRequest($this->get('/georeport/v2/requests/REQ-PUB-1.json?extensions=true&permissions=false&_omit_permissions=1', self::KEY));
+    $this->assertArrayHasKey('permissions', $single['extended_attributes']['markaspot']);
+
+    // A signed-in user keeps the flags although the client opts out.
+    $this->container->get('current_user')->setAccount($this->keyAccount);
+    $session = $this->firstRequest($this->get($list . '&permissions=false'));
+    $this->assertArrayHasKey('permissions', $session['extended_attributes']['markaspot']);
+    $this->assertArrayHasKey('editable', $session['extended_attributes']['markaspot']);
+  }
+
+  /**
    * The grant follows the authenticated credential when accounts are shared.
    */
   public function testRestrictedFilterUsesAuthenticatedCredential(): void {
@@ -476,6 +514,16 @@ final class GeoreportKeyReadHttpKernelTest extends KernelTestBase {
       $request->headers->set('api_key', $key);
     }
     return $this->container->get('http_kernel')->handle($request);
+  }
+
+  /**
+   * Returns the first service request of a successful GeoReport response.
+   */
+  private function firstRequest(Response $response): array {
+    $this->assertSame(200, $response->getStatusCode(), (string) $response->getContent());
+    $decoded = json_decode((string) $response->getContent(), TRUE, 512, JSON_THROW_ON_ERROR);
+    $this->assertNotEmpty($decoded);
+    return $decoded[0];
   }
 
   /**

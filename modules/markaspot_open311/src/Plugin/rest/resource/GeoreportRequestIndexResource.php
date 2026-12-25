@@ -411,6 +411,7 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     unset(
       $parameters['_jurisdiction_read_scope'],
       $parameters['_extensions_summary'],
+      $parameters['_omit_permissions'],
       $parameters['_request_list_sort'],
       $parameters['_request_list_pagination'],
       $parameters['_request_list_total']
@@ -431,6 +432,14 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     // an internal serialization marker only for the exact new mode.
     if (($parameters['extensions'] ?? NULL) === 'summary') {
       $parameters['_extensions_summary'] = TRUE;
+    }
+
+    // The permission flags cost three entity access checks per report. For an
+    // API key they describe the key account, not the person in front of the
+    // client, so key callers may opt out of them. Session users always get
+    // them: their edit controls depend on the flags.
+    if (($parameters['permissions'] ?? NULL) === 'false' && $this->currentRequestUsesApiKey()) {
+      $parameters['_omit_permissions'] = TRUE;
     }
 
     // Jurisdiction isolation for dashboard-level users (tenant admins,

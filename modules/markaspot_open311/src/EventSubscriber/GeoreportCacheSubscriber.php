@@ -70,6 +70,7 @@ class GeoreportCacheSubscriber implements EventSubscriberInterface {
         'languages:language_content',
         'url.query_args:extensions',
         'url.query_args:langcode',
+        'url.query_args:permissions',
       ]);
     }
 

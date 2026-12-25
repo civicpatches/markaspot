@@ -343,6 +343,7 @@ class GeoreportRequestResource extends ResourceBase {
     unset(
       $parameters['_jurisdiction_read_scope'],
       $parameters['_extensions_summary'],
+      $parameters['_omit_permissions'],
       $parameters['_request_list_sort'],
       $parameters['_request_list_pagination'],
       $parameters['_request_list_total']
@@ -419,6 +420,7 @@ class GeoreportRequestResource extends ResourceBase {
       // of the GET-path strip).
       unset(
         $parameters['_jurisdiction_read_scope'],
+        $parameters['_omit_permissions'],
         $parameters['_request_list_sort'],
         $parameters['_request_list_pagination'],
         $parameters['_request_list_total']

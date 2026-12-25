@@ -3359,6 +3359,27 @@ class GeoreportProcessorServiceTest extends UnitTestCase {
   }
 
   /**
+   * The opt-out skips the entity access checks, not only their output.
+   *
+   * @covers ::mapNodeToServiceRequest
+   */
+  public function testOmittedPermissionsSkipAccessChecks(): void {
+    [$node] = $this->buildMappedNodeWithStatusNotes(5103);
+    $node->expects($this->never())->method('access');
+
+    $request = $this->processor->mapNodeToServiceRequest($node, 'user', [
+      'langcode' => 'en',
+      'extensions' => 'summary',
+      '_extensions_summary' => TRUE,
+      '_omit_permissions' => TRUE,
+    ]);
+
+    $this->assertArrayNotHasKey('permissions', $request['extended_attributes']['markaspot']);
+    $this->assertArrayNotHasKey('editable', $request['extended_attributes']['markaspot']);
+    $this->assertSame('check-circle', $request['extended_attributes']['markaspot']['status_icon']);
+  }
+
+  /**
    * Full extensions expose an empty status-note history consistently.
    *
    * @covers ::mapNodeToServiceRequest

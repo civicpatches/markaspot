@@ -2549,15 +2549,16 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
         );
 
       // Add permissions - checks what operations the current user can perform.
-      // We avoid using $node->access() as it triggers Group module's
-      // buggy node access handler. Instead, we check manually.
-      $permissions = $this->getNodePermissions($node, $this->currentUser);
-      if ($extendedRole === 'manager' && $node instanceof NodeInterface) {
-        $permissions['can_assign'] = \_markaspot_group_can_assign_service_request($node, $this->currentUser);
+      // The flags are informational and never filter the response.
+      if (empty($parameters['_omit_permissions'])) {
+        $permissions = $this->getNodePermissions($node, $this->currentUser);
+        if ($extendedRole === 'manager' && $node instanceof NodeInterface) {
+          $permissions['can_assign'] = \_markaspot_group_can_assign_service_request($node, $this->currentUser);
+        }
+        $request['extended_attributes']['markaspot']['permissions'] = $permissions;
+        // Keep backward compatibility with 'editable' flag.
+        $request['extended_attributes']['markaspot']['editable'] = $permissions['update'];
       }
-      $request['extended_attributes']['markaspot']['permissions'] = $permissions;
-      // Keep backward compatibility with 'editable' flag.
-      $request['extended_attributes']['markaspot']['editable'] = $permissions['update'];
 
       // Add media details with published status.
       $mediaDetails = $this->getMediaDetails($node);
