@@ -8,6 +8,7 @@ use Drupal\service_request\RevisionLog;
 use Drupal\Component\Datetime\TimeInterface;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Database\Connection;
+use Drupal\Core\Database\Query\SelectInterface;
 use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Mail\MailManagerInterface;
 use Drupal\Core\Session\AccountInterface;
@@ -184,6 +185,37 @@ class ModerationService implements ModerationServiceInterface {
       return [];
     }
 
+    $query = $this->buildFlaggedRequestsQuery($jurisdictionIds, $filters);
+    $query->orderBy('last_flag_date', 'DESC')->orderBy('f.nid', 'DESC');
+    $query->range($offset, $limit);
+
+    $results = $query->execute()->fetchAll();
+
+    // Batch-resolve the top reason per node to avoid N+1 queries.
+    $nids = array_map(fn($row) => (int) $row->nid, $results);
+    $topReasons = $this->getTopReasonsForNodes($nids);
+
+    $enriched = [];
+    foreach ($results as $row) {
+      $nid = (int) $row->nid;
+      $enriched[] = [
+        'nid' => $nid,
+        'service_request_id' => $row->service_request_id,
+        'title' => $row->title,
+        'flag_count' => (int) $row->flag_count,
+        'top_reason' => $topReasons[$nid] ?? NULL,
+        'last_flag_date' => (int) $row->last_flag_date,
+        'is_published' => (bool) $row->is_published,
+      ];
+    }
+
+    return $enriched;
+  }
+
+  /**
+   * Builds the shared filtered set before pagination.
+   */
+  protected function buildFlaggedRequestsQuery(array $jurisdictionIds, array $filters): SelectInterface {
     // Build the main query for flagged requests grouped by nid.
     $query = $this->database->select('markaspot_moderation_flags', 'f');
     $query->addField('f', 'nid');
@@ -211,35 +243,22 @@ class ModerationService implements ModerationServiceInterface {
     $minCount = !empty($filters['min_count']) ? (int) $filters['min_count'] : 1;
     $query->having('COUNT(*) >= :min_count', [':min_count' => $minCount]);
 
-    $query->orderBy('last_flag_date', 'DESC');
-    $query->range($offset, $limit);
-
     // JOIN with node_field_data for title and status.
     $query->join('node_field_data', 'n', 'f.nid = n.nid');
     $query->addField('n', 'title');
     $query->addField('n', 'status', 'is_published');
 
-    $results = $query->execute()->fetchAll();
+    return $query;
+  }
 
-    // Batch-resolve the top reason per node to avoid N+1 queries.
-    $nids = array_map(fn($row) => (int) $row->nid, $results);
-    $topReasons = $this->getTopReasonsForNodes($nids);
-
-    $enriched = [];
-    foreach ($results as $row) {
-      $nid = (int) $row->nid;
-      $enriched[] = [
-        'nid' => $nid,
-        'service_request_id' => $row->service_request_id,
-        'title' => $row->title,
-        'flag_count' => (int) $row->flag_count,
-        'top_reason' => $topReasons[$nid] ?? NULL,
-        'last_flag_date' => (int) $row->last_flag_date,
-        'is_published' => (bool) $row->is_published,
-      ];
+  /**
+   * {@inheritdoc}
+   */
+  public function getFilteredFlaggedRequestCount(array $jurisdictionIds, array $filters = []): int {
+    if (empty($jurisdictionIds)) {
+      return 0;
     }
-
-    return $enriched;
+    return (int) $this->buildFlaggedRequestsQuery($jurisdictionIds, $filters)->countQuery()->execute()->fetchField();
   }
 
   /**

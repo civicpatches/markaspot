@@ -183,6 +183,164 @@ final class ModerationKernelTest extends KernelTestBase {
   }
 
   /**
+   * The list total applies the same filters before paging as the returned rows.
+   */
+  public function testFilteredPaginationTotal(): void {
+    $staff = $this->staff('pagination-reviewer');
+    $this->jurisdiction->addMember($staff, ['group_roles' => ['jur-tenant_admin']]);
+    $this->container->get('current_user')->setAccount($staff);
+    $database = $this->container->get('database');
+    foreach ([['spam', 100, 2], ['spam', 200, 1], ['offensive', 300, 1]] as $index => [$reason, $created, $count]) {
+      $node = Node::create([
+        'type' => 'service_request', 'title' => 'Fixture ' . $index,
+        'request_id' => 'PAGE-' . $index, 'status' => 1,
+      ]);
+      $node->save();
+      for ($flag = 0; $flag < $count; $flag++) {
+        $database->insert('markaspot_moderation_flags')->fields([
+          'nid' => $node->id(), 'service_request_id' => 'PAGE-' . $index,
+          'jurisdiction_id' => $this->jurisdiction->id(), 'reason' => $reason,
+          'created' => $created, 'dismissed' => 0,
+        ])->execute();
+      }
+    }
+    foreach ([
+      [[], 3, 1],
+      [['reason' => 'spam'], 2, 1],
+      [['reason' => 'spam', 'offset' => 1], 2, 1],
+      [['reason' => 'spam', 'offset' => 2], 2, 0],
+      [['reason' => 'personal'], 0, 0],
+      [['start_date' => 150, 'end_date' => 250], 1, 1],
+      [['min_count' => 2], 1, 1],
+      [['reason' => 'spam', 'start_date' => 150, 'min_count' => 2], 0, 0],
+    ] as [$filters, $total, $rows]) {
+      $response = $this->controller->getFlaggedRequests(new Request($filters + [
+        'jurisdiction_id' => $this->jurisdiction->id(), 'limit' => 1,
+      ]));
+      $this->assertSame(200, $response->getStatusCode());
+      $payload = json_decode((string) $response->getContent(), TRUE);
+      $this->assertSame($total, $payload['meta']['total']);
+      $this->assertCount($rows, $payload['data']);
+    }
+    // The navigation badge deliberately remains unfiltered.
+    $this->assertSame(3, $this->container->get('markaspot_moderation.service')
+      ->getFlagCountForJurisdictions([(int) $this->jurisdiction->id()]));
+    $this->assertSame(0, $this->container->get('markaspot_moderation.service')
+      ->getFilteredFlaggedRequestCount([], ['reason' => 'spam']));
+  }
+
+  /**
+   * Tenant queries exclude foreign jurisdictions and dismissed flags.
+   */
+  public function testForeignJurisdictionAndDismissedFlags(): void {
+    $staff = $this->staff('scoped-reviewer');
+    $this->jurisdiction->addMember($staff, ['group_roles' => ['jur-tenant_admin']]);
+    $this->container->get('current_user')->setAccount($staff);
+    $foreign = Group::create(['type' => 'jur', 'label' => 'Jurisdiction B']);
+    $foreign->save();
+    $own = $this->flaggedFixture('OWN', $this->jurisdiction, 1000, 2);
+    $other = $this->flaggedFixture('FOREIGN', $foreign, 2000, 3);
+    $dismissed = $this->flaggedFixture('DONE', $this->jurisdiction, 3000, 4);
+    $service = $this->container->get('markaspot_moderation.service');
+    $service->dismissFlags((int) $dismissed->id(), (int) $staff->id());
+    $this->container->get('database')->insert('markaspot_moderation_flags')->fields([
+      'nid' => $own->id(), 'service_request_id' => 'OWN',
+      'jurisdiction_id' => $this->jurisdiction->id(), 'reason' => 'spam',
+      'created' => 4000, 'dismissed' => 1,
+    ])->execute();
+
+    foreach ([[], ['jurisdiction_id' => $foreign->id()]] as $scope) {
+      $response = $this->controller->getFlaggedRequests(new Request($scope + ['reason' => 'spam', 'min_count' => 2]));
+      $this->assertSame(200, $response->getStatusCode());
+      $payload = json_decode((string) $response->getContent(), TRUE);
+      $this->assertSame(1, $payload['meta']['total']);
+      $this->assertSame([(int) $own->id()], array_column($payload['data'], 'nid'));
+      $this->assertSame(2, $payload['data'][0]['flag_count']);
+      $this->assertSame(1000, $payload['data'][0]['last_flag_date']);
+    }
+    $payload = json_decode((string) $this->controller->getFlaggedRequests(new Request(['min_count' => 3]))->getContent(), TRUE);
+    $this->assertSame(0, $payload['meta']['total']);
+    $this->assertSame([], $payload['data']);
+    $this->assertSame(1, $service->getFlagCountForJurisdictions([(int) $this->jurisdiction->id()]));
+    $this->assertSame(403, $this->controller->getFlagsForRequest((int) $other->id(), new Request())->getStatusCode());
+    $this->assertSame(200, $this->controller->getFlagsForRequest((int) $own->id(), new Request())->getStatusCode());
+  }
+
+  /**
+   * Equal timestamps have a stable nid tie-break across repeated page reads.
+   */
+  public function testPaginationWithEqualTimestamps(): void {
+    $staff = $this->staff('tie-reviewer');
+    $this->jurisdiction->addMember($staff, ['group_roles' => ['jur-tenant_admin']]);
+    $this->container->get('current_user')->setAccount($staff);
+    $ids = [];
+    for ($index = 0; $index < 3; $index++) {
+      $ids[] = (int) $this->flaggedFixture('TIE-' . $index, $this->jurisdiction, 2000)->id();
+    }
+    rsort($ids);
+    for ($repeat = 0; $repeat < 2; $repeat++) {
+      $seen = [];
+      for ($offset = 0; $offset < 4; $offset++) {
+        $response = $this->controller->getFlaggedRequests(new Request([
+          'limit' => 1, 'offset' => $offset, 'reason' => 'spam',
+          'start_date' => 2000, 'end_date' => 2000, 'min_count' => 1,
+        ]));
+        $this->assertSame(200, $response->getStatusCode());
+        $payload = json_decode((string) $response->getContent(), TRUE);
+        $this->assertSame(3, $payload['meta']['total']);
+        $this->assertSame($offset, $payload['meta']['offset']);
+        $this->assertSame(array_slice($ids, $offset, 1), array_column($payload['data'], 'nid'));
+        $seen = array_merge($seen, array_column($payload['data'], 'nid'));
+      }
+      $this->assertSame($ids, $seen);
+    }
+  }
+
+  /**
+   * Platform administrators can select a jurisdiction or query all of them.
+   */
+  public function testPlatformAdministratorScope(): void {
+    $staff = $this->staff('platform-reviewer');
+    Role::load('flag_reviewer')->grantPermission('administer all flags')->save();
+    $this->container->get('current_user')->setAccount($staff);
+    $foreign = Group::create(['type' => 'jur', 'label' => 'Jurisdiction B']);
+    $foreign->save();
+    $own = $this->flaggedFixture('PLATFORM-A', $this->jurisdiction, 1000);
+    $other = $this->flaggedFixture('PLATFORM-B', $foreign, 2000);
+    foreach ([
+      [[], [(int) $other->id(), (int) $own->id()]],
+      [['jurisdiction_id' => $foreign->id()], [(int) $other->id()]],
+      [['jurisdiction_id' => $this->jurisdiction->id()], [(int) $own->id()]],
+    ] as [$params, $ids]) {
+      $response = $this->controller->getFlaggedRequests(new Request($params));
+      $this->assertSame(200, $response->getStatusCode());
+      $payload = json_decode((string) $response->getContent(), TRUE);
+      $this->assertSame(count($ids), $payload['meta']['total']);
+      $this->assertSame($ids, array_column($payload['data'], 'nid'));
+    }
+  }
+
+  /**
+   * Creates synthetic reports and deterministic flag rows in the test database.
+   */
+  private function flaggedFixture(string $requestId, Group $jurisdiction, int $created, int $count = 1): Node {
+    $node = Node::create([
+      'type' => 'service_request', 'title' => 'Fixture ' . $requestId,
+      'request_id' => $requestId, 'status' => 1,
+    ]);
+    $node->save();
+    $jurisdiction->addRelationship($node, 'group_node:service_request');
+    for ($index = 0; $index < $count; $index++) {
+      $this->container->get('database')->insert('markaspot_moderation_flags')->fields([
+        'nid' => $node->id(), 'service_request_id' => $requestId,
+        'jurisdiction_id' => $jurisdiction->id(), 'reason' => 'spam',
+        'created' => $created, 'dismissed' => 0,
+      ])->execute();
+    }
+    return $node;
+  }
+
+  /**
    * Creates a request with a distinct documentation-range source address.
    */
   private function flagRequest(string $ip = '192.0.2.1', array $values = []): Request {

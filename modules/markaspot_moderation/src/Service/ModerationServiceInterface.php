@@ -52,6 +52,19 @@ interface ModerationServiceInterface {
   public function getFlaggedRequests(array $jurisdictionIds, array $filters = [], int $limit = 50, int $offset = 0): array;
 
   /**
+   * Counts the same filtered report set as getFlaggedRequests, without paging.
+   *
+   * @param array $jurisdictionIds
+   *   Jurisdiction group IDs.
+   * @param array $filters
+   *   Reason, min_count, start_date and end_date filters.
+   *
+   * @return int
+   *   Number of matching reports.
+   */
+  public function getFilteredFlaggedRequestCount(array $jurisdictionIds, array $filters = []): int;
+
+  /**
    * Gets the count of distinct flagged nodes for the given jurisdictions.
    *
    * @param array $jurisdictionIds

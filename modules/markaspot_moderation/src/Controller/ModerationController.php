@@ -197,7 +197,7 @@ class ModerationController extends ControllerBase {
     $offset = max((int) ($request->query->get('offset', 0)), 0);
 
     $data = $this->moderationService->getFlaggedRequests($jurisdictionIds, $filters, $limit, $offset);
-    $total = $this->moderationService->getFlagCountForJurisdictions($jurisdictionIds);
+    $total = $this->moderationService->getFilteredFlaggedRequestCount($jurisdictionIds, $filters);
 
     return new JsonResponse([
       'data' => $data,
