@@ -184,7 +184,10 @@ search result pages.
 List reads with an API key can add `permissions=false`. The response then leaves
 out `extended_attributes.markaspot.permissions` and `editable`, and Drupal skips
 three entity access checks per report. The set of returned reports and all other
-fields stay the same. Requests without an API key ignore the parameter.
+fields stay the same. Requests without an API key ignore the parameter. The
+presence of a key decides, so send either a session or a key, not both. If the
+key account may escalate or delegate, `permissions` still carries those two
+flags.
 
 ```
 GET /georeport/v2/requests.json?extensions=summary&permissions=false
