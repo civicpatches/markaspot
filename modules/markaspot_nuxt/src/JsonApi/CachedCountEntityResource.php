@@ -20,11 +20,14 @@ use Drupal\jsonapi\Query\OffsetPage;
 use Drupal\jsonapi\Query\Filter;
 use Drupal\jsonapi\Query\Sort;
 use Drupal\jsonapi\ResourceType\ResourceType;
+use Drupal\jsonapi\Revisions\ResourceVersionRouteEnhancer;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_request_index\RequestIndexReader;
 use Drupal\node\NodeInterface;
+use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
 
@@ -44,6 +47,9 @@ use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
  *    CountCacheQueryWrapper that caches the result per user+filter so the
  *    expensive count query is not re-run on every page navigation. With a
  *    countCap query parameter it counts at most countCap + 1 visible rows.
+ *
+ * 3. getCollection() — answers mapPoints=1 with the plain map points of every
+ *    report the same query finds. Any other request goes to the parent.
  *
  * INTENTIONAL USE OF @internal API:
  * Drupal\jsonapi\Controller\EntityResource is marked @internal. We accept
@@ -66,6 +72,12 @@ use Symfony\Component\HttpKernel\Exception\UnprocessableEntityHttpException;
  *     array $params,
  *     CacheableMetadata $query_cacheability
  *   ): QueryInterface
+ *   public function getCollection(
+ *     ResourceType $resource_type,
+ *     Request $request
+ *   ): Response
+ * getMapPoints() repeats the parent's parameter parsing and its handling of
+ * filters on config entities; compare both with getCollection() as well.
  *
  * The create overrides must preserve Core validation before save and clear
  * the optional staff-intake object context on every exit.
@@ -256,6 +268,75 @@ final class CachedCountEntityResource extends EntityResource {
         \Drupal::service('markaspot_dashboard.staff_intake_ticket')->bindValidatedPrimary($request, $entity);
       }
     }
+  }
+
+  /**
+   * {@inheritdoc}
+   *
+   * With mapPoints=1 the service request collection answers with plain map
+   * points instead of JSON:API resources. Every other request, including one
+   * with another mapPoints value, passes through unchanged.
+   */
+  public function getCollection(ResourceType $resource_type, Request $request) {
+    if ($resource_type->getTypeName() === 'node--service_request' && self::requestWantsMapPoints($request)) {
+      return $this->getMapPoints($resource_type, $request);
+    }
+    return parent::getCollection($resource_type, $request);
+  }
+
+  /**
+   * Answers a collection request with the map points of all matching reports.
+   *
+   * The points come from the query of the list: same filter parsing, same
+   * guard, same access checks. Sort and page are parsed like in the list and
+   * then dropped, since neither changes which reports match.
+   *
+   * Two deliberate differences:
+   * - Reports without a jurisdiction are left out. Entity access falls back to
+   *   the jurisdiction of their category, which the query cannot see, so the
+   *   query may return such a report although the account may not view it.
+   * - The access-checked query runs directly, without the two-phase wrapper.
+   *   The wrapper guesses a window of candidates to fill one page. A range as
+   *   large as this one it hands to the same query unchanged, but whether all
+   *   visible IDs come back should not depend on the limits it uses for that.
+   *
+   * The response is not cacheable on purpose: it is a plain JsonResponse, which
+   * neither page cache stores.
+   */
+  private function getMapPoints(ResourceType $resource_type, Request $request): JsonResponse {
+    // @phpstan-ignore globalDrupalDependencyInjection.useDependencyInjection (Core decorator retains the parent's constructor contract)
+    $builder = \Drupal::service('markaspot_nuxt.map_points_builder');
+    assert($builder instanceof MapPointsBuilder);
+    $builder->assertAccess();
+    if ($request->query->has(ResourceVersionRouteEnhancer::RESOURCE_VERSION_QUERY_PARAMETER)) {
+      // Earlier revisions have their own access rules.
+      throw new BadRequestHttpException('mapPoints cannot be combined with resourceVersion.', NULL, 0, ['Cache-Control' => MapPointsBuilder::CACHE_CONTROL]);
+    }
+
+    $params = $this->getJsonApiParams($request, $resource_type);
+    unset($params[Sort::KEY_NAME], $params[OffsetPage::KEY_NAME]);
+    $query_cacheability = new CacheableMetadata();
+    $query = $this->getCollectionQuery($resource_type, $params, $query_cacheability);
+    if ($query instanceof DeferredAccessQueryWrapper) {
+      $query = $query->getAccessCheckedQuery();
+    }
+    // The range counts reports, not joined rows: with a range Core groups an
+    // entity query by entity, so several jurisdictions do not use it up.
+    $query->exists('field_jurisdiction')->range(0, $builder->fetchLimit());
+
+    try {
+      $result = $this->executeQueryInRenderContext($query, $query_cacheability);
+    }
+    catch (\LogicException $e) {
+      // Same answer as the list for a filter on a config entity type.
+      if (preg_match('/^Getting the base fields is not supported for entity type (.*)\./', $e->getMessage(), $matches) !== 1) {
+        throw $e;
+      }
+      $cacheability = (new CacheableMetadata())->addCacheContexts(['url.path', 'url.query_args:filter']);
+      throw new CacheableBadRequestHttpException($cacheability, sprintf("Filtering on config entities is not supported by Drupal's entity API. You tried to filter on a %s config entity.", $matches[1]));
+    }
+
+    return new JsonResponse($builder->build($result), 200, ['Cache-Control' => MapPointsBuilder::CACHE_CONTROL]);
   }
 
   /**
@@ -640,6 +721,14 @@ final class CachedCountEntityResource extends EntityResource {
       return FALSE;
     }
     return filter_var($raw, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE) === TRUE;
+  }
+
+  /**
+   * Whether the request asks for map points: exactly mapPoints=1.
+   */
+  private static function requestWantsMapPoints(Request $request): bool {
+    // all() instead of get(), which rejects a non-scalar value with a 400.
+    return ($request->query->all()['mapPoints'] ?? NULL) === '1';
   }
 
   /**

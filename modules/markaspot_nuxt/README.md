@@ -25,6 +25,47 @@ This module works with:
 - Handles authentication and authorization for API access
 - Enables progressive web app capabilities
 
+## Map points of the report list
+
+`GET /jsonapi/node/service_request?mapPoints=1` answers with the position of
+every report the same list request would find page by page. It takes the same
+filters as the list and returns plain JSON (`application/json`):
+
+```json
+{
+  "complete": true,
+  "total": 539,
+  "withoutPosition": 3,
+  "points": [["112-2026", 50.12345, 7.12345, 12, 3, 1766650000, 1]]
+}
+```
+
+A point holds, in this order: request ID, latitude, longitude, category term ID,
+status term ID, creation time and published flag (0 or 1). A category or status
+that is not set is `null`. The values are those of the original language. `total`
+counts all reports found, `withoutPosition` those of them without a position.
+
+- Only the exact value `1` switches the answer, and only for this collection.
+  Other values and other resource types keep the usual JSON:API answer.
+- Visibility is that of the list: same query, same filter checks. Two kinds of
+  reports are left out: those without a jurisdiction, and drafts the account
+  only finds through a published translation.
+- Sort, page, sparse fieldsets and includes have no effect. A filter the list
+  rejects is rejected here as well.
+- Above 10,000 reports there are no points instead of a subset: `complete` is
+  `false`, `total` and `withoutPosition` are `null`, `points` is empty. Narrow
+  the filter to get an answer.
+- The answer is never cached (`Cache-Control: private, no-store`).
+
+| Status | Reason |
+|---|---|
+| 400 | Combined with `resourceVersion`, or a malformed parameter |
+| 403 | Not signed in |
+| 403 | No view access to `field_category`, `field_status` or `field_geolocation` for reports in general; a right limited to own reports, or to the reports of the account's jurisdictions, is not enough |
+| 403 | The site lacks one of these fields, `request_id` or `field_jurisdiction` |
+| 403 | A jurisdiction among the reports found has no operations dashboard in its tier. Platform administrators are exempt |
+| 403 | A filter the list refuses as well |
+
 ## Correlation logging
 
 The module requires Monolog and configures every channel to write JSON lines to
