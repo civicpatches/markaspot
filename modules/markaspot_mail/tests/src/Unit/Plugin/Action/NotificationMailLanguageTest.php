@@ -12,10 +12,14 @@ use Drupal\Core\Language\Language;
 use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\Core\Logger\LoggerChannelInterface;
 use Drupal\Core\Mail\MailManagerInterface;
+use Drupal\Core\Session\AccountInterface;
+use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\Core\Session\AccountSwitcherInterface;
 use Drupal\Core\Utility\Token;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\language\ConfigurableLanguageManagerInterface;
 use Drupal\language\Config\LanguageConfigOverride;
+use Drupal\markaspot_group\Service\DeferredMailSender;
 use Drupal\markaspot_mail\Mail\Builder\NotificationTextBuilder;
 use Drupal\markaspot_mail\Mail\MailContext;
 use Drupal\markaspot_mail\Plugin\Action\NotificationMailActionBase;
@@ -148,6 +152,7 @@ final class NotificationMailLanguageTest extends UnitTestCase {
     $container->set('logger.factory', $logger_factory);
     $container->set('flood', $flood);
     $container->set('plugin.manager.mail', $mail_manager);
+    $container->set('markaspot_group.deferred_mail', new DeferredMailSender($mail_manager, $logger, $this->createConfiguredStub(AccountProxyInterface::class, ['getAccount' => $this->createStub(AccountInterface::class)]), $this->createMock(AccountSwitcherInterface::class), FALSE));
     \Drupal::setContainer($container);
 
     $class = $statusAction ? SendTermNotificationMail::class : SendNotificationMail::class;

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Drupal\Tests\markaspot_mail\Unit\Plugin\Action;
 
+use Drupal\Core\Session\AccountInterface;
+use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\Core\Session\AccountSwitcherInterface;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Group;
 
@@ -15,6 +18,7 @@ use Drupal\Core\Language\Language;
 use Drupal\Core\Language\LanguageManagerInterface;
 use Drupal\Core\Mail\MailManagerInterface;
 use Drupal\Core\Utility\Token;
+use Drupal\markaspot_group\Service\DeferredMailSender;
 use Drupal\markaspot_mail\Plugin\Action\SendNotificationMail;
 use Drupal\node\NodeInterface;
 use Drupal\Tests\UnitTestCase;
@@ -338,6 +342,114 @@ final class SendNotificationMailTest extends UnitTestCase {
   }
 
   /**
+   * Tests a web request hands the mail over only after the response.
+   *
+   * The throttle is checked during the save; the hit and the log line follow
+   * the actual hand-over, so nothing is counted for a mail not yet sent.
+   */
+  public function testWebRequestSendsAfterTheResponse(): void {
+    $flood = $this->createMock(FloodInterface::class);
+    $flood->expects($this->once())->method('isAllowed')->willReturn(TRUE);
+    $registered = 0;
+    $flood->method('register')->willReturnCallback(static function () use (&$registered): void {
+      $registered++;
+    });
+
+    $sent = 0;
+    $mail_manager = $this->createMock(MailManagerInterface::class);
+    $mail_manager->method('mail')->willReturnCallback(static function () use (&$sent): array {
+      $sent++;
+      return ['result' => TRUE];
+    });
+    $deferred = new DeferredMailSender($mail_manager, $this->createMock(LoggerInterface::class), $this->createConfiguredStub(AccountProxyInterface::class, ['getAccount' => $this->createStub(AccountInterface::class)]), $this->createMock(AccountSwitcherInterface::class), TRUE);
+
+    $action = $this->buildAction(
+      ['notification_key' => 'report_confirmation', 'recipient' => '[node:field_e_mail:value]'],
+      mailManager: $mail_manager,
+      flood: $flood,
+      deferredMail: $deferred,
+    );
+    $action->execute($this->buildNode());
+
+    $this->assertSame(0, $sent);
+    $this->assertSame(0, $registered);
+    $this->assertSame(1, $deferred->pendingCount());
+
+    $deferred->destruct();
+
+    $this->assertSame(1, $sent);
+    $this->assertSame(1, $registered);
+    $this->assertSame(0, $deferred->pendingCount());
+  }
+
+  /**
+   * Tests queued mails count against the limit within one request.
+   *
+   * A bulk operation can notify one address several times in one request;
+   * with deferred sending none of them is registered yet when the next one
+   * is checked.
+   */
+  public function testQueuedMailsCountAgainstTheThrottle(): void {
+    $flood = $this->createMock(FloodInterface::class);
+    // Nothing registered before this request: allowed while 0 < threshold.
+    $flood->method('isAllowed')->willReturnCallback(static fn (string $event, int $threshold): bool => 0 < $threshold);
+    $registered = 0;
+    $flood->method('register')->willReturnCallback(static function () use (&$registered): void {
+      $registered++;
+    });
+    $sent = 0;
+    $mail_manager = $this->createMock(MailManagerInterface::class);
+    $mail_manager->method('mail')->willReturnCallback(static function () use (&$sent): array {
+      $sent++;
+      return ['result' => TRUE];
+    });
+    $logger = $this->createMock(LoggerInterface::class);
+    $logger->expects($this->once())->method('warning');
+    $deferred = new DeferredMailSender($mail_manager, $this->createMock(LoggerInterface::class), $this->createConfiguredStub(AccountProxyInterface::class, ['getAccount' => $this->createStub(AccountInterface::class)]), $this->createMock(AccountSwitcherInterface::class), TRUE);
+
+    $action = $this->buildAction(
+      ['notification_key' => 'status_closed', 'recipient' => '[node:field_e_mail:value]'],
+      mailManager: $mail_manager,
+      logger: $logger,
+      flood: $flood,
+      deferredMail: $deferred,
+    );
+    for ($i = 0; $i < 6; $i++) {
+      $action->execute($this->buildNode());
+    }
+
+    $this->assertSame(5, $deferred->pendingCount());
+    $deferred->destruct();
+    $this->assertSame(5, $sent);
+    $this->assertSame(5, $registered);
+  }
+
+  /**
+   * Tests registered hits and queued mails add up against the limit.
+   */
+  public function testRegisteredAndQueuedHitsAddUp(): void {
+    $flood = $this->createMock(FloodInterface::class);
+    // Three hits registered by earlier requests: allowed while 3 < threshold.
+    $flood->method('isAllowed')->willReturnCallback(static fn (string $event, int $threshold): bool => 3 < $threshold);
+    $mail_manager = $this->createMock(MailManagerInterface::class);
+    $mail_manager->method('mail')->willReturn(['result' => TRUE]);
+    $deferred = new DeferredMailSender($mail_manager, $this->createMock(LoggerInterface::class), $this->createConfiguredStub(AccountProxyInterface::class, ['getAccount' => $this->createStub(AccountInterface::class)]), $this->createMock(AccountSwitcherInterface::class), TRUE);
+
+    $action = $this->buildAction(
+      ['notification_key' => 'status_closed', 'recipient' => '[node:field_e_mail:value]'],
+      flood: $flood,
+      deferredMail: $deferred,
+    );
+    for ($i = 0; $i < 4; $i++) {
+      $action->execute($this->buildNode());
+    }
+
+    // 3 registered + 2 queued reach the limit of 5.
+    $this->assertSame(2, $deferred->pendingCount());
+    $deferred->destruct();
+  }
+
+  /**
    * Tests flood backend failures cannot escape into report creation.
    */
   public function testFloodBackendFailuresDoNotEscape(): void {
@@ -401,6 +513,7 @@ final class SendNotificationMailTest extends UnitTestCase {
     ?LoggerInterface $logger = NULL,
     ?ConfigFactoryInterface $configFactory = NULL,
     ?FloodInterface $flood = NULL,
+    ?DeferredMailSender $deferredMail = NULL,
   ): SendNotificationMail {
     if ($token === NULL) {
       $token = $this->createMock(Token::class);
@@ -435,6 +548,7 @@ final class SendNotificationMailTest extends UnitTestCase {
       $flood,
       $logger ?? $this->createMock(LoggerInterface::class),
       $language_manager,
+      $deferredMail ?? new DeferredMailSender($mailManager, $this->createMock(LoggerInterface::class), $this->createConfiguredStub(AccountProxyInterface::class, ['getAccount' => $this->createStub(AccountInterface::class)]), $this->createMock(AccountSwitcherInterface::class), FALSE),
     );
     return $action;
   }

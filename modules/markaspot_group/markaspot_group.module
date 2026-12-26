@@ -6586,26 +6586,30 @@ function _markaspot_group_notify_organisation_group(NodeInterface $node, GroupIn
 
   $langcode = _markaspot_group_organisation_notification_langcode($node);
 
-  /** @var \Drupal\Core\Mail\MailManagerInterface $mail_manager */
-  $mail_manager = \Drupal::service('plugin.manager.mail');
+  // One SMTP connection per recipient: in a web request the mails go out after
+  // the response, so the reporter does not wait for every organisation member.
+  /** @var \Drupal\markaspot_group\Service\DeferredMailSender $mail_sender */
+  $mail_sender = \Drupal::service('markaspot_group.deferred_mail');
   $fallback_message = _markaspot_group_build_organisation_notification_fallback($node, $org_group, $langcode);
+  $log_context = [
+    '@gid' => $org_group->id(),
+    '@nid' => $node->id(),
+  ];
 
   foreach ($recipients as $email) {
-    $result = $mail_manager->mail('markaspot_group', 'org_notification', $email, $langcode, [
+    $mail_sender->send('markaspot_group', 'org_notification', $email, $langcode, [
       'subject' => $fallback_message['subject'],
       'message' => $fallback_message['message'],
       'node' => $node,
       'organisation' => $org_group,
-    ]);
-    if (($result['result'] ?? FALSE) !== TRUE) {
-      \Drupal::logger('markaspot_group')->error(
-        'Failed to send organisation notification for org group @gid on node @nid.',
-        [
-          '@gid' => $org_group->id(),
-          '@nid' => $node->id(),
-        ]
-      );
-    }
+    ], static function (array $result) use ($log_context): void {
+      if (($result['result'] ?? FALSE) !== TRUE) {
+        \Drupal::logger('markaspot_group')->error(
+          'Failed to send organisation notification for org group @gid on node @nid.',
+          $log_context
+        );
+      }
+    });
   }
 }
 

@@ -13,7 +13,11 @@ use Drupal\Core\Language\LanguageInterface;
 use Drupal\Core\Language\Language;
 use Drupal\Core\Language\LanguageManagerInterface;
 use Drupal\Core\Mail\MailManagerInterface;
+use Drupal\Core\Session\AccountInterface;
+use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\Core\Session\AccountSwitcherInterface;
 use Drupal\Core\Utility\Token;
+use Drupal\markaspot_group\Service\DeferredMailSender;
 use Drupal\markaspot_mail\Plugin\Action\SendTermNotificationMail;
 use Drupal\markaspot_mail\Service\DuplicateNotification;
 use Drupal\node\NodeInterface;
@@ -227,6 +231,7 @@ final class SendTermNotificationMailTest extends UnitTestCase {
       $flood,
       $logger ?? $this->createMock(LoggerInterface::class),
       $language_manager,
+      new DeferredMailSender($mailManager, $this->createMock(LoggerInterface::class), $this->createConfiguredStub(AccountProxyInterface::class, ['getAccount' => $this->createStub(AccountInterface::class)]), $this->createMock(AccountSwitcherInterface::class), FALSE),
     );
   }
 

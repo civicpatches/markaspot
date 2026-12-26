@@ -17,6 +17,7 @@ use Drupal\Core\Plugin\ContainerFactoryPluginInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\Core\StringTranslation\StringTranslationTrait;
 use Drupal\Core\Utility\Token;
+use Drupal\markaspot_group\Service\DeferredMailSender;
 use Drupal\markaspot_mail\Mail\ResolveJurisdictionFromNodeTrait;
 use Drupal\node\NodeInterface;
 use Psr\Log\LoggerInterface;
@@ -58,6 +59,7 @@ abstract class NotificationMailActionBase extends ConfigurableActionBase impleme
     protected readonly FloodInterface $flood,
     protected readonly LoggerInterface $logger,
     protected readonly LanguageManagerInterface $languageManager,
+    protected readonly DeferredMailSender $deferredMail,
   ) {
     parent::__construct($configuration, $plugin_id, $plugin_definition);
   }
@@ -76,6 +78,7 @@ abstract class NotificationMailActionBase extends ConfigurableActionBase impleme
       $container->get('flood'),
       $container->get('logger.factory')->get('markaspot_mail'),
       $container->get('language_manager'),
+      $container->get('markaspot_group.deferred_mail'),
     );
   }
 
@@ -161,10 +164,13 @@ abstract class NotificationMailActionBase extends ConfigurableActionBase impleme
         'recipient_hash' => $recipient_hash,
       ];
 
+      // Mails of this request that still wait for the end of the request
+      // count as sent, so one request cannot pass the limit by queueing.
+      $reserved = $this->deferredMail->pendingReservations(self::RECIPIENT_FLOOD_EVENT . ':' . $recipient_identifier);
       try {
-        $allowed = $this->flood->isAllowed(
+        $allowed = $reserved < $flood_limit && $this->flood->isAllowed(
           self::RECIPIENT_FLOOD_EVENT,
-          $flood_limit,
+          $flood_limit - $reserved,
           $flood_window,
           $recipient_identifier,
         );
@@ -197,8 +203,21 @@ abstract class NotificationMailActionBase extends ConfigurableActionBase impleme
       'notification_key' => $notificationKey,
     ] + $context;
 
-    $message = $this->mailManager->mail('markaspot_mail', 'notification_' . $notificationKey, $recipient, $langcode, $params);
-    if ($message['result']) {
+    // In a web request the mail goes out after the response, so the reporter
+    // does not wait for the SMTP round trip. The throttle check above stays
+    // here; the hit is only registered once the mail was handed over, as
+    // before, and the queued mail holds a reservation until then. Separate
+    // requests that overlap until then see the same count, as they did
+    // during the SMTP round trip; that window now lasts until the end of the
+    // request's mails.
+    $reservations = array_map(
+      static fn (array $bucket): string => self::RECIPIENT_FLOOD_EVENT . ':' . $bucket['identifier'],
+      $flood_buckets,
+    );
+    $this->deferredMail->send('markaspot_mail', 'notification_' . $notificationKey, $recipient, $langcode, $params, function (array $message) use ($flood_buckets, $flood_window, $notificationKey, $recipient, $entity): void {
+      if (empty($message['result'])) {
+        return;
+      }
       foreach ($flood_buckets as $flood_bucket) {
         try {
           $this->flood->register(
@@ -221,7 +240,7 @@ abstract class NotificationMailActionBase extends ConfigurableActionBase impleme
         '%recipient' => $recipient,
         '@nid' => $entity->id(),
       ]);
-    }
+    }, $reservations);
   }
 
   /**
@@ -236,8 +255,8 @@ abstract class NotificationMailActionBase extends ConfigurableActionBase impleme
     }
 
     $jurisdiction = $this->resolveJurisdictionGroupFromNode($entity);
-    // markaspot_mail does not depend on markaspot_group; never fatal in the
-    // mail path when the helper is unavailable.
+    // The helper lives in markaspot_group.module, which unit tests do not
+    // load; never fatal in the mail path when it is unavailable.
     if ($jurisdiction !== NULL && function_exists('_markaspot_group_jurisdiction_default_langcode')) {
       // Share the organisation-mail interpretation of the canonical workspace
       // setting: field_nuxt_config.languages.default, including locale aliases.

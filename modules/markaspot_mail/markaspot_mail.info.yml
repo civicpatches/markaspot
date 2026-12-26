@@ -10,5 +10,6 @@ dependencies:
   - drupal:media
   - group:group
   - markaspot_nuxt
+  - markaspot:markaspot_group
   - mailsystem:mailsystem
   - phpmailer_smtp:phpmailer_smtp
