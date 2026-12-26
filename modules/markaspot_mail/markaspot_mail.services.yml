@@ -125,6 +125,7 @@ services:
     class: Drupal\markaspot_mail\Mail\Builder\GroupMemberInvitationBuilder
     arguments:
       - '@logger.channel.markaspot_mail'
+      - '@markaspot_mail.string_translator'
     tags:
       - { name: markaspot_mail.builder }
 

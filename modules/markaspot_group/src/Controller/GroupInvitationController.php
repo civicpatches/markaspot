@@ -302,7 +302,7 @@ class GroupInvitationController extends ControllerBase {
       ->execute();
 
     // Send invitation email.
-    $langcode = $this->resolveInvitationLangcode($email);
+    $langcode = $this->resolveInvitationLangcode($email, $group);
     $this->sendInvitationEmail($email, $token, $group, $langcode, $frontendBase);
 
     $this->logger->notice('User @admin invited @email to group @group (id=@gid).', [
@@ -538,7 +538,7 @@ class GroupInvitationController extends ControllerBase {
       }
       $roles = MembershipRoleNormalizer::normalize($roles, $group->bundle());
       $roles = $this->ensureBaseMemberRole($roles, $group);
-      $langcode = $this->languageManager()->getCurrentLanguage()->getId();
+      $langcode = $this->resolveWorkspaceLangcode($group);
 
       $emailLockName = $this->buildUserEmailLockName($email);
       if (!$this->lock->acquire($emailLockName, self::USER_EMAIL_LOCK_TTL)) {
@@ -826,6 +826,7 @@ class GroupInvitationController extends ControllerBase {
         'mail' => $email,
         'status' => 1,
         'langcode' => $langcode,
+        'preferred_langcode' => $langcode,
       ]);
       $user->save();
 
@@ -917,9 +918,7 @@ class GroupInvitationController extends ControllerBase {
   /**
    * Resolves the invitation mail language for an email address.
    */
-  protected function resolveInvitationLangcode(string $email): string {
-    $fallback = $this->languageManager()->getCurrentLanguage()->getId();
-
+  protected function resolveInvitationLangcode(string $email, GroupInterface $group): string {
     try {
       $users = $this->entityTypeManager()
         ->getStorage('user')
@@ -933,11 +932,25 @@ class GroupInvitationController extends ControllerBase {
       }
     }
     catch (\Exception) {
-      // Existing invitation behavior is request-language fallback when the
-      // recipient account cannot be loaded.
+      // Use the workspace language when the recipient account cannot be loaded.
     }
 
-    return $fallback;
+    return $this->resolveWorkspaceLangcode($group);
+  }
+
+  /**
+   * Resolves the default language of the workspace a group belongs to.
+   *
+   * The dashboard calls the API without a language prefix, so the request
+   * language is the site default and says nothing about the workspace.
+   */
+  protected function resolveWorkspaceLangcode(GroupInterface $group): string {
+    $workspace = $this->resolveJurisdictionGroup($group);
+    $langcode = $workspace !== NULL
+      ? \_markaspot_group_jurisdiction_default_langcode($workspace)
+      : NULL;
+
+    return $langcode ?? $this->languageManager()->getCurrentLanguage()->getId();
   }
 
   /**

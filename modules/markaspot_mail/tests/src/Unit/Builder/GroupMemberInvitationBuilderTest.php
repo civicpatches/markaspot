@@ -7,11 +7,15 @@ namespace Drupal\Tests\markaspot_mail\Unit\Builder;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\Group;
 
+use Drupal\Core\Extension\Extension;
+use Drupal\Core\Extension\ModuleHandlerInterface;
 use Drupal\markaspot_mail\Enum\MailType;
 use Drupal\markaspot_mail\Mail\Builder\GroupMemberInvitationBuilder;
 use Drupal\markaspot_mail\Mail\MailContext;
+use Drupal\markaspot_mail\Service\MailStringTranslator;
 use Drupal\Tests\UnitTestCase;
 use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 
 #[CoversClass(\Drupal\markaspot_mail\Mail\Builder\GroupMemberInvitationBuilder::class)]
 #[Group('markaspot_mail')]
@@ -102,13 +106,57 @@ final class GroupMemberInvitationBuilderTest extends UnitTestCase {
   }
 
   /**
+   * Every shipped language gets a translated invitation without Locale.
+   */
+  public function testBuildUsesShippedTranslationsWithoutLocale(): void {
+    $root = dirname(__DIR__, 5);
+    $modules = $this->createMock(ModuleHandlerInterface::class);
+    $modules->method('moduleExists')->with('locale')->willReturn(FALSE);
+    $modules->method('getModule')->willReturnCallback(
+      static fn(string $name): Extension => new Extension($root, 'module', "$name/$name.info.yml"),
+    );
+    $translator = new MailStringTranslator($modules, $this->getStringTranslationStub(), new NullLogger(), $root);
+    $params = [
+      'group_name' => 'Parks & <Trees>',
+      'claim_url' => 'https://example.com/auth/invite?token=abc',
+      'site_name' => 'CivicSpot',
+    ];
+
+    $texts = function (string $langcode) use ($translator, $params): array {
+      $builder = new GroupMemberInvitationBuilder(new NullLogger(), $translator);
+      $builder->setStringTranslation($this->getStringTranslationStub());
+      $message = $builder->build($this->buildContext($params, $langcode));
+      $this->assertNotNull($message);
+      return [
+        $message->subject,
+        $message->content['preheader'],
+        $message->content['headline'],
+        $message->content['intro'],
+        ...$message->content['body_blocks'],
+        $message->content['cta_label'],
+      ];
+    };
+
+    $english = $texts('en');
+    $this->assertSame('Accept invitation', end($english));
+    $files = glob($root . '/markaspot_mail/translations/*.po') ?: [];
+    $this->assertNotEmpty($files);
+    foreach ($files as $file) {
+      $langcode = basename($file, '.po');
+      $translated = $texts($langcode);
+      $this->assertSame([], array_values(array_intersect($english, $translated)), "English text left in $langcode.");
+      $this->assertStringContainsString('Parks &amp; &lt;Trees&gt;', $translated[3], "Unescaped group name in $langcode.");
+    }
+  }
+
+  /**
    * Builds a MailContext pre-populated with sensible test defaults.
    */
-  private function buildContext(array $params): MailContext {
+  private function buildContext(array $params, string $langcode = 'en'): MailContext {
     return new MailContext(
       module: 'markaspot_group',
       key: 'member_invitation',
-      langcode: 'en',
+      langcode: $langcode,
       params: $params,
       to: 'invitee@example.com',
     );

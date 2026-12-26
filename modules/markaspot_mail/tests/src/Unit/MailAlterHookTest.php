@@ -7,6 +7,7 @@ namespace Drupal\Tests\markaspot_mail\Unit;
 use Drupal\markaspot_mail\Mail\MailAttachment;
 use Drupal\markaspot_mail\Enum\MailType;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 
 use Drupal\Core\Render\Markup;
@@ -305,6 +306,40 @@ final class MailAlterHookTest extends UnitTestCase {
       ->alter($message);
 
     $this->assertStringContainsString('https://management.example.com/node/42?token=secret', $message['body'][0]);
+  }
+
+  /**
+   * Only mails with translated text also get translated footer labels.
+   */
+  #[DataProvider('footerLanguageCases')]
+  public function testAlterTranslatesFooterOfTranslatedMails(string $module, string $key, bool $expected): void {
+    $builder = $this->createMock(MailBuilderInterface::class);
+    $builder->method('getType')->willReturn(MailType::ECA_ESCALATION);
+    $builder->method('supports')->with($module, $key)->willReturn(TRUE);
+    $builder->method('build')->willReturn(new MailMessage(
+      subject: 'Footer test',
+      variant: 'card_transactional',
+      content: ['headline' => 'Footer test'],
+    ));
+    $renderer = $this->createMock(MailHtmlRenderer::class);
+    $renderer->expects($this->once())
+      ->method('render')
+      ->with('card_transactional', $this->anything(), $this->anything(), 'en', NULL, $expected)
+      ->willReturn(['html' => '<p>rendered</p>', 'plain' => 'rendered']);
+
+    $message = $this->buildMessage($module, $key);
+    $this->buildHook($builder, renderer: $renderer)->alter($message);
+  }
+
+  /**
+   * Mails with and without shipped translations of their text.
+   */
+  public static function footerLanguageCases(): array {
+    return [
+      'sign-in code' => ['markaspot_passwordless', 'verification_code', TRUE],
+      'member invitation' => ['markaspot_group', 'member_invitation', TRUE],
+      'moderation stays English' => ['markaspot_moderation', 'flag_threshold', FALSE],
+    ];
   }
 
   /**

@@ -11,12 +11,14 @@ use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
+use Drupal\language\Entity\ConfigurableLanguage;
 use Drupal\markaspot_group\Controller\GroupInvitationController;
 use Drupal\markaspot_group\Service\WorkspaceAccountName;
 use Drupal\user\Entity\Role;
 use Drupal\user\Entity\User;
 use Drupal\user\UserInterface;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpFoundation\Request;
 
 /**
  * Tests account names that do not expose e-mail addresses.
@@ -157,6 +159,54 @@ final class WorkspaceAccountNameKernelTest extends KernelTestBase {
     $this->assertMatchesRegularExpression('/^lindenhof-member-[0-9a-f]{4,8}$/', $user->getAccountName());
     $this->assertStringNotContainsString('anna', $user->getAccountName());
     $this->assertSame('anna.schmidt@example.org', $user->getEmail());
+  }
+
+  /**
+   * Accepting an invitation creates the account in the workspace language.
+   */
+  public function testClaimCreatesAccountInWorkspaceLanguage(): void {
+    $this->enableModules(['language']);
+    $this->installConfig(['language']);
+    ConfigurableLanguage::createFromLangcode('fr')->save();
+    FieldStorageConfig::create([
+      'field_name' => 'field_nuxt_config',
+      'entity_type' => 'group',
+      'type' => 'string_long',
+    ])->save();
+    FieldConfig::create([
+      'field_name' => 'field_nuxt_config',
+      'entity_type' => 'group',
+      'bundle' => 'jur',
+      'label' => 'Nuxt config',
+    ])->save();
+    $workspace = Group::create([
+      'type' => 'jur',
+      'label' => 'Quartier',
+      'field_slug' => 'quartier',
+      'field_nuxt_config' => '{"languages":{"default":"fr"}}',
+    ]);
+    $workspace->save();
+    $token = str_repeat('a', 64);
+    $this->container->get('database')->insert('markaspot_group_invitations')->fields([
+      'token' => $token,
+      'email' => 'new.member@example.org',
+      'group_id' => $workspace->id(),
+      'roles' => '[]',
+      'invited_by' => 1,
+      'created' => time(),
+      'expires' => time() + 3600,
+    ])->execute();
+
+    $this->assertSame('en', \Drupal::languageManager()->getCurrentLanguage()->getId());
+    $response = $this->container->get('class_resolver')
+      ->getInstanceFromDefinition(GroupInvitationController::class)
+      ->claimInvitation($token, Request::create('/api/group-members/claim/' . $token, 'POST'));
+
+    $this->assertSame(200, $response->getStatusCode(), (string) $response->getContent());
+    $user = user_load_by_mail('new.member@example.org');
+    $this->assertInstanceOf(UserInterface::class, $user);
+    $this->assertSame('fr', $user->getPreferredLangcode(FALSE));
+    $this->assertSame('fr', $user->language()->getId());
   }
 
   /**
