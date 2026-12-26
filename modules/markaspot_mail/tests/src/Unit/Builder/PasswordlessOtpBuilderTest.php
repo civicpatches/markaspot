@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Drupal\Tests\markaspot_mail\Unit\Builder;
 
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 
+use Drupal\Component\Serialization\Yaml;
 use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\Config\ImmutableConfig;
 use Drupal\language\Config\LanguageConfigOverride;
@@ -303,6 +305,58 @@ final class PasswordlessOtpBuilderTest extends UnitTestCase {
     $this->assertStringContainsString('Pokud jste o něj nežádali', $msg->content['subtext']);
     $this->assertStringContainsString('Váš ověřovací kód je: 156428', $msg->plainText);
     $this->assertStringNotContainsString('Your verification code', $msg->plainText);
+  }
+
+  /**
+   * Shipped login code texts arrive in their language with intact characters.
+   */
+  #[DataProvider('shippedLoginCodeLanguages')]
+  public function testBuildKeepsShippedTextsIntact(string $langcode): void {
+    $directory = dirname(__DIR__, 5) . '/markaspot_passwordless/config/install';
+    $english = Yaml::decode((string) file_get_contents("$directory/markaspot_passwordless.mail.yml"));
+    $file = "$directory/language/$langcode/markaspot_passwordless.mail.yml";
+    $this->assertFileExists($file);
+    $shipped = Yaml::decode((string) file_get_contents($file));
+
+    $config = $this->createMock(ImmutableConfig::class);
+    $config->method('get')->willReturnCallback(static fn(string $key): mixed => $english[$key] ?? NULL);
+    $configFactory = $this->createMock(ConfigFactoryInterface::class);
+    $configFactory->method('get')->willReturn($config);
+    $override = $this->createMock(LanguageConfigOverride::class);
+    $override->method('get')->willReturnCallback(static fn(string $key): mixed => $shipped[$key] ?? NULL);
+    $languageManager = $this->createMock(ConfigurableLanguageManagerInterface::class);
+    $languageManager->method('getLanguageConfigOverride')->willReturn($override);
+
+    $message = $this->buildBuilder($configFactory, $languageManager)->build(new MailContext(
+      module: 'markaspot_passwordless',
+      key: 'verification_code',
+      langcode: $langcode,
+      params: ['code' => '156428', 'expires_in' => '30', 'platform_name' => 'CivicSpot'],
+      to: 'user@example.com',
+    ));
+
+    $this->assertNotNull($message);
+    foreach (['headline', 'preheader', 'subtext'] as $part) {
+      $text = $message->content[$part];
+      $this->assertNotSame('', $text);
+      $this->assertTrue(mb_check_encoding($text, 'UTF-8'), "Broken characters in $part.");
+      $this->assertNotSame(strtr($english['verification_code'][$part], ['@minutes' => '30']), $text, "English $part.");
+    }
+    $this->assertStringContainsString('30', $message->content['preheader']);
+  }
+
+  /**
+   * Languages with shipped mail translations; easy German uses German.
+   */
+  public static function shippedLoginCodeLanguages(): array {
+    $cases = [];
+    foreach (glob(dirname(__DIR__, 4) . '/translations/*.po') ?: [] as $file) {
+      $langcode = basename($file, '.po');
+      if ($langcode !== 'de-ls') {
+        $cases[$langcode] = [$langcode];
+      }
+    }
+    return $cases;
   }
 
   /**
