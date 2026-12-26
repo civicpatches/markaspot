@@ -27,6 +27,7 @@ use Drupal\markaspot_group\Service\JurisdictionScopeValidator;
 use Drupal\markaspot_group\Service\WorkspaceVisibilityInterface;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\markaspot_open311\Exception\GeoreportException;
+use Drupal\markaspot_open311\Query\ReportReadScope;
 use Drupal\markaspot_open311\Query\RestrictedListFilters;
 use Drupal\markaspot_open311\Service\GeoreportProcessorService;
 use Drupal\markaspot_nuxt\Service\FeatureScopeResolver;
@@ -751,7 +752,7 @@ final class GeoreportRequestIndexResource extends ResourceBase {
    *   Throws 400 when a claim exists but cannot resolve to a jurisdiction.
    */
   protected function resolveClaimedJurisdictionId(array $requestData): ?int {
-    if (!$this->hasJurisdictionClaim($requestData)) {
+    if (!ReportReadScope::hasJurisdictionClaim($requestData)) {
       return NULL;
     }
 
@@ -771,19 +772,6 @@ final class GeoreportRequestIndexResource extends ResourceBase {
     }
 
     return $jurisdictionId;
-  }
-
-  /**
-   * Checks if request data contains a non-empty jurisdiction claim.
-   */
-  protected function hasJurisdictionClaim(array $requestData): bool {
-    foreach (['jurisdiction_id', 'jurisdiction', 'gid'] as $key) {
-      if (array_key_exists($key, $requestData) && trim((string) $requestData[$key]) !== '') {
-        return TRUE;
-      }
-    }
-
-    return FALSE;
   }
 
   /**
@@ -881,195 +869,48 @@ final class GeoreportRequestIndexResource extends ResourceBase {
   }
 
   /**
+   * Returns the read scope shared with the other GeoReport collections.
+   */
+  private function reportReadScope(): ReportReadScope {
+    return new ReportReadScope(
+      $this->currentUser,
+      $this->requestStack,
+      $this->workspaceVisibility,
+      $this->apiKeyAuthConfig,
+      $this->config,
+      $this->entityTypeManager,
+      $this->hierarchyResolver,
+      $this->jurisdictionScopeValidator,
+      $this->featureScopeResolver,
+    );
+  }
+
+  /**
    * Restricts API-key reads to the owner's jurisdiction memberships.
    */
   protected function applyApiKeyJurisdictionReadScope(QueryInterface $query, array $parameters, ?int $resolvedJurisdictionId): void {
-    if (!$this->currentRequestUsesApiKey()
-      || !$this->jurisdictionScopeValidator
-      || $this->currentUser->isAnonymous()) {
-      return;
-    }
-
-    if (!$resolvedJurisdictionId && $this->hasJurisdictionClaim($parameters)) {
-      $this->jurisdictionScopeValidator->logViolation(
-        (int) $this->currentUser->id(),
-        NULL,
-        $this->jurisdictionScopeValidator->getAllowedJurisdictionIds($this->currentUser),
-        400,
-        'invalid_claim'
-      );
-      throw new GeoreportException('Invalid jurisdiction_id.', 400);
-    }
-
-    if ($resolvedJurisdictionId) {
-      $this->jurisdictionScopeValidator
-        ->resolveSubmissionJurisdiction($resolvedJurisdictionId, $this->currentUser);
-      return;
-    }
-
-    $allowedJurisdictionIds = $this->jurisdictionScopeValidator
-      ->getAllowedJurisdictionIds($this->currentUser);
-    if (count($allowedJurisdictionIds) > 1
-      && !$this->isRequestIdLookup($parameters)
-      && $this->featureScopeResolver?->isSelfServicePlatform() === TRUE) {
-      $this->jurisdictionScopeValidator->logViolation(
-        (int) $this->currentUser->id(),
-        NULL,
-        $allowedJurisdictionIds,
-        400,
-        'unscoped_list_read',
-      );
-      throw new GeoreportException('jurisdiction_id required', 400);
-    }
-
-    if ($allowedJurisdictionIds === []) {
-      $query->condition('nid', [0], 'IN');
-      return;
-    }
-
-    $scopeJurisdictionIds = [];
-    foreach ($allowedJurisdictionIds as $jurisdictionId) {
-      $scopeJurisdictionIds = array_merge(
-        $scopeJurisdictionIds,
-        $this->hierarchyResolver
-          ? $this->hierarchyResolver->getScopeJurisdictionIds($jurisdictionId)
-          : []
-      );
-    }
-
-    $scopeJurisdictionIds = array_values(array_unique(array_map(
-      'intval',
-      $scopeJurisdictionIds
-    )));
-    $scopeJurisdictionIds = array_values(array_diff(
-      $scopeJurisdictionIds,
-      $this->workspaceVisibility->getRestrictedJurisdictionIds(),
-    ));
-    $query->condition('field_jurisdiction', $scopeJurisdictionIds ?: [0], 'IN');
+    $this->reportReadScope()->applyApiKeyJurisdictionReadScope($query, $parameters, $resolvedJurisdictionId);
   }
 
   /**
    * Restricts anonymous-equivalent reads to publicly visible workspaces.
    */
   protected function applyAnonymousWorkspaceReadScope(QueryInterface $query): void {
-    $isAnonymous = $this->currentUser->isAnonymous();
-    if (!$isAnonymous && !$this->currentRequestUsesApiKey()) {
-      return;
-    }
-
-    $restricted = $this->workspaceVisibility
-      ->getRestrictedJurisdictionIds();
-    if ($isAnonymous
-      && $this->featureScopeResolver?->isSelfServicePlatform() === TRUE) {
-      $query->condition(
-        'field_jurisdiction',
-        $this->getAnonymousVisibleJurisdictionIds($restricted) ?: [0],
-        'IN',
-      );
-    }
-    elseif ($isAnonymous && $restricted === []) {
-      // Municipal stacks historically had no anonymous jurisdiction filter.
-      // Preserve that behavior until an operator explicitly restricts one.
-      return;
-    }
-
-    if ($restricted !== []) {
-      // field_jurisdiction is multi-value. A row-level NOT IN would let a
-      // request assigned to both restricted and public workspaces through via
-      // its public row. The tagged SQL anti-subquery excludes the whole NID
-      // when any target is restricted. Unassigned municipal requests have no
-      // matching subquery row and therefore remain visible off-platform.
-      $query->addTag('markaspot_open311_workspace_visibility');
-      $query->addMetaData(
-        'markaspot_open311_restricted_jurisdiction_ids',
-        $restricted,
-      );
-    }
-  }
-
-  /**
-   * Gets public jurisdiction IDs without loading group entities.
-   *
-   * @param int[] $restricted
-   *   Explicitly restricted jurisdiction IDs.
-   *
-   * @return int[]
-   *   Public jurisdiction group IDs.
-   */
-  protected function getAnonymousVisibleJurisdictionIds(array $restricted): array {
-    $ids = $this->entityTypeManager->getStorage('group')->getQuery()
-      ->accessCheck(FALSE)
-      ->condition('type', $this->jurisdictionGroupType())
-      ->execute();
-
-    return array_values(array_diff(
-      array_map('intval', $ids),
-      $restricted,
-    ));
+    $this->reportReadScope()->applyAnonymousWorkspaceReadScope($query);
   }
 
   /**
    * Applies caller-appropriate behavior for invalid jurisdiction claims.
    */
   protected function applyInvalidJurisdictionClaimScope(QueryInterface $query, array $parameters, ?int $resolvedJurisdictionId): void {
-    if (!$this->hasJurisdictionClaim($parameters)) {
-      return;
-    }
-
-    $valid = $resolvedJurisdictionId !== NULL
-      && $this->isJurisdictionGroupId($resolvedJurisdictionId);
-    if ($valid) {
-      return;
-    }
-
-    if (!$this->currentUser->isAnonymous()
-      && !$this->currentRequestUsesApiKey()) {
-      throw new GeoreportException('Invalid jurisdiction_id.', 400);
-    }
-
-    // Anonymous callers get an empty scoped result instead of an existence
-    // oracle for numeric tenant IDs.
-    $query->condition('nid', [0], 'IN');
+    $this->reportReadScope()->applyInvalidJurisdictionClaimScope($query, $parameters, $resolvedJurisdictionId);
   }
 
   /**
    * Checks whether an anonymous-equivalent claim must resolve as empty.
    */
   protected function anonymousJurisdictionClaimIsUnreadable(array $parameters, ?int $resolvedJurisdictionId): bool {
-    if ((!$this->currentUser->isAnonymous() && !$this->currentRequestUsesApiKey())
-      || !$this->hasJurisdictionClaim($parameters)) {
-      // Outside self-service, an unclaimed municipal list must remain
-      // unscoped. Explicit claims still honor an operator-set restriction.
-      return FALSE;
-    }
-
-    if ($resolvedJurisdictionId === NULL || !$this->isJurisdictionGroupId($resolvedJurisdictionId)) {
-      return TRUE;
-    }
-
-    return !$this->workspaceVisibility->canAnonymousView($resolvedJurisdictionId);
-  }
-
-  /**
-   * Checks whether the request targets explicit service request IDs.
-   */
-  protected function isRequestIdLookup(array $parameters): bool {
-    return isset($parameters['id']) || isset($parameters['nids']);
-  }
-
-  /**
-   * Checks whether an ID resolves to a jurisdiction group.
-   */
-  protected function isJurisdictionGroupId(int $groupId): bool {
-    $group = $this->entityTypeManager->getStorage('group')->load($groupId);
-    return $group && $this->isJurisdictionGroup($group);
-  }
-
-  /**
-   * Checks whether a group is the configured jurisdiction bundle.
-   */
-  protected function isJurisdictionGroup(object $group): bool {
-    return method_exists($group, 'bundle') && $group->bundle() === $this->jurisdictionGroupType();
+    return $this->reportReadScope()->anonymousJurisdictionClaimIsUnreadable($parameters, $resolvedJurisdictionId);
   }
 
   /**
@@ -1085,18 +926,7 @@ final class GeoreportRequestIndexResource extends ResourceBase {
    * Checks whether the current request authenticated through an API key.
    */
   protected function currentRequestUsesApiKey(): bool {
-    $request = $this->requestStack->getCurrentRequest();
-    if (!$request) {
-      return FALSE;
-    }
-
-    $headerName = $this->apiKeyAuthConfig->get('api_key_request_header_name');
-    $postName = $this->apiKeyAuthConfig->get('api_key_post_parameter_name');
-    $queryName = $this->apiKeyAuthConfig->get('api_key_get_parameter_name');
-
-    return ($queryName && !empty($request->query->get($queryName)))
-      || ($postName && !empty($request->request->get($postName)))
-      || ($headerName && !empty($request->headers->get($headerName)));
+    return $this->reportReadScope()->currentRequestUsesApiKey();
   }
 
   /**

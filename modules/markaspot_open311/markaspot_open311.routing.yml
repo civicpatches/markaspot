@@ -29,3 +29,18 @@ markaspot_open311.georeport_category_stats:
   options:
     no_cache: FALSE
     _auth: ['cookie', 'api_key_auth']
+
+markaspot_open311.georeport_points:
+  path: '/georeport/v2/points.json'
+  defaults:
+    _controller: '\Drupal\markaspot_open311\Controller\GeoreportPointsController::getPoints'
+    _title: 'GeoReport Points'
+    _format: 'json'
+  methods: [GET]
+  requirements:
+    _user_is_logged_in: 'TRUE'
+    _permission: 'restful get georeport_request_index_resource'
+    _custom_access: '\Drupal\markaspot_open311\Controller\GeoreportPointsController::access'
+  options:
+    no_cache: TRUE
+    _auth: ['api_key_auth']

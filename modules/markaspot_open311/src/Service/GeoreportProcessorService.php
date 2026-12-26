@@ -2886,6 +2886,80 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
   }
 
   /**
+   * Returns how the request list presents a category.
+   *
+   * @param int $tid
+   *   The category term ID.
+   * @param string $langcode
+   *   The requested language code.
+   *
+   * @return array{name: string|null, color: string, icon: string}
+   *   Empty strings for values the term does not have. The name is NULL when
+   *   the term no longer exists.
+   */
+  public function getCategoryPresentation(int $tid, string $langcode): array {
+    $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($tid);
+    if (!$term instanceof TermInterface) {
+      return ['name' => NULL, 'color' => '', 'icon' => ''];
+    }
+
+    $term = $this->resolvePublicCategoryTranslation($term, $langcode);
+    return [
+      'name' => (string) $term->getName(),
+      'color' => (string) $this->getTermColor($term, 'field_category_hex'),
+      'icon' => (string) $this->getTermIcon($term, 'field_category_icon'),
+    ];
+  }
+
+  /**
+   * Returns how the request list presents a status.
+   *
+   * @param int $tid
+   *   The status term ID.
+   * @param string $langcode
+   *   The requested language code.
+   *
+   * @return array{name: string, color: string, icon: string, state: string}
+   *   Empty strings for values the term does not have. The state is "open" or
+   *   "closed".
+   */
+  public function getStatusPresentation(int $tid, string $langcode): array {
+    $state = $this->mapStatusToOpenClosedValue($tid);
+    $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($tid);
+    if (!$term instanceof TermInterface) {
+      return ['name' => '', 'color' => '', 'icon' => '', 'state' => $state];
+    }
+
+    if ($term->hasTranslation($langcode)) {
+      $term = $term->getTranslation($langcode);
+    }
+    return [
+      'name' => (string) $term->getName(),
+      'color' => (string) $this->getTermColor($term, 'field_status_hex'),
+      'icon' => (string) $this->getTermIcon($term, 'field_status_icon'),
+      'state' => $state,
+    ];
+  }
+
+  /**
+   * Returns the color of a term, or an empty string.
+   */
+  private function getTermColor(object $term, string $fieldName): mixed {
+    return ($term->hasField($fieldName) && !$term->get($fieldName)->isEmpty())
+      ? $term->get($fieldName)->color
+      : '';
+  }
+
+  /**
+   * Returns the icon of a term, or an empty string.
+   */
+  private function getTermIcon(object $term, string $fieldName): mixed {
+    return ($term->hasField($fieldName) && !$term->get($fieldName)->isEmpty())
+      ? $term->get($fieldName)->value ?? ''
+      : '';
+  }
+
+  /**
    * Maps a taxonomy term ID to an "open" or "closed" status value.
    *
    * @param int|null $taxonomyId
@@ -3864,12 +3938,8 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
         $term = $terms[$categoryId] instanceof TermInterface
           ? $this->resolvePublicCategoryTranslation($terms[$categoryId], $langcode)
           : $terms[$categoryId];
-        $extendedAttributes['category_hex'] = ($term->hasField('field_category_hex') && !$term->get('field_category_hex')->isEmpty())
-          ? $term->get('field_category_hex')->color
-          : '';
-        $extendedAttributes['category_icon'] = ($term->hasField('field_category_icon') && !$term->get('field_category_icon')->isEmpty())
-          ? $term->get('field_category_icon')->value ?? ''
-          : '';
+        $extendedAttributes['category_hex'] = $this->getTermColor($term, 'field_category_hex');
+        $extendedAttributes['category_icon'] = $this->getTermIcon($term, 'field_category_icon');
       }
       else {
         $extendedAttributes['category_hex'] = '';
@@ -3887,12 +3957,8 @@ class GeoreportProcessorService implements GeoreportProcessorServiceInterface {
           $term = $term->getTranslation($langcode);
         }
         $extendedAttributes['status_descriptive_name'] = $term->getName() ?? '';
-        $extendedAttributes['status_hex'] = ($term->hasField('field_status_hex') && !$term->get('field_status_hex')->isEmpty())
-          ? $term->get('field_status_hex')->color
-          : '';
-        $extendedAttributes['status_icon'] = ($term->hasField('field_status_icon') && !$term->get('field_status_icon')->isEmpty())
-          ? $term->get('field_status_icon')->value ?? ''
-          : '';
+        $extendedAttributes['status_hex'] = $this->getTermColor($term, 'field_status_hex');
+        $extendedAttributes['status_icon'] = $this->getTermIcon($term, 'field_status_icon');
       }
       else {
         $extendedAttributes['status_descriptive_name'] = '';

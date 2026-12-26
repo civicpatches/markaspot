@@ -8,6 +8,24 @@ services:
     tags:
       - { name: service_collector, tag: markaspot_open311.restricted_list_filter, call: addFilter }
 
+  markaspot_open311.config.settings:
+    class: Drupal\Core\Config\ImmutableConfig
+    factory: ['@config.factory', 'get']
+    arguments: ['markaspot_open311.settings']
+
+  markaspot_open311.config.api_key_auth:
+    class: Drupal\Core\Config\ImmutableConfig
+    factory: ['@config.factory', 'get']
+    arguments: ['services_api_key_auth.settings']
+
+  markaspot_open311.report_read_scope:
+    class: Drupal\markaspot_open311\Query\ReportReadScope
+    arguments: ['@current_user', '@request_stack', '@markaspot_group.workspace_visibility', '@markaspot_open311.config.api_key_auth', '@markaspot_open311.config.settings', '@entity_type.manager', '@markaspot_group.hierarchy_resolver', '@markaspot_group.jurisdiction_scope_validator', '@?markaspot_nuxt.feature_scope_resolver']
+
+  markaspot_open311.report_points_builder:
+    class: Drupal\markaspot_open311\Service\ReportPointsBuilder
+    arguments: ['@markaspot_open311.processor', '@markaspot_open311.report_read_scope', '@current_user', '@entity_type.manager', '@entity_field.manager', '@database', '@datetime.time', '@config.factory']
+
   markaspot_open311.log_redactor:
     class: Drupal\markaspot_open311\Logger\LogRedactor
 

@@ -84,7 +84,7 @@ final class GeoreportRequestIndexApiKeyScopeTest extends UnitTestCase {
    * Explicit ID lookup parameters bypass only the enumeration guard.
    *
    * @covers ::applyApiKeyJurisdictionReadScope
-   * @covers ::isRequestIdLookup
+   * @covers \Drupal\markaspot_open311\Query\ReportReadScope::isRequestIdLookup
    */
   public function testIdAndNidsLookupsRemainMembershipScoped(): void {
     foreach ([['id' => 'ABC-1'], ['nids' => '101,102']] as $parameters) {
@@ -133,7 +133,7 @@ final class GeoreportRequestIndexApiKeyScopeTest extends UnitTestCase {
    * turn into a way around the scope itself.
    *
    * @covers ::applyApiKeyJurisdictionReadScope
-   * @covers ::isRequestIdLookup
+   * @covers \Drupal\markaspot_open311\Query\ReportReadScope::isRequestIdLookup
    */
   public function testEmptyKeyScopeAlsoDeniesIdLookups(): void {
     foreach ([['id' => 'ABC-1'], ['nids' => '101,102']] as $parameters) {

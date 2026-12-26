@@ -80,7 +80,8 @@ class GeoreportCacheSubscriber implements EventSubscriberInterface {
       return;
     }
 
-    if ($this->isCredentialedRequest($request)) {
+    // The points endpoint must never be cached, not even its refusals.
+    if ($this->isCredentialedRequest($request) || str_ends_with($path, '/georeport/v2/points.json')) {
       $response->headers->set('Cache-Control', 'private, no-store');
       $response->headers->set('X-Cache-Policy', 'private, no-store');
       $response->setVary(array_merge(

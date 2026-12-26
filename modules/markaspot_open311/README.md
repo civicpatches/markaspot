@@ -45,6 +45,11 @@ Create a new service request.
 
 List available service categories.
 
+### GET /georeport/v2/points.json
+
+List the positions of all public reports of a jurisdiction, see
+[Map points](#map-points).
+
 ## Configuration
 
 Configure at: `/admin/config/services/markaspot-open311`
@@ -192,6 +197,46 @@ flags.
 ```
 GET /georeport/v2/requests.json?extensions=summary&permissions=false
 ```
+
+### Map points
+
+`GET /georeport/v2/points.json` returns the positions of all public reports of a
+jurisdiction in one compact response, for maps that would otherwise page through
+the request list. It is not part of Open311 and only exists as JSON.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `jurisdiction_id` | string | Required, ID or slug. Without it the response is a 400 |
+| `langcode` | string | Language of the names, negotiated like in the request list |
+
+All other parameters are ignored.
+
+```json
+{
+  "total": 1250,
+  "complete": true,
+  "categories": { "12": { "name": "Litter", "color": "#5A7D2B", "icon": "i-lucide-trash" } },
+  "statuses": { "3": { "name": "In progress", "color": "#E0A100", "icon": "i-lucide-clock", "state": "open" } },
+  "points": [ ["42-2026", 52.37403, 4.88969, 12, 3, 1767225600] ]
+}
+```
+
+- A point holds the request ID, latitude, longitude, category, status and
+  creation time (Unix), newest first. Category and status are `null` when the
+  report has none. The request list treats a report without a status as open.
+- Names, colors, icons and states equal those of the request list with
+  `extensions=summary`. A value the term does not have is an empty string. The
+  name of a category that no longer exists is `null`.
+- Only published reports with a position are included, whatever the key account
+  may read elsewhere. The values come from the default translation of a report.
+- Above 10,000 points, `complete` is `false`, `points` is empty and `total` still
+  holds the number of reports. Use the request list in that case.
+- The endpoint accepts API keys only. A session, with or without a key, and
+  anonymous requests get a 403. The key account needs the permissions
+  `restful get georeport_request_index_resource` and `access open311 extension`
+  (or `access open311 advanced properties`).
+- Jurisdiction scope, workspace visibility and rate limit are those of the
+  request list. Responses are never cached (`private, no-store`).
 
 ## Dependencies
 
