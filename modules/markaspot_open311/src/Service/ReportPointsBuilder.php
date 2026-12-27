@@ -153,7 +153,9 @@ final class ReportPointsBuilder {
     $select = $this->database->select((string) $storage->getDataTable(), 'n');
     $select->fields('n', ['nid', 'created'])
       ->condition('n.nid', $nids, 'IN')
-      ->condition('n.default_langcode', 1);
+      ->condition('n.default_langcode', 1)
+      // Again: a report may be withdrawn between the two queries.
+      ->condition('n.status', 1);
     $select->addField('n', $mapping->getFieldColumnName($definitions['request_id'], 'value'), 'request_id');
 
     $fields = [

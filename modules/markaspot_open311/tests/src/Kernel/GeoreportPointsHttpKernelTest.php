@@ -180,6 +180,25 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
   }
 
   /**
+   * A report that is withdrawn after the visibility query stays away.
+   */
+  public function testValuesAreReadFromPublicReportsOnly(): void {
+    $storage = $this->container->get('entity_type.manager')->getStorage('node');
+    $reports = $storage->loadByProperties(['request_id' => ['PUB-1', 'PLAIN-1']]);
+    $this->assertCount(2, $reports);
+    $load = new \ReflectionMethod(ReportPointsBuilder::class, 'loadPoints');
+    $builder = $this->createBuilder(ReportPointsBuilder::MAX_POINTS);
+    $this->assertCount(2, $load->invoke($builder, array_keys($reports)));
+
+    foreach ($reports as $report) {
+      if ($report->get('request_id')->value === 'PUB-1') {
+        $report->setUnpublished()->save();
+      }
+    }
+    $this->assertSame(['PLAIN-1'], array_column($load->invoke($builder, array_keys($reports)), 0));
+  }
+
+  /**
    * Privileged key accounts see drafts in the list, never on the map.
    */
   #[DataProvider('providerPrivilegedAccounts')]
@@ -641,7 +660,19 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
     $request->headers->set('api_key', self::KEY);
     $this->container->get('request_stack')->push($request);
     $this->container->get('current_user')->setAccount($this->keyAccount);
-    $builder = new ReportPointsBuilder(
+    try {
+      return $this->createBuilder($limit)->build((string) $this->jurisdictions['open']->id(), 'en');
+    }
+    finally {
+      $this->container->get('request_stack')->pop();
+    }
+  }
+
+  /**
+   * Creates the builder with a limit of its own.
+   */
+  private function createBuilder(int $limit): ReportPointsBuilder {
+    return new ReportPointsBuilder(
       $this->container->get('markaspot_open311.processor'),
       $this->container->get('markaspot_open311.report_read_scope'),
       $this->container->get('current_user'),
@@ -652,12 +683,6 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
       $this->container->get('config.factory'),
       $limit,
     );
-    try {
-      return $builder->build((string) $this->jurisdictions['open']->id(), 'en');
-    }
-    finally {
-      $this->container->get('request_stack')->pop();
-    }
   }
 
   /**
