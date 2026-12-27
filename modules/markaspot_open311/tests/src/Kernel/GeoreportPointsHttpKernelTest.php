@@ -549,6 +549,7 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
   public static function providerRateLimits(): array {
     return [
       'all points' => ['georeport_api_points', 600, '', '&q=PUB-1'],
+      'blank search' => ['georeport_api_points', 600, '&q=%20', '&q=PUB-1'],
       'search' => ['georeport_api_points_search', 60, '&q=PUB-1', ''],
     ];
   }
@@ -739,7 +740,7 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
   }
 
   /**
-   * Asserts that a search answers 503 and reveals nothing about itself.
+   * Asserts that a search answers 503 and is not named in PHP's error log.
    */
   private function assertSearchIsUnavailable(string $search): void {
     $log = (string) tempnam(sys_get_temp_dir(), 'points');

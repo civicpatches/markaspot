@@ -74,7 +74,7 @@ final class ReportPointsBuilder {
    *   When the request list would refuse the jurisdiction as well, or when the
    *   search is not available.
    */
-  public function build(string $jurisdictionId, string $langcode, string $search = ''): array {
+  public function build(string $jurisdictionId, string $langcode, #[\SensitiveParameter] string $search = ''): array {
     $query = $this->createQuery([
       'jurisdiction_id' => $jurisdictionId,
       'langcode' => $langcode,
@@ -106,7 +106,7 @@ final class ReportPointsBuilder {
    * @return int[]|string[]
    *   Node IDs of the matching reports in response order.
    */
-  private function search(array $nids, QueryInterface $query, string $search): array {
+  private function search(array $nids, QueryInterface $query, #[\SensitiveParameter] string $search): array {
     // The search would take an empty restriction for none.
     if ($nids === []) {
       return [];

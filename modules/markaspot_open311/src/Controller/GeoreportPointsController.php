@@ -88,9 +88,8 @@ final class GeoreportPointsController implements ContainerInjectionInterface {
    *   rate limit and 503 when the search is not available.
    */
   public function getPoints(Request $request): JsonResponse {
-    $search = $request->query->all()['q'] ?? '';
+    $search = GeoreportRequestIndexResource::normaliseSearchParameter($request->query->all()['q'] ?? '');
     $this->checkRateLimit($search === '' ? 'georeport_api_points' : 'georeport_api_points_search');
-    $search = GeoreportRequestIndexResource::normaliseSearchParameter($search);
 
     $parameters = array_filter($request->query->all(), 'is_string');
     $jurisdictionId = $parameters['jurisdiction_id'] ?? '';
