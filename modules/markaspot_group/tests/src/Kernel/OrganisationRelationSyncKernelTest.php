@@ -16,6 +16,7 @@ use Drupal\group\Entity\GroupRelationshipInterface;
 use Drupal\group\Entity\GroupType;
 use Drupal\KernelTests\KernelTestBase;
 use Drupal\markaspot_group\Drush\Commands\OrganisationRelationSyncCommands;
+use Drupal\markaspot_group\Service\DeferredMailSender;
 use Drupal\markaspot_group\Service\OrganisationRelationSync;
 use Drupal\node\Entity\Node;
 use Drupal\node\Entity\NodeType;
@@ -26,6 +27,8 @@ use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\Console\Input\ArrayInput;
 use Symfony\Component\Console\Output\BufferedOutput;
 use Symfony\Component\DependencyInjection\Reference;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\KernelEvents;
 
 /**
  * Tests mas:org-relations:sync: field_organisation wins, nothing else moves.
@@ -611,6 +614,44 @@ final class OrganisationRelationSyncKernelTest extends KernelTestBase {
    */
   public function testSubmittedOrganisationIsNotifiedOnceOnInsert(): void {
     $this->createRequest('Damaged road sign', [(int) $this->roadWorks->id()]);
+
+    $mails = $this->collectedMails();
+    $this->assertCount(1, $mails);
+    $this->assertSame('org_notification', $mails[0]['key']);
+    $this->assertSame('roads@example.test', $mails[0]['to']);
+  }
+
+  /**
+   * In a web request the organisation mail waits for the end of the request.
+   *
+   * The save itself sends nothing; the kernel's destruct step after the
+   * response hands the mail over.
+   */
+  public function testWebRequestNotifiesTheOrganisationAfterTheResponse(): void {
+    $sender = new DeferredMailSender(
+      $this->container->get('plugin.manager.mail'),
+      $this->container->get('logger.channel.markaspot_group'),
+      $this->container->get('current_user'),
+      $this->container->get('account_switcher'),
+      TRUE,
+    );
+    $this->container->set('markaspot_group.deferred_mail', $sender);
+
+    $this->createRequest('Damaged road sign', [(int) $this->roadWorks->id()]);
+
+    $this->assertSame([], $this->collectedMails());
+    $this->assertSame(1, $sender->pendingCount());
+
+    // The kernel's own terminate step hands the mail over, as after a
+    // response under PHP-FPM: the terminate event first, destruct after it.
+    // The event listener also creates the sender for mails that later
+    // destruct steps trigger, so both registrations are load-bearing.
+    $this->assertContains([$sender, 'onTerminate'], $this->container->get('event_dispatcher')->getListeners(KernelEvents::TERMINATE));
+    $this->assertContains('markaspot_group.deferred_mail', $this->container->getParameter('kernel.destructable_services'));
+    $request = $this->container->get('request_stack')->getCurrentRequest();
+    $kernel = $this->container->get('kernel');
+    $kernel->preHandle($request);
+    $kernel->terminate($request, new Response());
 
     $mails = $this->collectedMails();
     $this->assertCount(1, $mails);

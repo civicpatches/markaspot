@@ -16,16 +16,20 @@ use Drupal\Core\Language\LanguageInterface;
 use Drupal\Core\Language\LanguageManagerInterface;
 use Drupal\Core\Mail\MailManagerInterface;
 use Drupal\Core\Session\AccountInterface;
+use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\Core\Session\AccountSwitcherInterface;
 use Drupal\Core\StringTranslation\TranslatableMarkup;
 use Drupal\Core\StringTranslation\TranslationInterface;
 use Drupal\Component\Utility\EmailValidatorInterface;
 use Drupal\group\Entity\GroupInterface;
 use Drupal\group\Entity\GroupRelationshipInterface;
+use Drupal\markaspot_group\Service\DeferredMailSender;
 use Drupal\markaspot_group\Service\JurisdictionHierarchyResolverInterface;
 use Drupal\node\Entity\Node;
 use Drupal\node\NodeInterface;
 use Drupal\Tests\UnitTestCase;
 use Drupal\user\UserInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
 
@@ -1245,6 +1249,7 @@ class GroupSyncMultiOrgTest extends UnitTestCase {
 
     $container = new ContainerBuilder();
     $container->set('plugin.manager.mail', $mailManager);
+    $container->set('markaspot_group.deferred_mail', new DeferredMailSender($mailManager, $this->createMock(LoggerInterface::class), $this->createConfiguredStub(AccountProxyInterface::class, ['getAccount' => $this->createStub(AccountInterface::class)]), $this->createMock(AccountSwitcherInterface::class), FALSE));
     $container->set('request_stack', $requestStack);
     $container->set('config.factory', $configFactory);
     $container->set('email.validator', $emailValidator);
