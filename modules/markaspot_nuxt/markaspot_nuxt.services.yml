@@ -39,6 +39,16 @@ services:
   markaspot_nuxt.jsonapi_page_cache_request_policy:
     class: Drupal\markaspot_nuxt\Language\JsonApiPageCacheRequestPolicy
     arguments: ['@page_cache_request_policy', '@markaspot_nuxt.jsonapi_read_language']
+  # Values and shape of the mapPoints=1 answer of the service request list.
+  # Fetched by CachedCountEntityResource, which keeps Core's constructor.
+  markaspot_nuxt.map_points_builder:
+    class: Drupal\markaspot_nuxt\JsonApi\MapPointsBuilder
+    arguments:
+      - '@entity_type.manager'
+      - '@entity_field.manager'
+      - '@database'
+      - '@current_user'
+      - '@markaspot_nuxt.feature_scope_resolver'
 
   markaspot_nuxt.public_url_validator:
     class: Drupal\markaspot_nuxt\Service\PublicUrlValidator

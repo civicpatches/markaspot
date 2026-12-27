@@ -203,6 +203,16 @@ final class DeferredAccessQueryWrapper implements QueryInterface {
   }
 
   /**
+   * Returns the access-checked query itself, without the two-phase logic.
+   *
+   * For callers that need every visible row rather than one page: nothing but
+   * their own range limits the result.
+   */
+  public function getAccessCheckedQuery(): SqlQuery {
+    return $this->inner;
+  }
+
+  /**
    * Runs the guarded two-phase query, or the inner query, and returns rows.
    *
    * @return array<int|string, int|string>
