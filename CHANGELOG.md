@@ -1,5 +1,24 @@
 # Changelog
 
+## [11.9.279](https://github.com/civicpatches/markaspot/compare/11.9.278...11.9.279) (2026-12-27)
+
+### Features
+
+* **nuxt:** answer the service request list with map points for mapPoints=1 ([b8e82f8](https://github.com/civicpatches/markaspot/commit/b8e82f8ee4159e1c761756eefa04adedc9a7c7d2))
+* **open311:** add a points endpoint for the public map ([cb8590c](https://github.com/civicpatches/markaspot/commit/cb8590c6658b6c1cdd163dff9b78647847aab73a))
+* **open311:** search the points of the public map ([b280925](https://github.com/civicpatches/markaspot/commit/b280925eb67cc0fd896f8280c25f49c10d2ba14e))
+
+### Bug Fixes
+
+* **group:** invite members in the language of their workspace ([4e745d9](https://github.com/civicpatches/markaspot/commit/4e745d9e807b173097d7bfe113d17fa801648932))
+* **open311:** count a blank search as a read of the points, and keep search words out of traces ([ef1e2a9](https://github.com/civicpatches/markaspot/commit/ef1e2a9cdb6e4962a078327dc3c79da132d8732f))
+* **open311:** read the values of map points from public reports only ([0c3c7b1](https://github.com/civicpatches/markaspot/commit/0c3c7b1f92dc2c071fdad85cb107f14355982182))
+* **passwordless:** keep Arabic and Ukrainian sign-in mails intact and add Hungarian ([89089ea](https://github.com/civicpatches/markaspot/commit/89089ead8d46dc7eedd32d4025bf0762f7173149))
+
+### Performance
+
+* **mail:** send organisation and citizen notifications after the response ([ec0c7b1](https://github.com/civicpatches/markaspot/commit/ec0c7b1ea6d336d0e6d4f5c1cba091abf63ae4f7))
+
 ## [11.9.278](https://github.com/civicpatches/markaspot/compare/11.9.277...11.9.278) (2026-12-25)
 
 ### Bug Fixes
