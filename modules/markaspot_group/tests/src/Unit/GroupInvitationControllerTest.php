@@ -34,6 +34,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Request;
 
+require_once dirname(__DIR__, 3) . '/markaspot_group.module';
+
 /**
  * Tests the GroupInvitationController access check and role validation.
  *
@@ -851,7 +853,72 @@ class GroupInvitationControllerTest extends UnitTestCase {
     $method = new \ReflectionMethod($controller, 'resolveInvitationLangcode');
     $method->setAccessible(TRUE);
 
-    $this->assertSame('de', $method->invoke($controller, 'invitee@example.com'));
+    $group = $this->createMock(GroupInterface::class);
+    $this->assertSame('de', $method->invoke($controller, 'invitee@example.com', $group));
+  }
+
+  /**
+   * New addresses get the workspace language, not the request language.
+   *
+   * @covers ::resolveInvitationLangcode
+   * @covers ::resolveWorkspaceLangcode
+   */
+  #[DataProvider('workspaceLanguages')]
+  public function testResolveInvitationLangcodeUsesWorkspaceDefault(string $bundle, ?string $config, string $expected): void {
+    $request = $this->createMock(LanguageInterface::class);
+    $request->method('getId')->willReturn('en');
+    $languageManager = $this->createMock(LanguageManagerInterface::class);
+    $languageManager->method('getCurrentLanguage')->willReturn($request);
+    $languageManager->method('getLanguages')->willReturn(['en' => $request, 'fr' => $request]);
+    \Drupal::getContainer()->set('language_manager', $languageManager);
+
+    $field = $this->createMock(FieldItemListInterface::class);
+    $field->method('isEmpty')->willReturn($config === NULL);
+    $field->method('__get')->with('value')->willReturn($config);
+    $workspace = $this->createMock(GroupInterface::class);
+    $workspace->method('bundle')->willReturn('jur');
+    $workspace->method('hasField')->willReturn(TRUE);
+    $workspace->method('get')->with('field_nuxt_config')->willReturn($field);
+
+    $userStorage = $this->createMock(EntityStorageInterface::class);
+    $userStorage->method('loadByProperties')->willReturn([]);
+    $groupStorage = $this->createMock(EntityStorageInterface::class);
+    $groupStorage->method('load')->with(7)->willReturn($workspace);
+    $entityTypeManager = $this->createMock(EntityTypeManagerInterface::class);
+    $entityTypeManager->method('getStorage')->willReturnMap([
+      ['user', $userStorage],
+      ['group', $groupStorage],
+    ]);
+
+    $controller = new GroupInvitationController(
+      $this->createMock(Connection::class),
+      $entityTypeManager,
+      $this->createMock(MailManagerInterface::class),
+      $this->createMock(ModuleHandlerInterface::class),
+      $this->createMock(LoggerInterface::class),
+      $this->createMock(GroupMembershipLoaderInterface::class),
+      $this->createMock(JurisdictionHierarchyResolverInterface::class),
+      $this->createMock(AccountInterface::class),
+      $this->createMock(FloodInterface::class),
+      $this->createMock(LockBackendInterface::class),
+    );
+
+    $group = $bundle === 'jur' ? $workspace : $this->createGroup('org', jurisdictionId: 7);
+    $method = new \ReflectionMethod($controller, 'resolveInvitationLangcode');
+    $this->assertSame($expected, $method->invoke($controller, 'new@example.com', $group));
+  }
+
+  /**
+   * Workspace settings and the language an invitation should use.
+   */
+  public static function workspaceLanguages(): array {
+    return [
+      'workspace default' => ['jur', '{"languages":{"default":"fr"}}', 'fr'],
+      'organisation uses its workspace' => ['org', '{"languages":{"default":"fr"}}', 'fr'],
+      'language not installed' => ['jur', '{"languages":{"default":"hu"}}', 'en'],
+      'no language setting' => ['jur', '{}', 'en'],
+      'no settings' => ['jur', NULL, 'en'],
+    ];
   }
 
   /**
@@ -1090,9 +1157,7 @@ class GroupInvitationControllerTest extends UnitTestCase {
     $group->expects($this->once())
       ->method('addMember')
       ->with($user, ['group_roles' => ['jur-member', 'jur-tenant_admin']]);
-    $group->method('hasField')
-      ->with('field_slug')
-      ->willReturn(FALSE);
+    $group->method('hasField')->willReturn(FALSE);
 
     $groupStorage = $this->createMock(EntityStorageInterface::class);
     $groupStorage->method('load')->with(5)->willReturn($group);

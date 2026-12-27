@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 namespace Drupal\markaspot_mail\Mail\Builder;
 
-use Drupal\Core\StringTranslation\StringTranslationTrait;
 use Drupal\markaspot_mail\Enum\MailType;
 use Drupal\markaspot_mail\Mail\MailBuilderInterface;
 use Drupal\markaspot_mail\Mail\MailContext;
 use Drupal\markaspot_mail\Mail\MailMessage;
+use Drupal\markaspot_mail\Service\MailStringTranslator;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -39,10 +39,11 @@ use Psr\Log\LoggerInterface;
  */
 final class GroupMemberInvitationBuilder implements MailBuilderInterface {
 
-  use StringTranslationTrait;
+  use MailStringTranslationTrait;
 
   public function __construct(
     private readonly LoggerInterface $logger,
+    private readonly ?MailStringTranslator $mailStrings = NULL,
   ) {}
 
   /**
@@ -74,30 +75,22 @@ final class GroupMemberInvitationBuilder implements MailBuilderInterface {
     $siteName = trim((string) ($ctx->params['site_name'] ?? ''));
     $langcode = $ctx->langcode;
 
-    $subject = (string) $this->t('You have been invited to "@group"', [
-      '@group' => $groupName,
-    ], ['langcode' => $langcode]);
+    $args = ['@group' => $groupName];
+    $subject = $this->translateMail('You have been invited to "@group"', $args, $langcode);
 
     $intro = $siteName !== ''
-      ? (string) $this->t('You have been invited to join "@group" on @site.', [
-        '@group' => $groupName,
-        '@site' => $siteName,
-      ], ['langcode' => $langcode])
-      : (string) $this->t('You have been invited to join "@group".', [
-        '@group' => $groupName,
-      ], ['langcode' => $langcode]);
+      ? $this->translateMail('You have been invited to join "@group" on @site.', $args + ['@site' => $siteName], $langcode)
+      : $this->translateMail('You have been invited to join "@group".', $args, $langcode);
 
     $content = [
-      'preheader' => (string) $this->t('Accept your invitation to @group', [
-        '@group' => $groupName,
-      ], ['langcode' => $langcode]),
-      'headline' => (string) $this->t('Join @group', ['@group' => $groupName], ['langcode' => $langcode]),
+      'preheader' => $this->translateMail('Accept your invitation to @group', $args, $langcode),
+      'headline' => $this->translateMail('Join @group', $args, $langcode),
       'intro' => $intro,
       'body_blocks' => [
-        (string) $this->t('Click the button below to accept this invitation. The link expires in 7 days.', [], ['langcode' => $langcode]),
-        (string) $this->t('If you did not expect this invitation, you can safely ignore this email.', [], ['langcode' => $langcode]),
+        $this->translateMail('Click the button below to accept this invitation. The link expires in 7 days.', [], $langcode),
+        $this->translateMail('If you did not expect this invitation, you can safely ignore this email.', [], $langcode),
       ],
-      'cta_label' => (string) $this->t('Accept invitation', [], ['langcode' => $langcode]),
+      'cta_label' => $this->translateMail('Accept invitation', [], $langcode),
       'cta_url' => $claimUrl,
     ];
 

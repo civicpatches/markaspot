@@ -269,7 +269,8 @@ final class PasswordlessOtpBuilder implements MailBuilderInterface {
     if ($template === '') {
       return [];
     }
-    $lines = preg_split('/\R+/', $template) ?: [];
+    // Without /u, \R also matches the byte 0x85 inside Arabic and Cyrillic.
+    $lines = preg_split('/\R+/u', $template) ?: [];
     $filtered = [];
     foreach ($lines as $line) {
       $line = trim((string) $line);
