@@ -47,8 +47,8 @@ List available service categories.
 
 ### GET /georeport/v2/points.json
 
-List the positions of all public reports of a jurisdiction, see
-[Map points](#map-points).
+List the positions of all public reports of a jurisdiction, or of those that
+match a search, see [Map points](#map-points).
 
 ## Configuration
 
@@ -208,6 +208,7 @@ the request list. It is not part of Open311 and only exists as JSON.
 |-----------|------|-------------|
 | `jurisdiction_id` | string | Required, ID or slug. Without it the response is a 400 |
 | `langcode` | string | Language of the names, negotiated like in the request list |
+| `q` | string | Optional text search, see below. Empty means all reports |
 
 All other parameters are ignored.
 
@@ -230,13 +231,30 @@ All other parameters are ignored.
 - Only published reports with a position are included, whatever the key account
   may read elsewhere. The values come from the default translation of a report.
 - Above 10,000 points, `complete` is `false`, `points` is empty and `total` still
-  holds the number of reports. Use the request list in that case.
+  holds the number of reports, also with `q`. Use the request list in that case.
 - The endpoint accepts API keys only. A session, with or without a key, and
   anonymous requests get a 403. The key account needs the permissions
   `restful get georeport_request_index_resource` and `access open311 extension`
   (or `access open311 advanced properties`).
-- Jurisdiction scope, workspace visibility and rate limit are those of the
-  request list. Responses are never cached (`private, no-store`).
+- Jurisdiction scope and workspace visibility are those of the request list.
+  Responses are never cached (`private, no-store`).
+- The rate limits are fixed and separate from those of the request list: 600
+  requests per minute and key account, and 60 with `q`. All visitors of a site
+  usually share one key account, so limit each visitor in front of the API.
+
+With `q` the response has the same shape and holds the matching reports only;
+`total` is their number.
+
+- The search covers title, body, request ID, street (`address_line1`) and postal
+  code of published translations, whatever the key account may see. It never
+  covers e-mail addresses.
+- Only reports the response without `q` contains can match. All matches are
+  returned.
+- An input that equals the ID of such a report returns that report only.
+- Input without a word of at least three letters or digits matches nothing. A
+  `q` that is not a single UTF-8 string is a 400.
+- When the search fails, takes longer than 10 seconds or is not available, the
+  response is a 503. Request IDs are found without Search API as well.
 
 ## Dependencies
 

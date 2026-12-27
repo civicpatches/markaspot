@@ -24,7 +24,7 @@ services:
 
   markaspot_open311.report_points_builder:
     class: Drupal\markaspot_open311\Service\ReportPointsBuilder
-    arguments: ['@markaspot_open311.processor', '@markaspot_open311.report_read_scope', '@current_user', '@entity_type.manager', '@entity_field.manager', '@database', '@datetime.time', '@config.factory']
+    arguments: ['@markaspot_open311.processor', '@markaspot_open311.report_read_scope', '@current_user', '@entity_type.manager', '@entity_field.manager', '@database', '@datetime.time', '@config.factory', '@markaspot_open311.search_api_query']
 
   markaspot_open311.log_redactor:
     class: Drupal\markaspot_open311\Logger\LogRedactor

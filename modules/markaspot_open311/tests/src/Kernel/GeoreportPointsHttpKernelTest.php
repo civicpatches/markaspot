@@ -19,6 +19,8 @@ use Drupal\markaspot_open311\Service\ReportPointsBuilder;
 use Drupal\node\Entity\Node;
 use Drupal\node\Entity\NodeType;
 use Drupal\rest\Entity\RestResourceConfig;
+use Drupal\search_api\Entity\Index;
+use Drupal\search_api\Entity\Server;
 use Drupal\services_api_key_auth\Entity\ApiKey;
 use Drupal\taxonomy\Entity\Term;
 use Drupal\taxonomy\Entity\Vocabulary;
@@ -28,6 +30,7 @@ use Drupal\user\UserInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group as TestGroup;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
+use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\Session\Session;
@@ -62,7 +65,15 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
     'entity', 'flexible_permissions', 'group', 'gnode',
     'services_api_key_auth', 'markaspot_validation', 'markaspot_request_id',
     'markaspot_group', 'markaspot_nuxt', 'markaspot_open311',
+    'address', 'search_api', 'search_api_db',
   ];
+
+  /**
+   * The shipped search index holds settings Search API has no schema for.
+   *
+   * @var string[]
+   */
+  protected static $configSchemaCheckerExclusions = ['search_api.index.service_requests'];
 
   /**
    * The account behind the plain key.
@@ -153,8 +164,7 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
       'open' => $open,
       'closed' => $closed,
     ] = $this->terms;
-    $payload = $this->decode($response);
-    $this->assertSame([
+    $expected = [
       'total' => 6,
       'complete' => TRUE,
       'categories' => [
@@ -176,7 +186,9 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
         ['DRAFTNAME-1', 51.2, 6.2, $draftName, $open, 1700000200],
         ['PUB-1', 52.37403, 4.88969, $full, $open, 1700000100],
       ],
-    ], $payload);
+    ];
+    $this->assertSame($expected, $this->decode($response));
+    $this->assertSame((new JsonResponse($expected))->getContent(), $response->getContent());
   }
 
   /**
@@ -433,7 +445,8 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
     foreach ([
       'id=DRAFT-1',
       'nids=1',
-      'q=light',
+      'q=',
+      'q=%20%09',
       'limit=1&offset=1&page=2',
       'cursor=abc&sort=created',
       'status=closed',
@@ -491,20 +504,258 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
       json_encode($aboveLimit),
     );
     $this->assertSame(6, $this->buildWithLimit(1)['total']);
+    // A search would fail here, because there is no index to search in.
+    $this->assertEquals($aboveLimit, $this->buildWithLimit(5, 'light'));
   }
 
   /**
-   * Points and list requests use up the same rate limit.
+   * Points and searches leave the rate limit of the list alone.
    */
-  public function testRateLimitIsSharedWithTheList(): void {
+  public function testRateLimitIsSeparateFromTheList(): void {
     $this->config('markaspot_open311.settings')->set('rate_limit.threshold', 2)->save();
-    $this->assertCount(7, $this->listReports(self::KEY));
-    $this->assertSame(200, $this->getPoints()->getStatusCode());
+    $list = '/georeport/v2/requests.json?jurisdiction_id=' . $this->jurisdictions['open']->id();
 
-    $response = $this->getPoints();
+    $this->assertSame(200, $this->get($list, self::KEY)->getStatusCode());
+    foreach (['', '', '', '&q=PUB-1', '&q=PUB-1', '&q=PUB-1'] as $query) {
+      $this->assertSame(200, $this->getPoints(query: $query)->getStatusCode());
+    }
+    $this->assertSame(200, $this->get($list, self::KEY)->getStatusCode());
+    $this->assertSame(429, $this->get($list, self::KEY)->getStatusCode());
+    $this->assertSame(200, $this->getPoints()->getStatusCode());
+    $this->assertSame(200, $this->getPoints(query: '&q=PUB-1')->getStatusCode());
+  }
+
+  /**
+   * Points and searches have a fixed limit per minute each.
+   */
+  #[DataProvider('providerRateLimits')]
+  public function testRateLimits(string $event, int $limit, string $query, string $otherQuery): void {
+    $this->config('markaspot_open311.settings')->set('rate_limit.window', 3600)->save();
+    for ($i = 1; $i < $limit; $i++) {
+      $this->container->get('flood')->register($event, 60, (string) $this->keyAccount->id());
+    }
+    $this->assertSame(200, $this->getPoints(query: $query)->getStatusCode());
+
+    $response = $this->getPoints(query: $query);
     $this->assertSame(429, $response->getStatusCode());
-    $this->assertTrue($response->headers->has('Retry-After'));
+    $this->assertEqualsWithDelta(75, (int) $response->headers->get('Retry-After'), 15);
     $this->assertSame('no-store, private', $response->headers->get('Cache-Control'));
+    $this->assertSame(200, $this->getPoints(query: $otherQuery)->getStatusCode());
+  }
+
+  /**
+   * The flood events of the endpoint with their limits.
+   */
+  public static function providerRateLimits(): array {
+    return [
+      'all points' => ['georeport_api_points', 600, '', '&q=PUB-1'],
+      'search' => ['georeport_api_points_search', 60, '&q=PUB-1', ''],
+    ];
+  }
+
+  /**
+   * A search finds the public texts, also without permission to view them.
+   */
+  public function testSearchReturnsTheMatchingPoints(): void {
+    $this->installSearch();
+    $located = ['field_geolocation' => ['lat' => 50.5, 'lng' => 7.5]];
+    // The title is made of the category and the request ID.
+    $this->createReport('open', 'TITLE-1', 1700001000, $located + ['field_category' => $this->terms['unused']]);
+    $this->createReport('open', 'BODY-1', 1700001000, $located + [
+      'body' => 'A bench has no seat.',
+      'field_category' => $this->terms['plain'],
+    ]);
+    $this->createReport('open', 'STREET-1', 1700001000, $located + [
+      'field_address' => ['country_code' => 'DE', 'address_line1' => 'Lindenallee 5'],
+    ]);
+    $this->createReport('open', 'POSTAL-1', 1700001000, $located + [
+      'field_address' => ['country_code' => 'DE', 'postal_code' => '54321'],
+    ]);
+    $this->indexReports();
+    $this->assertFalse($this->keyAccount->hasPermission('view field_address'));
+
+    foreach (['unused' => 'TITLE-1', 'Bench' => 'BODY-1', 'linden' => 'STREET-1', '54321' => 'POSTAL-1'] as $word => $id) {
+      $this->assertSame([$id], $this->pointIds($this->getPoints(query: '&q=' . $word)), (string) $word);
+    }
+    $this->assertSame([
+      'total' => 1,
+      'complete' => TRUE,
+      'categories' => [$this->terms['plain'] => ['name' => 'Other', 'color' => '', 'icon' => '']],
+      'statuses' => [],
+      'points' => [['BODY-1', 50.5, 7.5, $this->terms['plain'], NULL, 1700001000]],
+    ], $this->decode($this->getPoints(query: '&q=bench%20seat')));
+    // Several hits keep the order of all points.
+    $this->assertSame(['STREET-1', 'CHILD-1', 'PUB-1'], $this->pointIds($this->getPoints(query: '&q=street')));
+    $this->assertSame(self::EMPTY_BODY, (string) $this->getPoints(query: '&q=elephant')->getContent());
+  }
+
+  /**
+   * A search returns all hits, however many there are.
+   */
+  public function testSearchHasNoLimitOfItsOwn(): void {
+    $this->installSearch();
+    for ($i = 1; $i <= 101; $i++) {
+      $this->createReport('open', 'MANY-' . $i, 1700001000 + $i, [
+        'body' => 'giraffe',
+        'field_geolocation' => ['lat' => 50.5, 'lng' => 7.5],
+      ]);
+    }
+    $this->indexReports();
+
+    $payload = $this->decode($this->getPoints(query: '&q=giraffe'));
+    $this->assertSame([101, TRUE], [$payload['total'], $payload['complete']]);
+    $this->assertCount(101, $payload['points']);
+  }
+
+  /**
+   * A search only looks at the public texts of the public reports.
+   */
+  #[DataProvider('providerSearchAccounts')]
+  public function testSearchNeverLeavesThePublicTexts(string $caller): void {
+    $this->installSearch();
+    $located = ['langcode' => 'en', 'field_geolocation' => ['lat' => 50.5, 'lng' => 7.5]];
+    $this->createReport('open', 'HIT-1', 1700001000, ['body' => 'giraffe'] + $located);
+    $this->createReport('open', 'HIDDEN-DRAFT', 1700001000, ['body' => 'giraffe', 'status' => 0] + $located);
+    $this->createReport('open', 'HIDDEN-NOPLACE', 1700001000, ['body' => 'giraffe']);
+    $this->createReport('foreign', 'HIDDEN-FOREIGN', 1700001000, ['body' => 'giraffe'] + $located);
+    $this->createReport('blocked', 'HIDDEN-BLOCKED', 1700001000, ['body' => 'giraffe'] + $located);
+    $this->createReport('open', 'HIDDEN-MAIL', 1700001000, ['field_e_mail' => 'giraffe@example.org'] + $located);
+    foreach (['HIT-TRANSLATION' => 1, 'HIDDEN-TRANSLATION' => 0] as $id => $status) {
+      $this->createReport('open', $id, 1700000900, $located)->addTranslation('de', [
+        'title' => 'Translated',
+        'body' => 'giraffe',
+        'status' => $status,
+        'request_id' => $id,
+        'field_jurisdiction' => $this->jurisdictions['open']->id(),
+        'created' => 1700000900,
+        'changed' => 1700000900,
+      ])->save();
+    }
+    $this->indexReports();
+
+    $key = self::KEY;
+    if ($caller !== 'plain') {
+      $key = 'points-test-key-privileged';
+      $account = User::load(1);
+      // The search index hides drafts of others from everyone but uid 1.
+      $found = ['HIDDEN-MAIL', 'HIDDEN-DRAFT', 'HIDDEN-TRANSLATION'];
+      if ($caller === 'staff') {
+        $found = ['HIDDEN-MAIL'];
+        Role::create(['id' => 'staff', 'label' => 'Staff'])
+          ->grantPermission('access open311 advanced properties')
+          ->grantPermission('view field_e_mail')
+          ->save();
+        $account = User::create(['name' => 'staff', 'status' => 1, 'roles' => ['staff']]);
+        $account->save();
+      }
+      $this->addMember($this->jurisdictions['open'], $account);
+      $this->addMember($this->jurisdictions['child'], $account);
+      $this->createKey('privileged', $key, $account);
+
+      $list = $this->listReports($key, NULL, '&q=giraffe');
+      foreach ($found as $id) {
+        $this->assertArrayHasKey($id, $list, 'The account finds the report in the list.');
+      }
+      $this->assertArrayHasKey('HIDDEN-DRAFT', $this->listReports($key), 'The account can read the draft.');
+    }
+
+    $this->assertSame(['HIT-1', 'HIT-TRANSLATION'], $this->pointIds($this->getPoints(key: $key, query: '&q=giraffe')));
+    $this->assertSame(self::EMPTY_BODY, (string) $this->getPoints((string) $this->jurisdictions['blocked']->id(), $key, '&q=giraffe')->getContent());
+  }
+
+  /**
+   * Key accounts with the usual, wide and unlimited permissions.
+   */
+  public static function providerSearchAccounts(): array {
+    return ['plain' => ['plain'], 'staff' => ['staff'], 'uid 1' => ['root']];
+  }
+
+  /**
+   * An input that equals a request ID returns that report only.
+   */
+  public function testSearchByRequestId(): void {
+    $this->installSearch();
+    // Its title and ID contain the other ID.
+    $this->createReport('open', 'PUB-12', 1700001000, ['field_geolocation' => ['lat' => 50.5, 'lng' => 7.5]]);
+    $this->indexReports();
+
+    foreach (['PUB-1', '%23PUB-1', '%20PUB-1%20'] as $search) {
+      $this->assertSame(['PUB-1'], $this->pointIds($this->getPoints(query: '&q=' . $search)), $search);
+    }
+    $this->assertSame(['PUB-12', 'PUB-1'], $this->pointIds($this->getPoints(query: '&q=PUB')));
+    foreach (['DRAFT-1', 'FOREIGN-1', 'BOTH-1'] as $hidden) {
+      $this->assertSame(self::EMPTY_BODY, (string) $this->getPoints(query: '&q=' . $hidden)->getContent(), $hidden);
+    }
+  }
+
+  /**
+   * Input without a usable word matches nothing instead of everything.
+   */
+  public function testUnsearchableInputMatchesNothing(): void {
+    $this->installSearch();
+    $this->indexReports();
+    foreach (['ab', '%25%25', '_', 'a b c', '000', '①②③'] as $search) {
+      $response = $this->getPoints(query: '&q=' . $search);
+      $this->assertSame(200, $response->getStatusCode(), $search);
+      $this->assertSame(self::EMPTY_BODY, (string) $response->getContent(), $search);
+    }
+  }
+
+  /**
+   * An invalid search is refused instead of answered with all points.
+   */
+  public function testInvalidSearchIsRefused(): void {
+    foreach (['q[]=light', 'q[a]=light', 'q[]=', 'q=%FF%FEabc'] as $query) {
+      $response = $this->getPoints(query: '&' . $query);
+      $this->assertSame(400, $response->getStatusCode(), $query);
+      $this->assertSame('no-store, private', $response->headers->get('Cache-Control'), $query);
+    }
+  }
+
+  /**
+   * Without a search index only request IDs can be found.
+   */
+  public function testSearchWithoutIndex(): void {
+    $this->assertFalse($this->container->get('markaspot_open311.search_api_query')->isAvailable());
+    $this->assertSearchIsUnavailable('light');
+    $this->assertSearchIsUnavailable('PUB-99');
+    $this->assertSame(['PUB-1'], $this->pointIds($this->getPoints(query: '&q=PUB-1')));
+    $this->assertSame(self::EMPTY_BODY, (string) $this->getPoints(query: '&q=ab')->getContent());
+    // Nothing to search in.
+    $this->assertSame(self::EMPTY_BODY, (string) $this->getPoints('nowhere', query: '&q=light')->getContent());
+  }
+
+  /**
+   * A search the database aborts is an error, not an empty result.
+   */
+  public function testFailedSearchIsNotAnEmptyResult(): void {
+    $this->installSearch();
+    $this->indexReports();
+    $this->assertSame(200, $this->getPoints(query: '&q=light')->getStatusCode());
+
+    $this->container->get('database')->schema()->dropTable('search_api_db_service_requests_text');
+    $this->assertSearchIsUnavailable('light');
+    $this->assertSame(['PUB-1'], $this->pointIds($this->getPoints(query: '&q=PUB-1')));
+  }
+
+  /**
+   * Asserts that a search answers 503 and reveals nothing about itself.
+   */
+  private function assertSearchIsUnavailable(string $search): void {
+    $log = (string) tempnam(sys_get_temp_dir(), 'points');
+    $previous = ini_set('error_log', $log);
+    $response = $this->getPoints(query: '&q=' . $search);
+    ini_set('error_log', (string) $previous);
+    $logged = (string) file_get_contents($log);
+    unlink($log);
+    $this->assertStringContainsString('The search is not available.', $logged);
+    $this->assertStringNotContainsString($search, $logged);
+    $this->assertSame(503, $response->getStatusCode());
+    $this->assertSame('no-store, private', $response->headers->get('Cache-Control'));
+    $this->assertSame(
+      '{"error":{"code":503,"description":"The search is not available."}}',
+      (string) $response->getContent(),
+    );
   }
 
   /**
@@ -655,13 +906,13 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
   /**
    * Builds the points as the key account with a lower limit.
    */
-  private function buildWithLimit(int $limit): array {
+  private function buildWithLimit(int $limit, string $search = ''): array {
     $request = Request::create(self::PATH);
     $request->headers->set('api_key', self::KEY);
     $this->container->get('request_stack')->push($request);
     $this->container->get('current_user')->setAccount($this->keyAccount);
     try {
-      return $this->createBuilder($limit)->build((string) $this->jurisdictions['open']->id(), 'en');
+      return $this->createBuilder($limit)->build((string) $this->jurisdictions['open']->id(), 'en', $search);
     }
     finally {
       $this->container->get('request_stack')->pop();
@@ -681,6 +932,7 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
       $this->container->get('database'),
       $this->container->get('datetime.time'),
       $this->container->get('config.factory'),
+      $this->container->get('markaspot_open311.search_api_query'),
       $limit,
     );
   }
@@ -797,6 +1049,36 @@ final class GeoreportPointsHttpKernelTest extends KernelTestBase {
       ->set('status_open', [$this->terms['open']])
       ->set('status_closed', [$this->terms['closed']])
       ->save();
+  }
+
+  /**
+   * Installs the search index the profile ships, with the fields it reads.
+   */
+  private function installSearch(): void {
+    $this->installEntitySchema('search_api_task');
+    $this->installSchema('search_api', ['search_api_item']);
+    $this->installConfig(['search_api']);
+    $this->createField('node', 'service_request', 'body', 'text_long');
+    $this->createField('node', 'service_request', 'field_address', 'address');
+    $this->createField('node', 'service_request', 'field_e_mail', 'email');
+    // Creates the permission to view the field.
+    FieldStorageConfig::loadByName('node', 'field_e_mail')
+      ->setThirdPartySetting('field_permissions', 'permission_type', 'custom')
+      ->save();
+
+    $config = dirname(__DIR__, 5) . '/config/optional/search_api.';
+    Server::create(Yaml::decode((string) file_get_contents($config . 'server.database.yml')))->save();
+    Index::create(Yaml::decode((string) file_get_contents($config . 'index.service_requests.yml')))->save();
+  }
+
+  /**
+   * Indexes all reports.
+   */
+  private function indexReports(): void {
+    $index = Index::load('service_requests');
+    $this->container->get('search_api.index_task_manager')->addItemsAll($index);
+    $this->assertGreaterThan(0, $index->indexItems());
+    $this->assertSame(0, $index->getTrackerInstance()->getRemainingItemsCount());
   }
 
   /**

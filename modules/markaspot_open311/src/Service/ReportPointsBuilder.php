@@ -12,6 +12,7 @@ use Drupal\Core\Entity\EntityTypeManagerInterface;
 use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Entity\Sql\SqlContentEntityStorage;
 use Drupal\Core\Session\AccountInterface;
+use Drupal\markaspot_open311\Exception\GeoreportException;
 use Drupal\markaspot_open311\Query\ReportReadScope;
 
 /**
@@ -32,6 +33,17 @@ final class ReportPointsBuilder {
    */
   private const CHUNK_SIZE = 1000;
 
+  /**
+   * The texts a search covers, whatever the key account may see.
+   */
+  private const SEARCH_FIELDS = [
+    'title',
+    'body',
+    'request_id',
+    'address_line1',
+    'postal_code',
+  ];
+
   public function __construct(
     private readonly GeoreportProcessorService $processor,
     private readonly ReportReadScope $readScope,
@@ -41,6 +53,7 @@ final class ReportPointsBuilder {
     private readonly Connection $database,
     private readonly TimeInterface $time,
     private readonly ConfigFactoryInterface $configFactory,
+    private readonly SearchApiQueryService $searchService,
     private readonly int $maxPoints = self::MAX_POINTS,
   ) {}
 
@@ -51,27 +64,79 @@ final class ReportPointsBuilder {
    *   The claimed jurisdiction, as an ID or slug.
    * @param string $langcode
    *   The language for category and status names.
+   * @param string $search
+   *   The normalized search input; empty for all reports.
    *
    * @return array{total: int, complete: bool, categories: object, statuses: object, points: list<array{string, float, float, int|null, int|null, int}>}
    *   The response data.
    *
    * @throws \Symfony\Component\HttpKernel\Exception\HttpExceptionInterface
-   *   When the request list would refuse the jurisdiction as well.
+   *   When the request list would refuse the jurisdiction as well, or when the
+   *   search is not available.
    */
-  public function build(string $jurisdictionId, string $langcode): array {
+  public function build(string $jurisdictionId, string $langcode, string $search = ''): array {
     $query = $this->createQuery([
       'jurisdiction_id' => $jurisdictionId,
       'langcode' => $langcode,
     ]);
-    $countQuery = clone $query;
+    $unlimited = clone $query;
 
     $nids = array_values($query->range(0, $this->maxPoints + 1)->execute());
     if (count($nids) > $this->maxPoints) {
-      return $this->response((int) $countQuery->count()->execute(), FALSE, [], $langcode);
+      return $this->response((int) $unlimited->count()->execute(), FALSE, [], $langcode);
+    }
+    if ($search !== '') {
+      $nids = $this->search($nids, $unlimited, $search);
     }
 
     $points = $this->loadPoints($nids);
     return $this->response(count($points), TRUE, $points, $langcode);
+  }
+
+  /**
+   * Narrows the public reports to those that match a search.
+   *
+   * @param int[]|string[] $nids
+   *   Node IDs of all public reports in response order.
+   * @param \Drupal\Core\Entity\Query\QueryInterface $query
+   *   The query that found them.
+   * @param string $search
+   *   The normalized search input.
+   *
+   * @return int[]|string[]
+   *   Node IDs of the matching reports in response order.
+   */
+  private function search(array $nids, QueryInterface $query, string $search): array {
+    // The search would take an empty restriction for none.
+    if ($nids === []) {
+      return [];
+    }
+
+    $requestId = $this->searchService->getExactRequestIdCandidate($search);
+    if ($requestId !== NULL && $this->searchService->countVisibleRequestId($query, $requestId) > 0) {
+      return array_values($query->condition('request_id', $requestId)->execute());
+    }
+    if (!SearchApiQueryService::isSearchableQuery($search)) {
+      return [];
+    }
+
+    $hits = [];
+    $available = $this->searchService->isAvailable();
+    if ($available) {
+      $hits = $this->searchService->search($search, $this->currentUser, [
+        'jurisdiction_nids' => $nids,
+        'fulltext_fields' => self::SEARCH_FIELDS,
+        'published_only' => TRUE,
+        'require_words' => TRUE,
+        // The node IDs are the limit. Each translation counts as a hit.
+        'limit' => PHP_INT_MAX,
+      ]);
+    }
+    if (!$available || $this->searchService->didLastSearchFail()) {
+      throw new GeoreportException('The search is not available.', 503);
+    }
+
+    return array_values(array_intersect($nids, $hits));
   }
 
   /**

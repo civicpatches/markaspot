@@ -13,6 +13,7 @@ use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_open311\Query\ReportReadScope;
 use Drupal\markaspot_open311\Service\GeoreportProcessorService;
 use Drupal\markaspot_open311\Service\ReportPointsBuilder;
+use Drupal\markaspot_open311\Service\SearchApiQueryService;
 use Drupal\Tests\UnitTestCase;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -103,6 +104,7 @@ final class ReportPointsBuilderTest extends UnitTestCase {
       $this->createStub(Connection::class),
       $time,
       $this->getConfigFactoryStub(['markaspot_open311.settings' => ['bundle' => 'service_request']]),
+      $this->createStub(SearchApiQueryService::class),
     );
     $result = $builder->build('town', 'de');
 
@@ -113,6 +115,46 @@ final class ReportPointsBuilderTest extends UnitTestCase {
     $this->assertContains(['type', 'service_request', NULL], $conditions);
     $this->assertSame($unreadable, in_array(['nid', [0], 'IN'], $conditions, TRUE));
     $this->assertSame('{"total":0,"complete":true,"categories":{},"statuses":{},"points":[]}', json_encode($result));
+  }
+
+  /**
+   * The backend only searches the public texts of the reports in the index.
+   */
+  public function testSearchIsRestrictedBeforeItsLimit(): void {
+    $query = $this->createStub(QueryInterface::class);
+    $query->method('range')->willReturnSelf();
+    $query->method('condition')->willReturnSelf();
+    $query->method('exists')->willReturnSelf();
+    $query->method('execute')->willReturn([7 => '7', 3 => '3']);
+    $processor = $this->createStub(GeoreportProcessorService::class);
+    $processor->method('createNodeQuery')->willReturn($query);
+    $account = $this->createStub(AccountInterface::class);
+
+    $service = $this->createMock(SearchApiQueryService::class);
+    $service->method('isAvailable')->willReturn(TRUE);
+    $service->expects($this->once())
+      ->method('search')
+      ->with('giraffe', $account, [
+        'jurisdiction_nids' => ['7', '3'],
+        'fulltext_fields' => ['title', 'body', 'request_id', 'address_line1', 'postal_code'],
+        'published_only' => TRUE,
+        'require_words' => TRUE,
+        'limit' => PHP_INT_MAX,
+      ])
+      ->willReturn([]);
+
+    $builder = new ReportPointsBuilder(
+      $processor,
+      $this->createStub(ReportReadScope::class),
+      $account,
+      $this->createStub(EntityTypeManagerInterface::class),
+      $this->createStub(EntityFieldManagerInterface::class),
+      $this->createStub(Connection::class),
+      $this->createStub(TimeInterface::class),
+      $this->getConfigFactoryStub(['markaspot_open311.settings' => []]),
+      $service,
+    );
+    $this->assertSame(0, $builder->build('town', 'de', 'giraffe')['total']);
   }
 
   /**

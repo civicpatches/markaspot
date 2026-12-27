@@ -13,6 +13,7 @@ use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_open311\Service\SearchApiQueryService;
 use Drupal\mysql\Driver\Database\mysql\Connection as MysqlConnection;
 use Drupal\search_api\Entity\Index;
+use Drupal\search_api\Item\ItemInterface;
 use Drupal\search_api\Query\QueryInterface as SearchApiQueryInterface;
 use Drupal\search_api\Query\ResultSetInterface;
 use Drupal\Tests\UnitTestCase;
@@ -446,6 +447,47 @@ class SearchApiQueryServiceTest extends UnitTestCase {
       'postal_code',
     ];
     $this->assertSearchUsesFulltextFields(TRUE, TRUE, $expected_fields);
+  }
+
+  /**
+   * Tests the options narrow the search whatever the account may see.
+   *
+   * @covers ::search
+   */
+  public function testSearchOptionsOverrideTheAccount(): void {
+    $user = $this->createMock(AccountInterface::class);
+    $user->method('hasPermission')->willReturn(TRUE);
+    $user->method('isAnonymous')->willReturn(FALSE);
+
+    $query = $this->createSearchQuery();
+    $query->expects($this->once())->method('setFulltextFields')->with(['title', 'postal_code']);
+    $query->expects($this->once())->method('addCondition')->with('status', TRUE);
+    $query->method('execute')->willReturn($this->createEmptyResults());
+
+    $this->createServiceWithIndex($this->createIndex($query))->search('Schlagloch', $user, [
+      'fulltext_fields' => ['title', 'postal_code'],
+      'published_only' => TRUE,
+    ]);
+  }
+
+  /**
+   * Tests input without a word only matches nothing when that is asked for.
+   *
+   * @covers ::search
+   */
+  public function testRequireWordsRejectsUnfilteredResults(): void {
+    $item = $this->createMock(ItemInterface::class);
+    $item->method('getId')->willReturn('entity:node/7:de');
+    $results = $this->createMock(ResultSetInterface::class);
+    $results->method('getResultItems')->willReturn([$item]);
+    $results->method('getWarnings')->willReturn(['No valid search keys were present in the query.']);
+    $query = $this->createSearchQuery();
+    $query->method('execute')->willReturn($results);
+
+    $service = $this->createServiceWithIndex($this->createIndex($query));
+    $this->assertSame([7], $service->search('000', $this->createStaffUser()));
+    $this->assertSame([], $service->search('000', $this->createStaffUser(), ['require_words' => TRUE]));
+    $this->assertFalse($service->didLastSearchFail());
   }
 
   /**

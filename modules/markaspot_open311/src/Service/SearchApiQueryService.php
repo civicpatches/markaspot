@@ -239,6 +239,12 @@ class SearchApiQueryService {
    *   - offset: Offset for pagination (default: 0)
    *   - langcode: Language code to filter by (optional)
    *   - jurisdiction_nids: Array of node IDs to restrict search to (optional)
+   *   - fulltext_fields: Fields to search instead of those the user may see
+   *     (optional)
+   *   - published_only: Whether to search published translations only,
+   *     whatever the user may see (optional)
+   *   - require_words: Whether input the backend finds no word in, such as
+   *     "000", matches nothing instead of everything (optional)
    *
    * @return array
    *   Array of node IDs matching the search query.
@@ -274,7 +280,7 @@ class SearchApiQueryService {
         $fulltext_fields[] = 'address_line1';
         $fulltext_fields[] = 'postal_code';
       }
-      $query->setFulltextFields($fulltext_fields);
+      $query->setFulltextFields($options['fulltext_fields'] ?? $fulltext_fields);
 
       // Set the search keys (the search text).
       $query->keys($query_string);
@@ -294,7 +300,7 @@ class SearchApiQueryService {
       }
 
       // Ensure only published content for anonymous users.
-      if ($user->isAnonymous()) {
+      if ($user->isAnonymous() || !empty($options['published_only'])) {
         $query->addCondition('status', TRUE);
       }
 
@@ -310,6 +316,10 @@ class SearchApiQueryService {
       $query->setOption('skip result count', TRUE);
 
       $results = $this->executeWithStatementTimeout(static fn () => $query->execute());
+      // The backend drops the search text with a warning and lists all items.
+      if (!empty($options['require_words']) && $results->getWarnings() !== []) {
+        return [];
+      }
 
       // Extract node IDs from results.
       $nids = [];

@@ -6,13 +6,12 @@ namespace Drupal\markaspot_open311\Controller;
 
 use Drupal\Core\Access\AccessResult;
 use Drupal\Core\Access\AccessResultInterface;
-use Drupal\Core\Config\Config;
-use Drupal\Core\Config\ConfigFactoryInterface;
 use Drupal\Core\DependencyInjection\ContainerInjectionInterface;
 use Drupal\Core\Flood\FloodInterface;
 use Drupal\Core\Language\LanguageManagerInterface;
 use Drupal\Core\Session\AccountInterface;
 use Drupal\markaspot_open311\Exception\GeoreportException;
+use Drupal\markaspot_open311\Plugin\rest\resource\GeoreportRequestIndexResource;
 use Drupal\markaspot_open311\Query\ReportReadScope;
 use Drupal\markaspot_open311\RateLimit\Open311RateLimitTrait;
 use Drupal\markaspot_open311\Service\ReportPointsBuilder;
@@ -24,7 +23,7 @@ use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
 
 /**
- * Serves the positions of all public reports of a jurisdiction.
+ * Serves the positions of the public reports of a jurisdiction.
  */
 final class GeoreportPointsController implements ContainerInjectionInterface {
 
@@ -32,9 +31,15 @@ final class GeoreportPointsController implements ContainerInjectionInterface {
   use Open311RateLimitTrait;
 
   /**
-   * The markaspot_open311.settings config object, read by the rate limit.
+   * Requests per minute and account for each flood event.
+   *
+   * All visitors of a site usually share one key account, so these limits only
+   * protect the server; a client in front of it has to limit each visitor.
    */
-  protected Config $config;
+  private const RATE_LIMITS = [
+    'georeport_api_points' => 600,
+    'georeport_api_points_search' => 60,
+  ];
 
   public function __construct(
     protected ReportPointsBuilder $pointsBuilder,
@@ -44,10 +49,7 @@ final class GeoreportPointsController implements ContainerInjectionInterface {
     protected LanguageManagerInterface $languageManager,
     protected FloodInterface $flood,
     protected LoggerInterface $logger,
-    ConfigFactoryInterface $configFactory,
-  ) {
-    $this->config = $configFactory->get('markaspot_open311.settings');
-  }
+  ) {}
 
   /**
    * {@inheritdoc}
@@ -61,7 +63,6 @@ final class GeoreportPointsController implements ContainerInjectionInterface {
       $container->get('language_manager'),
       $container->get('flood'),
       $container->get('logger.channel.markaspot_open311'),
-      $container->get('config.factory'),
     );
   }
 
@@ -80,14 +81,16 @@ final class GeoreportPointsController implements ContainerInjectionInterface {
   }
 
   /**
-   * Returns the points of the requested jurisdiction.
+   * Returns the points of the requested jurisdiction, all or those that match.
    *
    * @throws \Drupal\markaspot_open311\Exception\GeoreportException
-   *   Throws 400 without a jurisdiction_id and 429 above the rate limit.
+   *   Throws 400 without a jurisdiction_id or with an invalid q, 429 above the
+   *   rate limit and 503 when the search is not available.
    */
   public function getPoints(Request $request): JsonResponse {
-    // Shares the counter of the request list.
-    $this->checkRateLimit('georeport_api_get');
+    $search = $request->query->all()['q'] ?? '';
+    $this->checkRateLimit($search === '' ? 'georeport_api_points' : 'georeport_api_points_search');
+    $search = GeoreportRequestIndexResource::normaliseSearchParameter($search);
 
     $parameters = array_filter($request->query->all(), 'is_string');
     $jurisdictionId = $parameters['jurisdiction_id'] ?? '';
@@ -97,9 +100,23 @@ final class GeoreportPointsController implements ContainerInjectionInterface {
     $langcode = $this->resolveLanguageCode(['langcode' => $parameters['langcode'] ?? '']);
 
     return new JsonResponse(
-      $this->pointsBuilder->build($jurisdictionId, $langcode),
+      $this->pointsBuilder->build($jurisdictionId, $langcode, $search),
       headers: ['Cache-Control' => 'private, no-store'],
     );
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function rateLimitThreshold(string $name): int {
+    return self::RATE_LIMITS[$name];
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function rateLimitWindow(): int {
+    return self::RATE_LIMIT_WINDOW;
   }
 
 }
