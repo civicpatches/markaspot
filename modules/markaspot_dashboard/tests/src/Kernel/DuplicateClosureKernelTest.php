@@ -181,6 +181,53 @@ final class DuplicateClosureKernelTest extends StatusMailKernelTestBase {
   }
 
   /**
+   * With several closed statuses the first one of the status list is used.
+   */
+  #[DataProvider('closedStatuses')]
+  public function testFirstClosedStatusOfTheListIsUsed(int $closedWeight, int $archivedTid, int $archivedWeight, int $expected): void {
+    Term::load(5)->setWeight($closedWeight)->save();
+    $this->closedStatus($archivedTid, 'Archived', $archivedWeight, 1);
+    // Another jurisdiction's closed status never wins, whatever its weight.
+    $this->closedStatus(1, 'Foreign', -50, 2);
+    $kept = $this->report(4);
+    $closed = $this->report(4);
+    $match = $this->container->get('database')->insert('markaspot_ai_duplicate_matches')->fields([
+      'source_nid' => $kept->id(), 'match_nid' => $closed->id(),
+      'similarity_score' => 0.98, 'status' => 'pending', 'created' => time(),
+    ])->execute();
+    $request = Request::create('/', 'POST', [], [], [], [], '{"status":"confirmed"}');
+    $this->assertSame(200, $this->controller()->reviewMatch((int) $match, $request)->getStatusCode());
+    $this->container->get('entity_type.manager')->getStorage('node')->resetCache();
+    $this->assertSame((string) $expected, Node::load($closed->id())->get('field_status')->target_id);
+  }
+
+  /**
+   * Weight of Closed (5), ID and weight of Archived, expected status.
+   */
+  public static function closedStatuses(): array {
+    return [
+      'shipped order' => [2, 60, 3, 5],
+      'Archived has the lower ID' => [2, 2, 3, 5],
+      'Archived is listed first' => [3, 60, 2, 60],
+      'same weight, lower ID wins' => [2, 2, 2, 2],
+    ];
+  }
+
+  /**
+   * Creates a published status that counts as closed.
+   */
+  private function closedStatus(int $tid, string $name, int $weight, int $jurisdiction): void {
+    Term::create([
+      'tid' => $tid,
+      'vid' => 'service_status',
+      'name' => $name,
+      'weight' => $weight,
+      'field_open311_mapping' => 'closed',
+      'field_jurisdiction' => $jurisdiction,
+    ])->save();
+  }
+
+  /**
    * Different matches cannot close or notify the same newer report twice.
    */
   public function testDifferentMatchesShareClosedReportLock(): void {

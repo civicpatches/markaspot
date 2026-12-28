@@ -19,6 +19,7 @@ use Drupal\markaspot_ai\Access\DuplicateMatchAccessPolicy;
 use Drupal\markaspot_group\Service\StatusTermScope;
 use Drupal\node\NodeInterface;
 use Drupal\markaspot_nuxt\Service\CitizenWordingResolver;
+use Drupal\taxonomy\TermInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
@@ -383,12 +384,18 @@ class DuplicateController extends ControllerBase {
     $terms = $this->statusTermScope
       ->loadByProperties($properties, $jurisdictionId);
 
-    if (!empty($terms)) {
-      $term = reset($terms);
-      return (int) $term->id();
+    // Several statuses can count as closed, such as "Closed" and "Archived".
+    // The order of the status list decides, then the ID.
+    $weights = [];
+    foreach ($terms as $term) {
+      if ($term instanceof TermInterface) {
+        $weights[(int) $term->id()] = (int) $term->getWeight();
+      }
     }
+    ksort($weights);
+    asort($weights);
 
-    return NULL;
+    return array_key_first($weights);
   }
 
   /**
