@@ -1,8 +1,9 @@
 status_open:
-  5: '5'
+  3: '3'
+  4: '4'
 status_closed:
   6: '6'
-status_open_start: '5'
+status_open_start: '3'
 node_options_status: '1'
 changeset: '2018-01-10T03:44:00+00:00'
 key_service: 'You can request a key at https://yoursite.gov/open311-api-key-request'
