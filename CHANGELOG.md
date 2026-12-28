@@ -1,5 +1,13 @@
 # Changelog
 
+## [11.9.280](https://github.com/civicpatches/markaspot/compare/11.9.279...11.9.280) (2026-12-28)
+
+### Bug Fixes
+
+* **default-content:** start new reports as New after a fresh installation ([4ba50e2](https://github.com/civicpatches/markaspot/commit/4ba50e27362081405a13533f3bfd178be1817ce4))
+* **duplicates:** close a confirmed duplicate with the first closed status of the list ([55afdcd](https://github.com/civicpatches/markaspot/commit/55afdcd30d73056aeefef5a117ad05e3f525321c))
+* **jsonapi:** keep Core's access rules for referenced entities on Drupal 11.4.15 ([9b01db6](https://github.com/civicpatches/markaspot/commit/9b01db6042b6db0fccc4fa515ea2cb14b6ca31d5))
+
 ## [11.9.279](https://github.com/civicpatches/markaspot/compare/11.9.278...11.9.279) (2026-12-27)
 
 ### Features
