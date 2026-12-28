@@ -37,6 +37,7 @@ require_once dirname(__DIR__, 4) . '/markaspot_group/src/Service/TenantAdminHelp
 require_once dirname(__DIR__, 4) . '/markaspot_group/src/Service/WorkspaceVisibilityInterface.php';
 require_once dirname(__DIR__, 4) . '/markaspot_group/src/Service/JurisdictionHierarchyResolverInterface.php';
 require_once dirname(__DIR__, 4) . '/markaspot_group/src/WorkspaceVisibilityNodeAccessControlHandler.php';
+require_once dirname(__DIR__, 4) . '/markaspot_nuxt/src/JsonApi/RootSubsetQueryGuard.php';
 require_once dirname(__DIR__, 4) . '/markaspot_nuxt/src/JsonApi/ManagedContentQueryGuard.php';
 require_once dirname(__DIR__, 4) . '/markaspot_nuxt/src/JsonApi/CachedCountEntityResource.php';
 
@@ -130,6 +131,11 @@ final class BoilerplateAccessKernelTest extends KernelTestBase {
         FieldConfig::create(['field_name' => $field, 'entity_type' => 'node', 'bundle' => 'boilerplate'])->save();
       }
     }
+    FieldStorageConfig::create([
+      'field_name' => 'field_related', 'entity_type' => 'node',
+      'type' => 'entity_reference', 'settings' => ['target_type' => 'node'],
+    ])->save();
+    FieldConfig::create(['field_name' => 'field_related', 'entity_type' => 'node', 'bundle' => 'boilerplate'])->save();
     $nodes = [];
     foreach (['shared', 'assigned', 'other_org', 'foreign', 'inactive', 'remarks', 'unscoped', 'multiple'] as $key) {
       $nodes[$key] = Node::create([
@@ -232,6 +238,27 @@ final class BoilerplateAccessKernelTest extends KernelTestBase {
           $this->assertFalse($allowed && $node->isPublished(), $key);
         }
       }
+    }
+    // Template restrictions constrain the queried templates only. A template
+    // that a filter reaches through a reference keeps Core's published subset.
+    foreach (['inactive' => [], 'remarks' => ['linking']] as $target => $found) {
+      $this->container->get('current_user')->setAccount($root);
+      $linking = Node::create([
+        'type' => 'boilerplate', 'title' => 'linking', 'uid' => 1, 'body' => 'linking',
+        'field_boilerplate_type' => 'status_notes', 'field_jurisdiction' => $jur->id(),
+        'field_related' => $nodes[$target]->id(),
+      ]);
+      $linking->save();
+      $this->container->get('current_user')->setAccount($staff);
+      $this->assertSame($found !== [], $nodes[$target]->access('view', $staff), $target);
+      $filter = new Filter(new EntityConditionGroup('AND', [
+        new EntityCondition('field_related.entity.title', $target),
+      ]));
+      $query = $reflection->getMethod('getCollectionQuery')->invoke($resource, new ResourceType('node', 'boilerplate', Node::class), [Filter::KEY_NAME => $filter], new CacheableMetadata());
+      $titles = array_map(static fn($node) => $node->label(), Node::loadMultiple($query->execute()));
+      $this->assertSame($found, array_values($titles), $target);
+      $this->container->get('current_user')->setAccount($root);
+      $linking->delete();
     }
     // Core's broad editorial bypass must not cross a tenant boundary.
     Role::create(['id' => 'broad', 'label' => 'Broad editor', 'permissions' => ['bypass node access']])->save();

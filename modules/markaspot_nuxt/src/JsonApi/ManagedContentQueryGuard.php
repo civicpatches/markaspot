@@ -6,9 +6,7 @@ namespace Drupal\markaspot_nuxt\JsonApi;
 
 use Drupal\Core\Cache\CacheableMetadata;
 use Drupal\Core\Entity\EntityTypeInterface;
-use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Session\AccountInterface;
-use Drupal\jsonapi\Access\TemporaryQueryGuard;
 use Drupal\jsonapi\JsonApiFilter;
 use Drupal\jsonapi\Query\EntityCondition;
 use Drupal\jsonapi\Query\EntityConditionGroup;
@@ -20,19 +18,7 @@ use Drupal\markaspot_group\Service\TenantAdminHelper;
  * @internal Used only for the corresponding root resource collections.
  * @phpstan-ignore classExtendsInternalClass.classExtendsInternalClass
  */
-final class ManagedContentQueryGuard extends TemporaryQueryGuard {
-
-  /**
-   * {@inheritdoc}
-   */
-  protected static function applyAccessConditions(QueryInterface $query, $entity_type_id, $field_prefix, CacheableMetadata $cacheability) {
-    if ($field_prefix !== NULL) {
-      // Root query grants cannot protect traversed entity references.
-      TemporaryQueryGuard::applyAccessConditions($query, $entity_type_id, $field_prefix, $cacheability);
-      return;
-    }
-    parent::applyAccessConditions($query, $entity_type_id, $field_prefix, $cacheability);
-  }
+final class ManagedContentQueryGuard extends RootSubsetQueryGuard {
 
   /**
    * {@inheritdoc}

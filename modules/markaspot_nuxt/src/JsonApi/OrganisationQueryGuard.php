@@ -8,10 +8,10 @@ use Drupal\Core\Cache\CacheableMetadata;
 use Drupal\Core\Entity\EntityTypeInterface;
 use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Session\AccountInterface;
-use Drupal\jsonapi\Access\TemporaryQueryGuard;
 use Drupal\jsonapi\JsonApiFilter;
 use Drupal\jsonapi\Query\EntityCondition;
 use Drupal\jsonapi\Query\EntityConditionGroup;
+use Drupal\jsonapi\Query\Filter;
 
 /**
  * Includes Group-authorised drafts in JSON:API's filter subsets.
@@ -23,46 +23,65 @@ use Drupal\jsonapi\Query\EntityConditionGroup;
  * @internal Kept alongside the existing Core EntityResource integration.
  * @phpstan-ignore classExtendsInternalClass.classExtendsInternalClass
  */
-final class OrganisationQueryGuard extends TemporaryQueryGuard {
+final class OrganisationQueryGuard extends RootSubsetQueryGuard {
 
   /**
    * {@inheritdoc}
    */
   protected static function applyAccessConditions(QueryInterface $query, $entity_type_id, $field_prefix, CacheableMetadata $cacheability) {
-    if ($field_prefix !== NULL) {
-      // Node grants constrain the root query, not every referenced node alias.
-      // Keep Core's original protection for all traversed references.
-      TemporaryQueryGuard::applyAccessConditions($query, $entity_type_id, $field_prefix, $cacheability);
+    parent::applyAccessConditions($query, $entity_type_id, $field_prefix, $cacheability);
+    // References get the scope from getAccessCondition(). Intersect the root
+    // independently of client conjunctions, for result rows and COUNT alike.
+    $scope = $field_prefix === NULL ? self::getPrivateFilterScope($entity_type_id, $cacheability) : NULL;
+    if ($scope !== NULL) {
+      $query->condition((new Filter($scope))->queryCondition($query));
     }
-    else {
-      parent::applyAccessConditions($query, $entity_type_id, $field_prefix, $cacheability);
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  protected static function getAccessCondition($entity_type_id, CacheableMetadata $cacheability) {
+    $condition = parent::getAccessCondition($entity_type_id, $cacheability);
+    $scope = self::getPrivateFilterScope($entity_type_id, $cacheability);
+    if ($condition === NULL || $scope === NULL) {
+      return $condition ?? $scope;
     }
+    return new EntityConditionGroup('AND', [$condition, $scope]);
+  }
+
+  /**
+   * Gets the reports that a filter on a private field may look at.
+   *
+   * @return \Drupal\jsonapi\Query\EntityConditionGroup|null
+   *   The condition, or NULL if the request filters by no private field.
+   *
+   * @see _markaspot_group_enable_private_service_request_filter_scope()
+   */
+  private static function getPrivateFilterScope(string $entity_type_id, CacheableMetadata $cacheability): ?EntityConditionGroup {
     $scope = \Drupal::requestStack()->getCurrentRequest()?->attributes->get('_markaspot_private_organisation_filter_scope');
-    if ($entity_type_id === 'node' && is_array($scope)) {
-      $prefix = $field_prefix === NULL ? '' : $field_prefix . '.';
-      $jurisdiction_field = $prefix . 'field_jurisdiction.target_id';
-      $organisation_field = $prefix . 'field_organisation.target_id';
-      $allowed = $query->orConditionGroup();
-      $has_scope = FALSE;
-      if (!empty($scope['elevated_jurisdiction_ids'])) {
-        $allowed->condition($jurisdiction_field, $scope['elevated_jurisdiction_ids'], 'IN');
-        $has_scope = TRUE;
-      }
-      foreach ($scope['organisation_scopes'] ?? [] as $pair) {
-        if (!empty($pair['jurisdiction_ids']) && !empty($pair['organisation_ids'])) {
-          $allowed->condition($query->andConditionGroup()
-            ->condition($jurisdiction_field, $pair['jurisdiction_ids'], 'IN')
-            ->condition($organisation_field, $pair['organisation_ids'], 'IN'));
-          $has_scope = TRUE;
-        }
-      }
-      // Intersect the root and every referenced node alias independently of
-      // client conjunctions. The same guard runs for result rows and COUNT.
-      $query->condition($has_scope ? $allowed : $query->andConditionGroup()->condition($prefix . 'nid', 0));
-      $cacheability->addCacheContexts(['user', 'user.permissions', 'user.node_grants:view']);
-      $cacheability->addCacheTags(['group_list']);
-      $cacheability->setCacheMaxAge(0);
+    if ($entity_type_id !== 'node' || !is_array($scope)) {
+      return NULL;
     }
+    $cacheability->addCacheContexts(['user', 'user.permissions', 'user.node_grants:view']);
+    $cacheability->addCacheTags(['group_list']);
+    $cacheability->setCacheMaxAge(0);
+
+    $allowed = [];
+    if (!empty($scope['elevated_jurisdiction_ids'])) {
+      $allowed[] = new EntityCondition('field_jurisdiction.target_id', $scope['elevated_jurisdiction_ids'], 'IN');
+    }
+    foreach ($scope['organisation_scopes'] ?? [] as $pair) {
+      if (!empty($pair['jurisdiction_ids']) && !empty($pair['organisation_ids'])) {
+        $allowed[] = new EntityConditionGroup('AND', [
+          new EntityCondition('field_jurisdiction.target_id', $pair['jurisdiction_ids'], 'IN'),
+          new EntityCondition('field_organisation.target_id', $pair['organisation_ids'], 'IN'),
+        ]);
+      }
+    }
+    return $allowed === []
+      ? new EntityConditionGroup('AND', [new EntityCondition('nid', 0)])
+      : new EntityConditionGroup('OR', $allowed);
   }
 
   /**

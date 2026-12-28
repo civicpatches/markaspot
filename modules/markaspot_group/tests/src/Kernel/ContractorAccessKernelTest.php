@@ -46,6 +46,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\HttpFoundation\Request;
 
+require_once dirname(__DIR__, 4) . '/markaspot_nuxt/src/JsonApi/RootSubsetQueryGuard.php';
 require_once dirname(__DIR__, 4) . '/markaspot_nuxt/src/JsonApi/OrganisationQueryGuard.php';
 
 /**
