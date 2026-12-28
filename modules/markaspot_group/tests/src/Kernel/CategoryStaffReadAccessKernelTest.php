@@ -12,6 +12,7 @@ use Drupal\group\Entity\Group;
 use Drupal\group\Entity\GroupMembership;
 use Drupal\group\Entity\GroupRole;
 use Drupal\group\Entity\GroupType;
+use Drupal\jsonapi\Query\EntityCondition;
 use Drupal\jsonapi\Query\EntityConditionGroup;
 use Drupal\jsonapi\Query\Filter;
 use Drupal\KernelTests\KernelTestBase;
@@ -395,8 +396,10 @@ final class CategoryStaffReadAccessKernelTest extends KernelTestBase {
     $cacheability = new CacheableMetadata();
     ManagedContentQueryGuard::setFieldManager($this->container->get('entity_field.manager'));
     ManagedContentQueryGuard::setModuleHandler($this->container->get('module_handler'));
+    // The guard's subset only applies to a filter with a condition. Requests
+    // without one pass no filter at all, never an empty group.
     ManagedContentQueryGuard::applyAccessControls(
-      new Filter(new EntityConditionGroup('AND', [])),
+      new Filter(new EntityConditionGroup('AND', [new EntityCondition('vid', 'service_category')])),
       $query,
       $cacheability,
     );

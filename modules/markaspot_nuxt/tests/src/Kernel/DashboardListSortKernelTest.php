@@ -9,9 +9,11 @@ use Drupal\Core\Database\Database;
 use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
 use Drupal\Core\Cache\CacheableMetadata;
 use Drupal\Core\DependencyInjection\ContainerBuilder;
+use Drupal\Core\Entity\Query\QueryInterface;
 use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\jsonapi\Access\TemporaryQueryGuard;
 use Drupal\jsonapi\Query\OffsetPage;
 use Drupal\jsonapi\Query\Sort;
 use Drupal\jsonapi\ResourceType\ResourceType;
@@ -172,8 +174,7 @@ final class DashboardListSortKernelTest extends KernelTestBase {
         'page' => new OffsetPage(0, 3),
       ];
       $query = $method->invoke($controller, $resource, $params, new CacheableMetadata());
-      $expected = $this->container->get('entity_type.manager')->getStorage('node')->getQuery()->accessCheck(TRUE)
-        ->condition('type', 'service_request')->sort('nid', $direction)->range(0, 4)->execute();
+      $expected = $this->listedReports()->sort('nid', $direction)->range(0, 4)->execute();
       $this->assertSame(array_values($expected), array_values($query->execute()));
     }
     // Create a large tie group using SQL fixtures: these queries only read IDs,
@@ -206,8 +207,7 @@ final class DashboardListSortKernelTest extends KernelTestBase {
       $query = $method->invoke($controller, $resource, $params, new CacheableMetadata());
       $collected = array_merge($collected, array_slice(array_values($query->execute()), 0, 50));
     }
-    $expected = $this->container->get('entity_type.manager')->getStorage('node')->getQuery()->accessCheck(TRUE)
-      ->condition('type', 'service_request')->sort('field_category.entity.name', 'ASC', 'de')
+    $expected = $this->listedReports()->sort('field_category.entity.name', 'ASC', 'de')
       ->sort('nid', 'ASC')->range(1990, 100);
     $expected = LocalizedSortQuery::wrap($expected, [0])->execute();
     $this->assertCount(100, $collected);
@@ -223,12 +223,36 @@ final class DashboardListSortKernelTest extends KernelTestBase {
     $params['page'] = new OffsetPage(0, 3);
     $params['sort'] = new Sort([['path' => 'request_id', 'direction' => 'ASC']]);
     $query = $method->invoke($controller, $resource, $params, new CacheableMetadata());
-    $expected = $this->container->get('entity_type.manager')->getStorage('node')->getQuery()->accessCheck(TRUE)
-      ->condition('type', 'service_request')->sort('request_id', 'ASC')->sort('nid', 'ASC')->range(0, 4)->execute();
+    $expected = $this->listedReports()->sort('request_id', 'ASC')->sort('nid', 'ASC')->range(0, 4)->execute();
     $this->assertSame(array_values($expected), array_values($query->execute()));
     $params['sort'] = new Sort([['path' => 'drupal_internal__nid', 'direction' => 'ASC']]);
     $this->expectException(BadRequestHttpException::class);
     $method->invoke($controller, $resource, $params, new CacheableMetadata());
+  }
+
+  /**
+   * A sorted list leaves out exactly the reports the account may not view.
+   *
+   * SQL access alone returns them, because the default node grant ignores the
+   * publication status. Entity access then removed them after loading, but
+   * they still took up positions. Drupal 11.4.15 closed this.
+   */
+  public function testSortedListSkipsReportsWithoutViewAccess(): void {
+    if (!self::coreSecuresSortedQueries()) {
+      $this->markTestSkipped('Core does not restrict sorted collections (before 11.4.15).');
+    }
+    $query = (new \ReflectionMethod(CachedCountEntityResource::class, 'getCollectionQuery'))->invoke(
+      $this->container->get('jsonapi.entity_resource'),
+      $this->container->get('jsonapi.resource_type.repository')->get('node', 'service_request'),
+      ['sort' => new Sort([['path' => 'request_order', 'direction' => 'ASC']]), 'page' => new OffsetPage(0, 50)],
+      new CacheableMetadata(),
+    );
+    $reports = Node::loadMultiple();
+    ksort($reports);
+    $viewable = array_filter($reports, static fn(Node $report): bool => $report->access('view'));
+    $this->assertCount(8, $reports);
+    $this->assertCount(5, $viewable);
+    $this->assertEquals(array_keys($viewable), array_values($query->execute()));
   }
 
   /**
@@ -283,6 +307,22 @@ final class DashboardListSortKernelTest extends KernelTestBase {
       $this->assertContains('url.query_args:sort', $error->getCacheContexts());
     }
     $this->assertSame([], Database::getLog('too_many_virtual_sorts'));
+  }
+
+  /**
+   * Queries the reports of a sorted list without a filter, for visitors.
+   */
+  private function listedReports(): QueryInterface {
+    $query = $this->container->get('entity_type.manager')->getStorage('node')->getQuery()
+      ->accessCheck(TRUE)->condition('type', 'service_request');
+    return self::coreSecuresSortedQueries() ? $query->condition('status', 1) : $query;
+  }
+
+  /**
+   * Whether Core leaves inaccessible entities out of sorted lists.
+   */
+  private static function coreSecuresSortedQueries(): bool {
+    return (new \ReflectionMethod(TemporaryQueryGuard::class, 'applyAccessControls'))->getNumberOfParameters() >= 4;
   }
 
 }
