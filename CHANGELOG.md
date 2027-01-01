@@ -1,5 +1,15 @@
 # Changelog
 
+## [11.9.281](https://github.com/civicpatches/markaspot/compare/11.9.280...11.9.281) (2027-01-01)
+
+### Bug Fixes
+
+* **service-provider:** accept stored notes in formats the editor may not use ([2099143](https://github.com/civicpatches/markaspot/commit/2099143597a1202a620fecd1af4f6da6c57e1fe5))
+* **service-provider:** keep former replies out of mails to the next provider ([9711527](https://github.com/civicpatches/markaspot/commit/971152776c29d9a2e2fa943d468affc9ff89e1ef))
+* **service-provider:** keep provider replies in single-value note fields ([9b37c48](https://github.com/civicpatches/markaspot/commit/9b37c48b51b3692909d745f28896b9fe294a2aff))
+* **service-provider:** keep special characters in provider names ([d357af5](https://github.com/civicpatches/markaspot/commit/d357af5284d55fd445a1bacb6605774747a5fd65))
+* **service-provider:** take replies without a staff note out on reassignment ([2d0fb1d](https://github.com/civicpatches/markaspot/commit/2d0fb1d058b4d2586df0ab4e6b121940475d11d5))
+
 ## [11.9.280](https://github.com/civicpatches/markaspot/compare/11.9.279...11.9.280) (2026-12-28)
 
 ### Bug Fixes
