@@ -779,6 +779,43 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
   }
 
   /**
+   * Staff who may not use the format of a reply can still add a note to it.
+   */
+  public function testNoteJoinsReplyInForbiddenFormat(): void {
+    $report = $this->repliedThread();
+    $stored = $report->get('field_service_provider_notes')->getValue();
+    FilterFormat::create(['format' => 'basic_html', 'name' => 'Basic HTML'])->save();
+    // The first account may do everything.
+    $this->createUser();
+    $this->container->get('current_user')->setAccount($this->createUser(['access content']));
+    $violations = function (array $notes) use (&$report): int {
+      $report->set('field_service_provider_notes', $notes);
+      return count($report->validate()->getByField('field_service_provider_notes'));
+    };
+    $new = ['value' => 'Thanks.', 'format' => 'plain_text'];
+    $this->assertSame(1, $violations([...$stored, $new]));
+    $unformatted = array_map(fn(array $note): array => ['value' => $note['value']], $stored);
+    $this->assertSame(0, $violations([...$unformatted, $new]));
+    $report->save();
+    $this->assertSame([...$stored, $new], Node::load($report->id())->get('field_service_provider_notes')->getValue());
+
+    // The same text may be stored twice, and only one of them as HTML.
+    $twice = [['value' => '<b>1</b>', 'format' => NULL], ['value' => '<b>1</b>', 'format' => 'basic_html']];
+    $report->set('field_service_provider_notes', $twice)->save();
+    $report = Node::load($report->id());
+    $this->assertSame(0, $violations([['value' => '<b>1</b>'], ['value' => '<b>1</b>'], ['value' => '<b>1</b>']]));
+    $report->save();
+    $saved = Node::load($report->id())->get('field_service_provider_notes')->getValue();
+    $this->assertSame([NULL, 'basic_html', NULL], array_column($saved, 'format'));
+
+    // Only unchanged text gets a format the account may not use.
+    $this->assertSame(0, $violations([$new, ['value' => '<b>1</b><b>2</b>']]));
+    $report->save();
+    $saved = Node::load($report->id())->get('field_service_provider_notes')->getValue();
+    $this->assertSame(['plain_text', NULL], array_column($saved, 'format'));
+  }
+
+  /**
    * Creates a report with a staff note and the reply to it as two values.
    */
   private function repliedThread(): NodeInterface {

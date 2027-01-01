@@ -60,6 +60,7 @@ function markaspot_service_provider_node_presave(NodeInterface $node) {
     return;
   }
 
+  _markaspot_service_provider_restore_note_formats($node);
   // Finds new notes by comparing counts, so former replies leave afterwards.
   _markaspot_service_provider_format_moderator_notes($node);
   _markaspot_service_provider_drop_former_replies($node);
@@ -142,6 +143,26 @@ function _markaspot_service_provider_format_moderator_notes(NodeInterface $node)
 
   // Save updated notes back to the field.
   $node->set('field_service_provider_notes', $current_notes);
+}
+
+/**
+ * Gives notes that were sent back unchanged their stored text format.
+ *
+ * Adding a note means sending the stored ones along. Replies use a format the
+ * account of the editor may not use, and Drupal refuses such formats even for
+ * unchanged text. The dashboard therefore omits the format of stored notes.
+ */
+function _markaspot_service_provider_restore_note_formats(NodeInterface $node): void {
+  $original = $node->getOriginal();
+  if (!$original instanceof NodeInterface) {
+    return;
+  }
+  $stored = $original->get('field_service_provider_notes')->getValue();
+  foreach ($node->get('field_service_provider_notes') as $delta => $note) {
+    if ($note->format === NULL && isset($stored[$delta]) && $note->value === $stored[$delta]['value']) {
+      $note->format = $stored[$delta]['format'];
+    }
+  }
 }
 
 /**
