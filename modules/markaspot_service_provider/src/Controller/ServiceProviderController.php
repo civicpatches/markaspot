@@ -825,8 +825,13 @@ class ServiceProviderController extends ControllerBase {
         $this->t('Abgeschlossen am: @timestamp', ['@timestamp' => $timestamp]) . "\n" .
         $this->t('Dienstleister: @name', ['@name' => $service_provider_name ?: $this->t('Unbekannt')]);
 
-    // Add source marker for language-agnostic parsing.
-    $completion_entry = '<!-- source:sp -->' . $completion_notes . $metadata_footer;
+    // The footer ends the reply when another provider takes over, so providers
+    // must not imitate it.
+    $completion_notes = str_replace('---', '- - -', $completion_notes);
+
+    // Add source marker for language-agnostic parsing. The last line break keeps
+    // text typed after the reply off the footer.
+    $completion_entry = '<!-- source:sp -->' . $completion_notes . $metadata_footer . "\n";
 
     // Convert line breaks to <br> tags for proper display in WYSIWYG and frontend.
     // nl2br() converts \n to <br>\n.
@@ -835,17 +840,14 @@ class ServiceProviderController extends ControllerBase {
     if ($node->hasField('field_service_provider_notes')) {
       $notes = $node->get('field_service_provider_notes');
       $current_notes = $notes->getValue();
+      $node->newProviderReply = TRUE;
       if ($current_notes && !$notes->getFieldDefinition()->getFieldStorageDefinition()->isMultiple()) {
         // Storage silently drops a second entry of a single-value field, so
         // the reply joins the existing note and keeps its format. Providers
-        // must neither add markup to a format chosen by staff nor imitate the
-        // footer, which ends the reply when another provider takes over. The
-        // last line break keeps text typed after it off the footer.
-        $reply = str_replace('---', '- - -', $completion_notes);
+        // must not add markup to a format chosen by staff.
         $current_notes[0]['value'] .= ($current_notes[0]['format'] ?? 'plain_text') === 'plain_text'
-          ? "\n\n<!-- source:sp -->" . $reply . Html::decodeEntities($metadata_footer) . "\n"
-          : nl2br("\n\n<!-- source:sp -->" . Html::escape($reply) . $metadata_footer . "\n", FALSE);
-        $node->newProviderReply = TRUE;
+          ? "\n\n<!-- source:sp -->" . $completion_notes . Html::decodeEntities($metadata_footer) . "\n"
+          : nl2br("\n\n<!-- source:sp -->" . Html::escape($completion_notes) . $metadata_footer . "\n", FALSE);
       }
       else {
         $current_notes[] = [

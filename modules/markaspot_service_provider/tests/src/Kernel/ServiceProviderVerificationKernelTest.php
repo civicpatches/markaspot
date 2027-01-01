@@ -688,13 +688,14 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
     $this->assertSame($both, $assign($report, NULL));
     $this->assertSame('Check the lamp.', trim(strip_tags($assign($report, $next))));
 
-    // A reply that was stored on its own behaves as before.
+    // A reply to a report without a note leaves as well.
     $report = $replied('');
     $value = $this->storedNote($report);
     $this->assertStringStartsWith('<!-- source:sp -->Not ours.', $value);
-    $this->assertSame($value, $assign($report, $next));
-    $value = "Check the lamp.\n\n" . $value;
-    $this->assertSame($value, $assign($report, $next, $value));
+    $this->assertSame($value, $assign($report, $this->provider));
+    $this->assertSame('', $assign($report, $next));
+    $this->assertSame("Check the lamp.\n", $assign($report, $next, "Check the lamp.\n\n\n" . $value));
+    $this->assertSame("<br>\nNow urgent.", $assign($replied(''), $next, $value . 'Now urgent.'));
   }
 
   /**

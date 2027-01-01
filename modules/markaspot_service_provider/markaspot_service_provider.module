@@ -203,7 +203,7 @@ function _markaspot_service_provider_drop_former_replies(NodeInterface $node): v
   }
   // Editors may send other line breaks than the ones that were stored.
   $break = '(?:<br ?\/?>\s*|\r?\n)';
-  $reply = "/$break{2}<!-- source:sp -->.*?$break---($break+(?:(?!<br)[^\r\n])*){3}($break\z)?/s";
+  $reply = "/(?:\A|$break{2})<!-- source:sp -->.*?$break---($break+(?:(?!<br)[^\r\n])*){3}($break\z)?/s";
   $value = preg_replace($reply, '', $notes->value);
   if ($value !== NULL && $value !== $notes->value) {
     $notes->value = $value;
