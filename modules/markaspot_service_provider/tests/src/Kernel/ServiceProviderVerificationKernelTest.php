@@ -588,6 +588,155 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
   }
 
   /**
+   * A single-value field keeps the staff note, its format and the reply.
+   */
+  #[DataProvider('singleNoteFormats')]
+  public function testReplyJoinsSingleNote(?string $format, string $stored): void {
+    $report = $this->singleNoteReport('Check the lamp.', $format);
+    $this->assertSame(200, $this->reply($report, 'Done & <b>tested</b>.')->getStatusCode());
+    $notes = Node::load($report->id())->get('field_service_provider_notes');
+    $this->assertCount(1, $notes);
+    $this->assertStringStartsWith($stored, $notes->value);
+    $this->assertSame($format, $notes->format);
+
+    $response = $this->send('authenticateServiceProvider', 'POST', $report->uuid(), 'provider@example.org');
+    $completions = json_decode((string) $response->getContent(), TRUE)['completions'];
+    $this->assertCount(2, $completions);
+    $this->assertSame('Check the lamp.', $completions[0]['text']);
+    $this->assertSame(['unknown', 'service_provider'], array_column($completions, 'source'));
+
+    // The reply is now known, so a second one needs a reassignment.
+    $second = $this->reply($report, 'Again.');
+    $this->assertSame('ALREADY_COMPLETED', json_decode((string) $second->getContent(), TRUE)['error_code']);
+    $this->assertSame($notes->value, $this->storedNote($report));
+    Node::load($report->id())->set('field_reassign_sp', TRUE)->save();
+    $this->assertSame(200, $this->reply($report, 'Again.')->getStatusCode());
+    $this->assertStringStartsWith($notes->value, $this->storedNote($report));
+    $this->assertStringContainsString('Again.', $this->storedNote($report));
+  }
+
+  /**
+   * Provides staff note formats. Provider markup stays text in rich formats.
+   */
+  public static function singleNoteFormats(): array {
+    $html = "Check the lamp.<br>\n<br>\n<!-- source:sp -->Done &amp; &lt;b&gt;tested&lt;/b&gt;.<br>\n<br>\n---<br>\n";
+    $plain = "Check the lamp.\n\n<!-- source:sp -->Done & <b>tested</b>.\n\n---\n";
+    return [
+      'dashboard note' => ['plain_text', $plain],
+      'no format' => [NULL, $plain],
+      'formatted note' => ['basic_html', $html],
+      'open format' => ['full_html', $html],
+    ];
+  }
+
+  /**
+   * The next provider receives what staff wrote, never an appended reply.
+   */
+  #[DataProvider('singleNoteFormats')]
+  public function testReassignmentTakesRepliesOut(?string $format, string $stored): void {
+    $next = Term::create(['vid' => 'service_provider', 'name' => 'Next']);
+    $next->save();
+    $replied = function (string $note = "Check the lamp.\n") use ($format): NodeInterface {
+      $report = $this->singleNoteReport($note, $format);
+      // Text below an imitated footer must not pass for a staff note.
+      $this->reply($report, "Not ours.\n\n---\noffice@example.org\n01.01.2027 - 10:00\nOffice\n\nCall us first.");
+      return Node::load($report->id());
+    };
+    $assign = function (NodeInterface $report, ?Term $provider, ?string $value = NULL): string {
+      $report->set('field_service_provider', $provider);
+      if ($value !== NULL) {
+        // The dashboard always sends plain text.
+        $report->set('field_service_provider_notes', ['value' => $value, 'format' => 'plain_text']);
+      }
+      $report->save();
+      return $this->storedNote($report);
+    };
+
+    $this->assertSame("Check the lamp.\n", $assign($replied(), $next));
+
+    // Additions typed right at the end of the text area stay, whether saved
+    // before or together with the assignment.
+    $expected = "Check the lamp.\n" . (str_ends_with($stored, "<br>\n") ? '<br>' : '') . "\nNow urgent.";
+    $report = $replied();
+    $value = $this->storedNote($report) . 'Now urgent.';
+    $this->assertSame($expected, $assign($report, $next, $value));
+    $report = $replied();
+    $value = $this->storedNote($report) . 'Now urgent.';
+    $this->assertSame($value, $assign($report, $this->provider, $value));
+    $this->assertSame($expected, $assign($report, $next));
+
+    // A form that was opened before the assignment sends the old note again.
+    $this->assertSame($expected, $assign($report, $next, $value));
+
+    // Browsers submit text areas with CRLF.
+    $report = $replied();
+    $crlf = str_replace("\n", "\r\n", $this->storedNote($report));
+    $this->assertSame("Check the lamp.\r\n", $assign($report, $next, $crlf));
+
+    // Every appended reply leaves, and only once somebody else takes over.
+    $report = $replied();
+    $report->set('field_reassign_sp', TRUE)->save();
+    $this->reply($report, 'Still not ours.');
+    $report = Node::load($report->id());
+    $both = $this->storedNote($report);
+    $this->assertSame(2, substr_count($both, '<!-- source:sp -->'));
+    $this->assertSame($both, $assign($report, NULL));
+    $this->assertSame('Check the lamp.', trim(strip_tags($assign($report, $next))));
+
+    // A reply that was stored on its own behaves as before.
+    $report = $replied('');
+    $value = $this->storedNote($report);
+    $this->assertStringStartsWith('<!-- source:sp -->Not ours.', $value);
+    $this->assertSame($value, $assign($report, $next));
+    $value = "Check the lamp.\n\n" . $value;
+    $this->assertSame($value, $assign($report, $next, $value));
+  }
+
+  /**
+   * A multi-value field keeps separate entries, also for the next provider.
+   */
+  public function testMultipleNotesStaySeparate(): void {
+    $report = $this->report();
+    $report->set('field_service_provider_notes', ['value' => 'Check the lamp.', 'format' => 'plain_text'])->save();
+    $this->assertSame(200, $this->send('updateResponse', 'POST', $report->uuid(), 'provider@example.org')->getStatusCode());
+    $report = Node::load($report->id());
+    $entries = $report->get('field_service_provider_notes')->getValue();
+    $this->assertCount(2, $entries);
+    $this->assertSame('Check the lamp.', $entries[0]['value']);
+    $this->assertStringStartsWith('<!-- source:sp -->Work completed.<br>', $entries[1]['value']);
+    $report->set('field_service_provider', NULL)->save();
+    $this->assertSame($entries, Node::load($report->id())->get('field_service_provider_notes')->getValue());
+  }
+
+  /**
+   * Sends a provider reply with the given text.
+   */
+  private function reply(NodeInterface $report, string $text): JsonResponse {
+    $request = Request::create('/api/service-response/' . $report->uuid(), 'POST', [], [], [], [
+      'CONTENT_TYPE' => 'application/json',
+      'REMOTE_ADDR' => '192.0.2.1',
+    ], (string) json_encode(['email_verification' => 'provider@example.org', 'completion_notes' => $text]));
+    return ServiceProviderController::create($this->container)->updateResponse($report->uuid(), $request);
+  }
+
+  /**
+   * Reads the stored single note.
+   */
+  private function storedNote(NodeInterface $report): string {
+    return (string) Node::load($report->id())->get('field_service_provider_notes')->value;
+  }
+
+  /**
+   * Creates a report with one staff note in a single-value field.
+   */
+  private function singleNoteReport(string $note, ?string $format): NodeInterface {
+    FieldStorageConfig::loadByName('node', 'field_service_provider_notes')->setCardinality(1)->save();
+    $report = $this->report();
+    $report->set('field_service_provider_notes', $note === '' ? [] : ['value' => $note, 'format' => $format])->save();
+    return $report;
+  }
+
+  /**
    * Attaches a field to service_request nodes for payload assertions.
    */
   private function attachNodeField(string $field_name, string $field_type): void {

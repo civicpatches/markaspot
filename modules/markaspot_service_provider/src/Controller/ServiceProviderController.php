@@ -2,6 +2,7 @@
 
 namespace Drupal\markaspot_service_provider\Controller;
 
+use Drupal\Component\Utility\Html;
 use Drupal\Component\Uuid\Uuid;
 use Drupal\Core\Controller\ControllerBase;
 use Drupal\Core\Flood\FloodInterface;
@@ -610,12 +611,13 @@ class ServiceProviderController extends ControllerBase {
       return [];
     }
 
-    $notes = $node->get('field_service_provider_notes')->getValue();
-    return array_map(
-          function ($note) {
-              return $this->parseCompletionNote($note['value']);
-          }, $notes
-      );
+    $notes = $node->get('field_service_provider_notes');
+    $entries = array_column($notes->getValue(), 'value');
+    if (!$notes->getFieldDefinition()->getFieldStorageDefinition()->isMultiple()) {
+      // A single value holds the staff note and the replies to it.
+      $entries = preg_split('/(?=<!-- source:sp -->)/', $entries[0], -1, PREG_SPLIT_NO_EMPTY);
+    }
+    return array_map($this->parseCompletionNote(...), $entries);
   }
 
   /**
@@ -796,7 +798,7 @@ class ServiceProviderController extends ControllerBase {
   }
 
   /**
-   * Add a service provider completion entry to the multi-value notes field.
+   * Add a service provider completion entry to the notes field.
    *
    * @param \Drupal\node\NodeInterface $node
    *   The service request node.
@@ -830,13 +832,27 @@ class ServiceProviderController extends ControllerBase {
     // nl2br() converts \n to <br>\n.
     $completion_entry_html = nl2br($completion_entry, FALSE);
 
-    // Add to multi-value field.
     if ($node->hasField('field_service_provider_notes')) {
-      $current_notes = $node->get('field_service_provider_notes')->getValue();
-      $current_notes[] = [
-        'value' => $completion_entry_html,
-        'format' => 'basic_html',
-      ];
+      $notes = $node->get('field_service_provider_notes');
+      $current_notes = $notes->getValue();
+      if ($current_notes && !$notes->getFieldDefinition()->getFieldStorageDefinition()->isMultiple()) {
+        // Storage silently drops a second entry of a single-value field, so
+        // the reply joins the existing note and keeps its format. Providers
+        // must neither add markup to a format chosen by staff nor imitate the
+        // footer, which ends the reply when another provider takes over. The
+        // last line break keeps text typed after it off the footer.
+        $reply = str_replace('---', '- - -', $completion_notes);
+        $current_notes[0]['value'] .= ($current_notes[0]['format'] ?? 'plain_text') === 'plain_text'
+          ? "\n\n<!-- source:sp -->" . $reply . $metadata_footer . "\n"
+          : nl2br("\n\n<!-- source:sp -->" . Html::escape($reply) . $metadata_footer . "\n", FALSE);
+        $node->newProviderReply = TRUE;
+      }
+      else {
+        $current_notes[] = [
+          'value' => $completion_entry_html,
+          'format' => 'basic_html',
+        ];
+      }
       $node->set('field_service_provider_notes', $current_notes);
     }
   }
