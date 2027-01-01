@@ -60,8 +60,15 @@ function markaspot_service_provider_node_presave(NodeInterface $node) {
     return;
   }
 
+  // Finds new notes by comparing counts, so former replies leave afterwards.
+  _markaspot_service_provider_format_moderator_notes($node);
   _markaspot_service_provider_drop_former_replies($node);
+}
 
+/**
+ * Adds the source marker and a footer to notes that staff has just added.
+ */
+function _markaspot_service_provider_format_moderator_notes(NodeInterface $node): void {
   // Only process if user is logged in (not API/anonymous).
   $current_user = \Drupal::currentUser();
   if ($current_user->isAnonymous()) {
@@ -138,25 +145,39 @@ function markaspot_service_provider_node_presave(NodeInterface $node) {
 }
 
 /**
- * Takes replies out of a single note when another provider is assigned.
+ * Takes replies out of the notes when another provider is assigned.
  *
- * A single-value field holds the staff note and the replies to it, and mails
- * to the new provider print the whole field. Only what the reply controller
- * appended leaves, up to the three lines of its footer. Anything staff wrote
- * before or after it stays; report revisions keep the reply.
+ * Mails to the new provider print the whole field, and replies carry the
+ * address of the former one. Report revisions keep them.
  *
- * Edit forms send the note with every save. One that was opened before the
- * assignment would bring the reply back, so a reply only enters a note without
- * replies through the reply controller.
+ * In a field with several values every note up to the last reply belongs to the
+ * former conversation. Notes that nobody has answered yet stay.
+ *
+ * A single-value field holds the staff note and the replies to it. Only what
+ * the reply controller appended leaves, up to the three lines of its footer.
+ * Anything staff wrote before or after it stays. Edit forms may send the note
+ * with every save. One that was opened before the assignment would bring the
+ * reply back, so a reply only enters a note without replies through the reply
+ * controller.
  */
 function _markaspot_service_provider_drop_former_replies(NodeInterface $node): void {
   $original = $node->getOriginal();
   $notes = $node->get('field_service_provider_notes');
   $provider = $node->hasField('field_service_provider') ? $node->get('field_service_provider')->target_id : NULL;
-  if (!$provider || $notes->isEmpty() || !$original instanceof NodeInterface
-    || $notes->getFieldDefinition()->getFieldStorageDefinition()->isMultiple()
-    || ($provider == $original->get('field_service_provider')->target_id
-      && (!empty($node->newProviderReply) || str_contains((string) $original->get('field_service_provider_notes')->value, '<!-- source:sp -->')))) {
+  if (!$provider || $notes->isEmpty() || !$original instanceof NodeInterface) {
+    return;
+  }
+  $same_provider = $provider == $original->get('field_service_provider')->target_id;
+  if ($notes->getFieldDefinition()->getFieldStorageDefinition()->isMultiple()) {
+    $entries = $notes->getValue();
+    $replies = array_filter($entries, fn(array $entry): bool => str_contains($entry['value'] ?? '', '<!-- source:sp -->'));
+    if ($replies && !$same_provider) {
+      $notes->setValue(array_slice($entries, array_key_last($replies) + 1));
+    }
+    return;
+  }
+  if ($same_provider && (!empty($node->newProviderReply)
+    || str_contains((string) $original->get('field_service_provider_notes')->value, '<!-- source:sp -->'))) {
     return;
   }
   // Editors may send other line breaks than the ones that were stored.

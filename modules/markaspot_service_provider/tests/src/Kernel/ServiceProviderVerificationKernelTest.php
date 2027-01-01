@@ -13,6 +13,7 @@ use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\Core\Logger\LoggerChannelInterface;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
+use Drupal\filter\Entity\FilterFormat;
 use Drupal\KernelTests\KernelTestBase;
 use Drupal\markaspot_service_provider\Controller\ServiceProviderController;
 use Drupal\node\Entity\Node;
@@ -20,6 +21,7 @@ use Drupal\node\Entity\NodeType;
 use Drupal\node\NodeInterface;
 use Drupal\taxonomy\Entity\Term;
 use Drupal\taxonomy\Entity\Vocabulary;
+use Drupal\Tests\user\Traits\UserCreationTrait;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use Symfony\Component\Filesystem\Path;
@@ -34,6 +36,8 @@ use Symfony\Component\Routing\Route;
  */
 #[RunTestsInSeparateProcesses]
 final class ServiceProviderVerificationKernelTest extends KernelTestBase {
+
+  use UserCreationTrait;
 
   /**
    * {@inheritdoc}
@@ -694,19 +698,94 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
   }
 
   /**
-   * A multi-value field keeps separate entries, also for the next provider.
+   * A multi-value field keeps separate entries while nobody else takes over.
    */
   public function testMultipleNotesStaySeparate(): void {
-    $report = $this->report();
-    $report->set('field_service_provider_notes', ['value' => 'Check the lamp.', 'format' => 'plain_text'])->save();
-    $this->assertSame(200, $this->send('updateResponse', 'POST', $report->uuid(), 'provider@example.org')->getStatusCode());
-    $report = Node::load($report->id());
+    $report = $this->repliedThread();
     $entries = $report->get('field_service_provider_notes')->getValue();
     $this->assertCount(2, $entries);
     $this->assertSame('Check the lamp.', $entries[0]['value']);
-    $this->assertStringStartsWith('<!-- source:sp -->Work completed.<br>', $entries[1]['value']);
+    $this->assertStringStartsWith('<!-- source:sp -->Done.<br>', $entries[1]['value']);
+    $report->setTitle('Changed')->save();
+    $this->assertSame($entries, Node::load($report->id())->get('field_service_provider_notes')->getValue());
     $report->set('field_service_provider', NULL)->save();
     $this->assertSame($entries, Node::load($report->id())->get('field_service_provider_notes')->getValue());
+  }
+
+  /**
+   * The mail to the next provider never prints replies of the former one.
+   */
+  #[DataProvider('assignmentPaths')]
+  public function testNextProviderMailHasNoFormerReplies(bool $removed_first): void {
+    $this->enableModules(['token']);
+    FilterFormat::create(['format' => 'basic_html', 'name' => 'Basic HTML'])->save();
+    $next = Term::create(['vid' => 'service_provider', 'name' => 'Next']);
+    $next->save();
+    $mail = fn(NodeInterface $report): string => $this->container->get('token')
+      ->replacePlain('[node:field_service_provider_notes]', ['node' => Node::load($report->id())], ['clear' => TRUE]);
+    $assign = function (NodeInterface $report) use ($next, $removed_first): void {
+      if ($removed_first) {
+        $report->set('field_service_provider', NULL)->save();
+        $report = Node::load($report->id());
+      }
+      $report->set('field_service_provider', $next)->save();
+    };
+
+    $report = $this->repliedThread();
+    $revision = $report->getRevisionId();
+    $this->assertStringContainsString('provider@example.org', $mail($report));
+    $report->setNewRevision();
+    $assign($report);
+    $this->assertSame('', $mail($report));
+    $this->assertCount(2, $this->container->get('entity_type.manager')->getStorage('node')
+      ->loadRevision($revision)->get('field_service_provider_notes'));
+
+    // A note that nobody has answered is meant for the next provider, whether
+    // it was saved before or together with the assignment.
+    $report = $this->repliedThread();
+    $report->get('field_service_provider_notes')->appendItem(['value' => 'Now urgent.', 'format' => 'plain_text']);
+    $assign($report);
+    $this->assertSame('Now urgent.', trim($mail($report)));
+
+    // Without a reply there is no former conversation.
+    $report = $this->report();
+    $report->set('field_service_provider_notes', ['value' => 'Check the lamp.', 'format' => 'plain_text'])->save();
+    $assign($report);
+    $this->assertSame('Check the lamp.', trim($mail($report)));
+  }
+
+  /**
+   * A staff note keeps its footer although the replies before it leave.
+   */
+  public function testNoteSentWithAssignmentKeepsFooter(): void {
+    $next = Term::create(['vid' => 'service_provider', 'name' => 'Next']);
+    $next->save();
+    $report = $this->repliedThread();
+    // The first account may do everything.
+    $this->createUser();
+    $this->container->get('current_user')->setAccount($this->createUser(['edit any service_request content'], 'Office'));
+    $report->get('field_service_provider_notes')->appendItem(['value' => 'Now urgent.', 'format' => 'plain_text']);
+    $report->set('field_service_provider', $next)->save();
+    $this->assertCount(1, Node::load($report->id())->get('field_service_provider_notes'));
+    $this->assertStringStartsWith('<!-- source:moderator -->Now urgent.', $this->storedNote($report));
+    $this->assertStringContainsString('Office', $this->storedNote($report));
+  }
+
+  /**
+   * Provides the ways to another provider.
+   */
+  public static function assignmentPaths(): array {
+    return ['directly' => [FALSE], 'removed first' => [TRUE]];
+  }
+
+  /**
+   * Creates a report with a staff note and the reply to it as two values.
+   */
+  private function repliedThread(): NodeInterface {
+    $report = $this->report();
+    $report->set('field_service_provider_notes', ['value' => 'Check the lamp.', 'format' => 'plain_text'])->save();
+    $this->assertSame(200, $this->reply($report, 'Done.')->getStatusCode());
+    return Node::load($report->id());
   }
 
   /**
