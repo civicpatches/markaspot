@@ -597,6 +597,7 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
     $notes = Node::load($report->id())->get('field_service_provider_notes');
     $this->assertCount(1, $notes);
     $this->assertStringStartsWith($stored, $notes->value);
+    $this->assertStringEndsWith(str_contains($stored, '<br>') ? "Smith &amp; Sons &lt;East&gt;<br>\n" : "Smith & Sons <East>\n", $notes->value);
     $this->assertSame($format, $notes->format);
 
     $response = $this->send('authenticateServiceProvider', 'POST', $report->uuid(), 'provider@example.org');
@@ -730,6 +731,7 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
    * Creates a report with one staff note in a single-value field.
    */
   private function singleNoteReport(string $note, ?string $format): NodeInterface {
+    $this->provider->setName('Smith & Sons <East>')->save();
     FieldStorageConfig::loadByName('node', 'field_service_provider_notes')->setCardinality(1)->save();
     $report = $this->report();
     $report->set('field_service_provider_notes', $note === '' ? [] : ['value' => $note, 'format' => $format])->save();

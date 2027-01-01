@@ -843,7 +843,7 @@ class ServiceProviderController extends ControllerBase {
         // last line break keeps text typed after it off the footer.
         $reply = str_replace('---', '- - -', $completion_notes);
         $current_notes[0]['value'] .= ($current_notes[0]['format'] ?? 'plain_text') === 'plain_text'
-          ? "\n\n<!-- source:sp -->" . $reply . $metadata_footer . "\n"
+          ? "\n\n<!-- source:sp -->" . $reply . Html::decodeEntities($metadata_footer) . "\n"
           : nl2br("\n\n<!-- source:sp -->" . Html::escape($reply) . $metadata_footer . "\n", FALSE);
         $node->newProviderReply = TRUE;
       }
