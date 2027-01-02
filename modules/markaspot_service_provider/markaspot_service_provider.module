@@ -5,6 +5,7 @@
  * Contains markaspot_service_provider.module.
  */
 
+use Drupal\Component\Utility\Html;
 use Drupal\markaspot_service_provider\ServiceProviderNotificationScheduler;
 use Drupal\node\NodeInterface;
 use Drupal\Core\Form\FormStateInterface;
@@ -76,8 +77,13 @@ function _markaspot_service_provider_format_moderator_notes(NodeInterface $node)
     return;
   }
 
-  // Check if this is a moderator/admin (has edit permission).
-  if (!$current_user->hasPermission('edit any service_request content')) {
+  // Only staff. Tenant admins edit reports through their group, so they lack
+  // the site-wide permission. Accounts of interfaces have neither. Where the
+  // field holds a single note, the dashboard edits the stored value, and a
+  // footer would come back to tenant admins as markup in their text.
+  $is_multiple = $node->get('field_service_provider_notes')->getFieldDefinition()->getFieldStorageDefinition()->isMultiple();
+  if (!$current_user->hasPermission('edit any service_request content')
+    && !($is_multiple && $current_user->hasPermission('access dashboard notifications'))) {
     return;
   }
 
@@ -97,11 +103,19 @@ function _markaspot_service_provider_format_moderator_notes(NodeInterface $node)
     $original_notes = $node->original->get('field_service_provider_notes')->getValue();
   }
 
-  // Find new notes (compare counts - new notes are appended).
-  $original_count = count($original_notes);
+  // New notes are appended (compare counts).
+  $first_new = count($original_notes);
+  $stored = [];
+  // A note that comes with another provider may replace the stored ones, so
+  // there every value that is not stored yet is new.
+  if ($is_multiple && $original_notes && $node->hasField('field_service_provider')
+    && $node->get('field_service_provider')->target_id != $node->original->get('field_service_provider')->target_id) {
+    $first_new = 0;
+    $stored = array_column($original_notes, 'value');
+  }
   $current_count = count($current_notes);
 
-  if ($current_count <= $original_count) {
+  if ($current_count <= $first_new) {
     // No new notes added.
     return;
   }
@@ -111,17 +125,18 @@ function _markaspot_service_provider_format_moderator_notes(NodeInterface $node)
   $username = $current_user->getDisplayName();
   $timestamp = $date_formatter->format(\Drupal::time()->getRequestTime(), 'custom', 'd.m.Y - H:i', 'Europe/Berlin');
 
-  for ($i = $original_count; $i < $current_count; $i++) {
+  for ($i = $first_new; $i < $current_count; $i++) {
     $note_value = $current_notes[$i]['value'] ?? '';
 
-    // Skip if empty or already has metadata footer.
-    if (empty($note_value) || strpos($note_value, '---') !== FALSE) {
+    // Skip if empty, stored before or already has metadata footer.
+    if (empty($note_value) || in_array($note_value, $stored, TRUE) || strpos($note_value, '---') !== FALSE) {
       continue;
     }
 
-    // Strip HTML tags for plain text processing, then re-add.
-    $plain_text = strip_tags($note_value);
-    $plain_text = trim($plain_text);
+    // The note is stored as HTML. Plain text, as the dashboard sends it, may
+    // hold angle brackets that are no tags.
+    $is_plain_text = ($current_notes[$i]['format'] ?? 'plain_text') === 'plain_text';
+    $plain_text = trim($is_plain_text ? Html::escape($note_value) : strip_tags($note_value));
 
     if (empty($plain_text)) {
       continue;

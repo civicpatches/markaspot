@@ -11,6 +11,8 @@ use Drupal\Core\Extension\Extension;
 use Drupal\Core\Flood\DatabaseBackend;
 use Drupal\Core\Logger\LoggerChannelFactoryInterface;
 use Drupal\Core\Logger\LoggerChannelInterface;
+use Drupal\Core\Session\AccountInterface;
+use Drupal\Core\Session\AnonymousUserSession;
 use Drupal\field\Entity\FieldConfig;
 use Drupal\field\Entity\FieldStorageConfig;
 use Drupal\filter\Entity\FilterFormat;
@@ -773,6 +775,93 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
   }
 
   /**
+   * Notes name their author for staff only, on new and on existing reports.
+   *
+   * Tenant admins edit reports through their group. Accounts of interfaces and
+   * citizens must not pass for staff.
+   */
+  #[DataProvider('noteAuthors')]
+  public function testNoteNamesItsAuthor(array $permissions, bool $is_staff, int $cardinality = -1): void {
+    FieldStorageConfig::loadByName('node', 'field_service_provider_notes')->setCardinality($cardinality)->save();
+    $this->writeAs($permissions);
+
+    $note = ['value' => 'Check the lamp.', 'format' => 'plain_text'];
+    $report = $this->report();
+    $report->set('field_service_provider_notes', $note)->save();
+    $new = Node::create(['type' => 'service_request', 'title' => 'New', 'field_service_provider_notes' => $note]);
+    $new->save();
+    foreach ([$report, $new] as $node) {
+      $stored = $this->storedNote($node);
+      if ($is_staff) {
+        $this->assertStringStartsWith('<!-- source:moderator -->Check the lamp.', $stored);
+        $this->assertStringContainsString('Rückmeldung von: Office', $stored);
+        $this->assertMatchesRegularExpression('/Datum: \d{2}\.\d{2}\.\d{4} - \d{2}:\d{2}$/', $stored);
+      }
+      else {
+        $this->assertSame('Check the lamp.', $stored);
+      }
+    }
+  }
+
+  /**
+   * Provides the permissions of accounts that add a note.
+   */
+  public static function noteAuthors(): array {
+    return [
+      'moderator' => [['edit any service_request content'], TRUE],
+      'tenant admin' => [['access dashboard notifications', 'edit field_service_provider_notes'], TRUE],
+      // The dashboard edits a single note as it is stored.
+      'tenant admin, single note' => [['access dashboard notifications', 'edit field_service_provider_notes'], FALSE, 1],
+      'moderator, single note' => [['edit any service_request content'], TRUE, 1],
+      'interface' => [['create service_request content', 'create field_service_provider_notes'], FALSE],
+      'citizen' => [['create service_request content', 'edit own service_request content'], FALSE],
+    ];
+  }
+
+  /**
+   * Plain text is no markup: what staff typed in angle brackets stays.
+   */
+  public function testNoteKeepsAngleBrackets(): void {
+    $this->writeAs(['edit any service_request content']);
+    $report = $this->report();
+    $text = "Call Meier <meier@example.org>.\nHole <3m deep & wet";
+    $report->set('field_service_provider_notes', [
+      ['value' => $text, 'format' => 'plain_text'],
+      ['value' => '<p>Typed in an <em>editor</em> &amp; sent.</p>', 'format' => 'basic_html'],
+    ])->save();
+    $notes = Node::load($report->id())->get('field_service_provider_notes');
+    $this->assertStringStartsWith("<!-- source:moderator -->Call Meier &lt;meier@example.org&gt;.<br>\nHole &lt;3m deep &amp; wet<br>", $notes[0]->value);
+    $this->assertSame('basic_html', $notes[0]->format);
+    $this->assertStringStartsWith('<!-- source:moderator -->Typed in an editor &amp; sent.<br>', $notes[1]->value);
+  }
+
+  /**
+   * A note to the next provider names its author although it replaces the rest.
+   *
+   * The dashboard sends such a note alone. Stored notes that other clients send
+   * along keep the author they have, or none.
+   */
+  public function testNoteToNextProviderNamesItsAuthor(): void {
+    $next = Term::create(['vid' => 'service_provider', 'name' => 'Next']);
+    $next->save();
+    $stored = ['value' => 'Old note.', 'format' => 'plain_text'];
+    $new = ['value' => 'Please take over.', 'format' => 'plain_text'];
+    foreach ([[$new], [$stored, $new]] as $sent) {
+      $this->container->get('current_user')->setAccount(new AnonymousUserSession());
+      $report = $this->report();
+      $report->set('field_service_provider_notes', [$stored, ['value' => 'Second.', 'format' => 'plain_text']])->save();
+      $this->writeAs(['edit any service_request content']);
+      $report->set('field_service_provider', $next)->set('field_service_provider_notes', $sent)->save();
+
+      $notes = array_column(Node::load($report->id())->get('field_service_provider_notes')->getValue(), 'value');
+      $note = array_pop($notes);
+      $this->assertStringStartsWith('<!-- source:moderator -->Please take over.', $note);
+      $this->assertStringContainsString('Rückmeldung von: Office', $note);
+      $this->assertSame(count($sent) > 1 ? ['Old note.'] : [], $notes);
+    }
+  }
+
+  /**
    * Provides the ways to another provider.
    */
   public static function assignmentPaths(): array {
@@ -835,6 +924,17 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
       'REMOTE_ADDR' => '192.0.2.1',
     ], (string) json_encode(['email_verification' => 'provider@example.org', 'completion_notes' => $text]));
     return ServiceProviderController::create($this->container)->updateResponse($report->uuid(), $request);
+  }
+
+  /**
+   * Continues as the account "Office" with exactly the given permissions.
+   */
+  private function writeAs(array $permissions): void {
+    $account = $this->createStub(AccountInterface::class);
+    $account->method('isAnonymous')->willReturn(FALSE);
+    $account->method('getDisplayName')->willReturn('Office');
+    $account->method('hasPermission')->willReturnCallback(fn(string $permission): bool => in_array($permission, $permissions, TRUE));
+    $this->container->get('current_user')->setAccount($account);
   }
 
   /**
