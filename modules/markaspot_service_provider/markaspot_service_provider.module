@@ -107,11 +107,16 @@ function _markaspot_service_provider_format_moderator_notes(NodeInterface $node)
   $first_new = count($original_notes);
   $stored = [];
   // A note that comes with another provider may replace the stored ones, so
-  // there every value that is not stored yet is new.
+  // there every text that is not stored yet is new. Edit forms send the stored
+  // ones back with other line breaks or markup. Only tags count as markup, not
+  // everything in angle brackets.
+  $comparable = fn(?string $value): string => (string) preg_replace('/\s+/u', '', Html::decodeEntities(
+    (string) preg_replace('/<!--.*?-->|<\/?[a-z][a-z0-9]*(\s[^>]*)?\/?>/is', '', (string) $value)
+  ));
   if ($is_multiple && $original_notes && $node->hasField('field_service_provider')
     && $node->get('field_service_provider')->target_id != $node->original->get('field_service_provider')->target_id) {
     $first_new = 0;
-    $stored = array_column($original_notes, 'value');
+    $stored = array_map($comparable, array_column($original_notes, 'value'));
   }
   $current_count = count($current_notes);
 
@@ -129,13 +134,14 @@ function _markaspot_service_provider_format_moderator_notes(NodeInterface $node)
     $note_value = $current_notes[$i]['value'] ?? '';
 
     // Skip if empty, stored before or already has metadata footer.
-    if (empty($note_value) || in_array($note_value, $stored, TRUE) || strpos($note_value, '---') !== FALSE) {
+    if (empty($note_value) || in_array($comparable($note_value), $stored, TRUE) || strpos($note_value, '---') !== FALSE) {
       continue;
     }
 
     // The note is stored as HTML. Plain text, as the dashboard sends it, may
-    // hold angle brackets that are no tags.
-    $is_plain_text = ($current_notes[$i]['format'] ?? 'plain_text') === 'plain_text';
+    // hold angle brackets that are no tags. Automated notes name no format and
+    // hold escaped token values.
+    $is_plain_text = ($current_notes[$i]['format'] ?? NULL) === 'plain_text';
     $plain_text = trim($is_plain_text ? Html::escape($note_value) : strip_tags($note_value));
 
     if (empty($plain_text)) {

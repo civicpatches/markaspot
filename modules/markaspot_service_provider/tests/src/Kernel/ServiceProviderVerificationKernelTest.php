@@ -828,36 +828,46 @@ final class ServiceProviderVerificationKernelTest extends KernelTestBase {
     $report->set('field_service_provider_notes', [
       ['value' => $text, 'format' => 'plain_text'],
       ['value' => '<p>Typed in an <em>editor</em> &amp; sent.</p>', 'format' => 'basic_html'],
+      // Automated notes name no format and hold escaped token values.
+      ['value' => 'Assigned by o&#039;neil@example.org'],
     ])->save();
     $notes = Node::load($report->id())->get('field_service_provider_notes');
     $this->assertStringStartsWith("<!-- source:moderator -->Call Meier &lt;meier@example.org&gt;.<br>\nHole &lt;3m deep &amp; wet<br>", $notes[0]->value);
     $this->assertSame('basic_html', $notes[0]->format);
     $this->assertStringStartsWith('<!-- source:moderator -->Typed in an editor &amp; sent.<br>', $notes[1]->value);
+    $this->assertStringStartsWith('<!-- source:moderator -->Assigned by o&#039;neil@example.org<br>', $notes[2]->value);
   }
 
   /**
    * A note to the next provider names its author although it replaces the rest.
    *
    * The dashboard sends such a note alone. Stored notes that other clients send
-   * along keep the author they have, or none.
+   * along keep the author they have, or none. Edit forms change their line
+   * breaks and markup.
    */
   public function testNoteToNextProviderNamesItsAuthor(): void {
     $next = Term::create(['vid' => 'service_provider', 'name' => 'Next']);
     $next->save();
-    $stored = ['value' => 'Old note.', 'format' => 'plain_text'];
-    $new = ['value' => 'Please take over.', 'format' => 'plain_text'];
-    foreach ([[$new], [$stored, $new]] as $sent) {
+    $stored = ['value' => "At the <b>gate</b>,\n<3m & deep. Call <one@example.org>.", 'format' => 'plain_text'];
+    $new = ['value' => str_replace('one@', 'two@', $stored['value']), 'format' => 'plain_text'];
+    $resent = [
+      $stored['value'],
+      str_replace("\n", "\r\n", $stored['value']),
+      '<p>At the <strong>gate</strong>,<br>&lt;3m &amp; deep. Call &lt;one@example.org&gt;.</p>',
+    ];
+    foreach ([[], ...array_chunk($resent, 1)] as $sent) {
       $this->container->get('current_user')->setAccount(new AnonymousUserSession());
       $report = $this->report();
       $report->set('field_service_provider_notes', [$stored, ['value' => 'Second.', 'format' => 'plain_text']])->save();
       $this->writeAs(['edit any service_request content']);
-      $report->set('field_service_provider', $next)->set('field_service_provider_notes', $sent)->save();
+      $report->set('field_service_provider', $next)->set('field_service_provider_notes', [...$sent, $new])->save();
 
       $notes = array_column(Node::load($report->id())->get('field_service_provider_notes')->getValue(), 'value');
       $note = array_pop($notes);
-      $this->assertStringStartsWith('<!-- source:moderator -->Please take over.', $note);
+      $this->assertStringStartsWith('<!-- source:moderator -->At the', $note);
+      $this->assertStringContainsString('&lt;3m &amp; deep. Call &lt;two@example.org&gt;.', $note);
       $this->assertStringContainsString('Rückmeldung von: Office', $note);
-      $this->assertSame(count($sent) > 1 ? ['Old note.'] : [], $notes);
+      $this->assertSame($sent, $notes);
     }
   }
 
