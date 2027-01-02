@@ -1,5 +1,12 @@
 # Changelog
 
+## [11.9.282](https://github.com/civicpatches/markaspot/compare/11.9.281...11.9.282) (2027-01-02)
+
+### Bug Fixes
+
+* **service_provider:** keep the author of stored notes when edit forms resend them ([5c9e43c](https://github.com/civicpatches/markaspot/commit/5c9e43c101b6c4c5f88fdfd89a152f93e9a356b2))
+* **service_provider:** name the author of every staff note and keep its full text ([6c6dbec](https://github.com/civicpatches/markaspot/commit/6c6dbec2cdf606fcf3b93aac6d1f21c6a43b99a4))
+
 ## [11.9.281](https://github.com/civicpatches/markaspot/compare/11.9.280...11.9.281) (2027-01-01)
 
 ### Bug Fixes
